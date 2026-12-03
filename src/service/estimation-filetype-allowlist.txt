@@ -1,0 +1,41 @@
+# Which files the token estimate counts, per language.
+#
+# These rules select source files for estimates. Scan submissions use the requested scope.
+#
+# Each language starts with a [name] line, followed by any of these settings.
+# Values are separated by spaces. * matches anything.
+#
+#   extensions               File extensions for this language (case-sensitive).
+#   skip-files               File names to ignore, e.g. *.d.ts
+#   skip-folders             Ignore files inside any folder with one of these names.
+#   project-markers          File names that mark a project root, e.g. foundry.toml
+#   skip-dependency-folders  Ignore files inside these folders when the folder sits
+#                            directly in a project root (a folder holding a marker,
+#                            or the repository root), unless the client's selected
+#                            scope points inside that folder (e.g. lib/openzeppelin).
+#
+# Lines starting with # are comments. Blank lines are ignored.
+
+[python]
+extensions:   .py
+skip-folders: .venv venv env .env site-packages __pycache__ .tox .mypy_cache .pytest_cache .ruff_cache .eggs node_modules
+
+[typescript]
+extensions:   .ts .tsx .mts .cts
+skip-files:   *.d.ts *.d.mts *.d.cts
+skip-folders: node_modules dist build out .next .nuxt .turbo coverage .cache .parcel-cache .svelte-kit .output .vercel
+
+[rust]
+extensions:   .rs
+skip-folders: target
+
+[go]
+extensions:   .go
+skip-files:   *_test.go
+skip-folders: vendor
+
+[solidity]
+extensions:              .sol
+skip-folders:            out cache
+project-markers:         foundry.toml hardhat.config.*
+skip-dependency-folders: lib node_modules

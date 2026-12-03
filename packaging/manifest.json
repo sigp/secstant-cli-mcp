@@ -1,0 +1,35 @@
+{
+  "manifest_version": "0.3",
+  "name": "secstant",
+  "display_name": "Secstant",
+  "version": "0.1.0",
+  "description": "Estimate and run Secstant scans and read their results.",
+  "author": {
+    "name": "Sigma Prime"
+  },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/launch",
+    "mcp_config": {
+      "command": "${__dirname}/server/launch",
+      "args": [
+        "mcp"
+      ],
+      "platform_overrides": {
+        "win32": {
+          "command": "${__dirname}/server/secstant-windows-x64.exe",
+          "args": [
+            "mcp"
+          ]
+        }
+      }
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "darwin",
+      "linux",
+      "win32"
+    ]
+  }
+}

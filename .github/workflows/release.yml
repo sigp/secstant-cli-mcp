@@ -1,0 +1,337 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "scripts/**"
+      - "packaging/**"
+      - "package.json"
+      - "bun.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      trusted_keys: ${{ vars.RELEASE_TRUSTED_KEYS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Read the version
+        id: version
+        run: |
+          version="$(jq -r '.version // ""' package.json)"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::package.json version '$version' is not a semantic version"
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Check
+        run: |
+          bun run typecheck
+          bun run test
+
+      - name: Build
+        env:
+          SECSTANT_TRUSTED_KEYS: ${{ github.ref_type == 'tag' && vars.RELEASE_TRUSTED_KEYS || '' }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [[ ! "$SECSTANT_TRUSTED_KEYS" =~ [^,[:space:]] ]]; then
+              echo "::error::set RELEASE_TRUSTED_KEYS to the release public key before tagging"
+              exit 1
+            fi
+          else
+            mkdir -p "$RUNNER_TEMP/smoke-signing-key"
+            openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/smoke-signing-key/key.pem"
+            export SECSTANT_SIGNING_KEY
+            SECSTANT_SIGNING_KEY="$(cat "$RUNNER_TEMP/smoke-signing-key/key.pem")"
+          fi
+          bun run build:dist
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then test -s dist/release/SHA256SUMS.sig; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist/release
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type != 'tag'
+        with:
+          name: smoke-signing-key
+          path: ${{ runner.temp }}/smoke-signing-key/key.pem
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - name: Verify release files
+        working-directory: release
+        run: sha256sum --check --strict SHA256SUMS
+
+      - name: Sign release checksums
+        env:
+          SECSTANT_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          SECSTANT_TRUSTED_KEYS: ${{ needs.build.outputs.trusted_keys }}
+        run: bun --no-env-file scripts/sign-release.ts release
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signature
+          path: release/SHA256SUMS.sig
+          if-no-files-found: error
+
+  smoke:
+    needs: [build, sign]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.sign.result == 'success' || (github.ref_type != 'tag' && needs.sign.result == 'skipped'))
+    name: smoke (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-x64, bundled: launch }
+          - { os: ubuntu-24.04-arm, target: linux-arm64, bundled: launch }
+          - { os: macos-15, target: darwin-arm64, bundled: launch }
+          - { os: macos-15-intel, target: darwin-x64, bundled: launch }
+          - { os: windows-2025, target: windows-x64, bundled: secstant-windows-x64.exe, exe: .exe }
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      SECSTANT_DOWNLOAD_URL: http://127.0.0.1:8765
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: site/download/v${{ needs.build.outputs.version }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: release-signature
+          path: site/download/v${{ needs.build.outputs.version }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.ref_type != 'tag'
+        with:
+          name: smoke-signing-key
+          path: ${{ runner.temp }}/smoke-signing-key
+
+      - name: Lay the files out as GitHub Releases serves them
+        shell: bash
+        run: |
+          mkdir -p site/latest/download
+          cp "site/download/v$VERSION/VERSION" "site/download/v$VERSION/MIN_VERSION" "site/download/v$VERSION/install.sh" "site/download/v$VERSION/install.ps1" site/latest/download/
+          bin_dir="$RUNNER_TEMP/bin"
+          if [ "$RUNNER_OS" = Windows ]; then bin_dir="$RUNNER_TEMP/bin & %i!"; fi
+          echo "SECSTANT_BIN_DIR=$bin_dir" >> "$GITHUB_ENV"
+
+      - name: Install with the README command (macOS, Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
+          for _ in $(seq 1 50); do
+            curl -fsS -o /dev/null "$SECSTANT_DOWNLOAD_URL/latest/download/VERSION" 2>/dev/null && break
+            sleep 0.2
+          done
+          curl -fsSL "$SECSTANT_DOWNLOAD_URL/latest/download/install.sh" | sh
+
+      - name: Install with the README command (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "site" -PassThru -WindowStyle Hidden
+          try {
+            foreach ($attempt in 1..50) {
+              try { Invoke-WebRequest -UseBasicParsing "$env:SECSTANT_DOWNLOAD_URL/latest/download/VERSION" | Out-Null; break } catch { Start-Sleep -Milliseconds 200 }
+            }
+            Invoke-RestMethod "$env:SECSTANT_DOWNLOAD_URL/latest/download/install.ps1" | Invoke-Expression
+          } finally {
+            Stop-Process -Id $server.Id -Force
+          }
+
+      - name: Run the installed executable
+        shell: bash
+        run: sh scripts/smoke.sh "$SECSTANT_BIN_DIR/secstant${{ matrix.exe }}" "$VERSION"
+
+      - name: Start the MCP bundle as its manifest does
+        shell: bash
+        run: |
+          unzip -q "site/download/v$VERSION/secstant.mcpb" -d bundle
+          grep -q "\"version\": \"$VERSION\"" bundle/manifest.json
+          sh scripts/smoke.sh "bundle/server/${{ matrix.bundled }}" "$VERSION"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Exercise a mismatched archive and a real version change
+        shell: bash
+        run: |
+          installed="$SECSTANT_BIN_DIR/secstant${{ matrix.exe }}"
+          next="$(jq -r '.version | split("-")[0] | split(".") | .[2] = (.[2] | tonumber + 1 | tostring) | join(".")' package.json)-smoke"
+          release="site/download/v$next"
+          mkdir -p "$release"
+          cp "site/download/v$VERSION/SHA256SUMS" "site/download/v$VERSION/SHA256SUMS.sig" "site/download/v$VERSION"/secstant-${{ matrix.target }}.* "$release/"
+          "$(command -v python3 || command -v python)" -m http.server 8766 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          export SECSTANT_DOWNLOAD_URL=http://127.0.0.1:8766
+          for _ in $(seq 1 50); do
+            curl -fsS -o /dev/null "$SECSTANT_DOWNLOAD_URL/latest/download/VERSION" 2>/dev/null && break
+            sleep 0.2
+          done
+          installer=(sh scripts/install.sh)
+          neighbor="$SECSTANT_BIN_DIR/secstant.partial"
+          if [ "$RUNNER_OS" = Windows ]; then
+            installer=(powershell -NoProfile -File scripts/install.ps1)
+            neighbor="$neighbor.exe"
+          fi
+          echo unrelated > "$neighbor"
+          echo unrelated > "$installed.old"
+          if "${installer[@]}" "$next" > installer.log 2>&1; then exit 1; fi
+          grep -F "does not report secstant" installer.log
+          sh scripts/smoke.sh "$installed" "$VERSION"
+          "${installer[@]}" "$VERSION"
+          grep -Fx unrelated "$neighbor"
+          grep -Fx unrelated "$installed.old"
+          if "$installed" update "$next" --json > mismatch.json; then exit 1; fi
+          jq -e '.code == "version_mismatch"' mismatch.json
+          sh scripts/smoke.sh "$installed" "$VERSION"
+
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            bun install --frozen-lockfile
+            SECSTANT_SIGNING_KEY="$(cat "$RUNNER_TEMP/smoke-signing-key/key.pem")" bun run build:dist --version "$next" --target "${{ matrix.target }}"
+            cp dist/release/SHA256SUMS dist/release/SHA256SUMS.sig dist/release/secstant-${{ matrix.target }}.* "$release/"
+            "$installed" update "$next"
+            sh scripts/smoke.sh "$installed" "$next"
+          fi
+
+      - name: Check cleanup expires on permanent access denial
+        if: runner.os == 'Windows'
+        run: bun test test/windows-cleanup.test.ts
+
+      - name: Uninstall
+        shell: bash
+        run: |
+          installed="$SECSTANT_BIN_DIR/secstant${{ matrix.exe }}"
+          if [ "$RUNNER_OS" = Windows ]; then
+            bun --no-env-file scripts/smoke-live-uninstall.ts "$installed" "bundle/server/${{ matrix.bundled }}"
+            cd "$SECSTANT_BIN_DIR"
+            for _ in $(seq 1 35); do
+              compgen -G 'secstant.exe.*.old' >/dev/null || break
+              sleep 1
+            done
+            if compgen -G 'secstant.exe.*.old'; then echo '::error::Windows cleanup left retired executables'; exit 1; fi
+            grep -Fx unrelated secstant.exe.old
+            cd "$GITHUB_WORKSPACE"
+            sh scripts/smoke.sh "$installed" "$VERSION"
+            exit 0
+          fi
+          "$installed" uninstall
+          for _ in $(seq 1 30); do
+            if [ ! -e "$installed" ]; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::$installed is still there after secstant uninstall"
+          exit 1
+
+  publish:
+    needs: [build, smoke]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signature
+          path: release
+
+      - name: Check the files against SHA256SUMS
+        working-directory: release
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          test -s SHA256SUMS.sig
+
+      - name: Attest where the files were built
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$VERSION" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "secstant $VERSION" \
+            --generate-notes \
+            $prerelease
