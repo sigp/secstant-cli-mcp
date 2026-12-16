@@ -8,7 +8,6 @@ import { tarGz, zip } from "../scripts/archive";
 const INSTALLER = resolve(import.meta.dir, "../scripts/install.sh");
 const TARGET = `${process.platform}-${process.arch}`;
 const ASSET = `secstant-${TARGET}.tar.gz`;
-const unix = process.platform === "linux" || process.platform === "darwin";
 
 let root: string;
 let server: ReturnType<typeof Bun.serve>;
@@ -66,7 +65,7 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe.skipIf(!unix)("install.sh", () => {
+describe("install.sh", () => {
   test("installs the latest release and prints the commands to run next", async () => {
     const binDir = mkdtempSync(join(root, "bin-"));
     const result = await install(binDir);

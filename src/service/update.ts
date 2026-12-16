@@ -2,10 +2,9 @@ import { compareVersions } from "./version";
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { gunzipSync, inflateRawSync } from "node:zlib";
+import { gunzipSync } from "node:zlib";
 import { ToolError, UsageError } from "../kernel/errors";
 import { configDir } from "./credentials";
-import { deleteWhenReleased } from "./mcp-install";
 
 export { compareVersions } from "./version";
 
@@ -45,11 +44,10 @@ function releaseBase(): string {
 }
 
 export function releaseTarget(platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
-  const os = platform === "win32" ? "windows" : platform;
-  if (!["darwin", "linux", "windows"].includes(os) || !["x64", "arm64"].includes(arch) || (os === "windows" && arch !== "x64")) {
-    throw new ToolError("no_build", `no secstant build for ${os} on ${arch}`);
+  if (!["darwin", "linux"].includes(platform) || !["x64", "arm64"].includes(arch)) {
+    throw new ToolError("no_build", `no secstant build for ${platform} on ${arch}`);
   }
-  return `${os}-${arch}`;
+  return `${platform}-${arch}`;
 }
 
 interface MinimumVersionCache {
@@ -146,25 +144,6 @@ export function untarGz(archive: Uint8Array, name: string): Uint8Array {
   throw new ToolError("update_failed", `the archive has no ${name}`);
 }
 
-export function unzip(archive: Uint8Array, name: string): Uint8Array {
-  const zip = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
-  const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
-  if (end >= 0) {
-    let offset = zip.readUInt32LE(end + 16);
-    for (let index = 0; index < zip.readUInt16LE(end + 10) && zip.readUInt32LE(offset) === 0x02014b50; index += 1) {
-      const nameLength = zip.readUInt16LE(offset + 28);
-      if (zip.toString("utf-8", offset + 46, offset + 46 + nameLength) === name) {
-        const local = zip.readUInt32LE(offset + 42);
-        const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
-        const data = zip.subarray(start, start + zip.readUInt32LE(offset + 20));
-        return zip.readUInt16LE(offset + 10) === 0 ? data : inflateRawSync(data);
-      }
-      offset += 46 + nameLength + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32);
-    }
-  }
-  throw new ToolError("update_failed", `the archive has no ${name}`);
-}
-
 async function download(fetchFn: typeof fetch, url: string): Promise<Uint8Array> {
   let response: Response;
   try {
@@ -189,11 +168,9 @@ function signedByRelease(listing: Uint8Array, signature: Uint8Array, publicKeys:
 }
 
 function replace(executable: string, data: Uint8Array, version: string): void {
-  const windows = process.platform === "win32";
   const directory = dirname(executable);
   const name = basename(executable);
-  const operation = randomUUID();
-  const partial = join(directory, `.${name}.${operation}.partial${windows ? ".exe" : ""}`);
+  const partial = join(directory, `.${name}.${randomUUID()}.partial`);
   try {
     writeFileSync(partial, data, { mode: 0o755, flag: "wx" });
     const probe = Bun.spawnSync([partial, "--version"], { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
@@ -203,21 +180,7 @@ function replace(executable: string, data: Uint8Array, version: string): void {
     if (probe.stdout.toString().trim() !== `secstant ${version}`) {
       throw new ToolError("version_mismatch", `the downloaded executable does not report secstant ${version}`);
     }
-    if (!windows) {
-      renameSync(partial, executable);
-      return;
-    }
-    const old = `${executable}.${operation}.old`;
-    renameSync(executable, old);
-    try {
-      renameSync(partial, executable);
-    } catch (error) {
-      renameSync(old, executable);
-      throw error;
-    }
-    if (!deleteWhenReleased(old)) {
-      process.stderr.write(`Updated secstant. Windows cleanup could not start. Remove ${old} after closing the old client.\n`);
-    }
+    renameSync(partial, executable);
   } catch (error) {
     if (error instanceof ToolError) throw error;
     throw new ToolError("update_failed", `${executable} could not be replaced: ${error instanceof Error ? error.message : String(error)}`);
@@ -238,7 +201,7 @@ export async function update(options: UpdateOptions): Promise<UpdateResult> {
   if (version === options.current) return { ...result, updated: false };
   if (!requested && VERSION.test(options.current) && compareVersions(options.current, version) > 0) return { ...result, updated: false };
 
-  const asset = `secstant-${target}.${target.startsWith("windows") ? "zip" : "tar.gz"}`;
+  const asset = `secstant-${target}.tar.gz`;
   const release = `${base}/download/v${version}`;
   const listing = await download(fetchFn, `${release}/SHA256SUMS`).catch((error) => {
     if (error instanceof ToolError && error.status === 404) throw new ToolError("unknown_version", `secstant has no release ${version}`, 404);
@@ -265,6 +228,6 @@ export async function update(options: UpdateOptions): Promise<UpdateResult> {
   const actual = createHash("sha256").update(archive).digest("hex");
   if (actual !== expected.toLowerCase()) throw new ToolError("checksum_mismatch", `the checksum of ${asset} is ${actual}, expected ${expected}`);
 
-  replace(options.executable, target.startsWith("windows") ? unzip(archive, "secstant.exe") : untarGz(archive, "secstant"), version);
+  replace(options.executable, untarGz(archive, "secstant"), version);
   return { ...result, updated: true };
 }

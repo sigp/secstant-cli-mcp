@@ -1,8 +1,8 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ToolError } from "../kernel/errors";
+import { ToolError, errorBody, errorText } from "../kernel/errors";
 import { SecstantApiError, SecstantConnectionError, delay } from "../kernel/http";
-import { jobFailureSentence, type AccountResponse, type Estimate, type JobAccepted, type JobRequest, type Scan, type ScanListEntry, type ServiceClient, type Team } from "./api";
+import { jobFailureSentence, type AccountResponse, type Estimate, type JobAccepted, type JobRequest, type RequoteAnswer, type Scan, type ScanListEntry, type ServiceClient, type Team } from "./api";
 import { MAX_SCOPE_PATH_LENGTH, checkBaseIsAncestor, invalid, isObjectId, isRequestableRef, isValidScopePath, parseRepository, readAdvertisement, repositoryLabel, resolveRef, type Repository } from "./github";
 import { SignInError, configDir } from "./credentials";
 import { collectEstimationFiles } from "./repository-files";
@@ -705,6 +705,52 @@ export function scanSettled(scan: Scan): boolean {
   return scan.status === "failed" || (scan.status === "completed" && Array.isArray(scan.findings));
 }
 
+// Held for a decision on its revised estimate, with no answer queued: nothing changes
+// until someone answers, so a wait ends here.
+export function scanHeld(scan: Scan): boolean {
+  return scan.status === "awaiting_approval" && scan.requote?.answer_pending !== true;
+}
+
+export type RequoteAnswerResult =
+  // The service queued the answer.
+  | { outcome: "queued"; scan: Scan }
+  // The service refused it and the scan is as it was read afterwards.
+  | { outcome: "refused"; scan: Scan; reason: string }
+  // The outcome of the request is unknown, or an answer was queued first. The scan read
+  // afterwards does not say which answer is queued or by whom.
+  | { outcome: "unconfirmed"; scan: Scan; reason: string };
+
+const REQUOTE_REFUSALS = new Set(["estimate_cost_limit", "requote_price_unavailable"]);
+
+export async function sendRequoteAnswer(client: ServiceClient, id: string, answer: RequoteAnswer): Promise<RequoteAnswerResult> {
+  let outcome: "refused" | "unconfirmed" = "unconfirmed";
+  let reason = "the service returned a receipt without the scan";
+  let cause: unknown = null;
+  try {
+    const scan = await client.answerRequote(id, answer);
+    if (scan && typeof scan === "object" && typeof scan.status === "string") return { outcome: "queued", scan };
+  } catch (error) {
+    cause = error;
+    const api = error instanceof SecstantApiError ? error : null;
+    if (api?.status === 422 && REQUOTE_REFUSALS.has(api.code ?? "")) {
+      outcome = "refused";
+      reason = errorBody(error).message;
+    } else if (api?.status === 409 && api.code === "not_awaiting_approval") {
+      reason = "the service did not take the answer: the scan was no longer waiting for one, or an answer was already queued";
+    } else {
+      const unknown = unknownOutcome(error);
+      if (!unknown) throw error;
+      reason = `${unknown} after the answer was sent`;
+    }
+  }
+  try {
+    return { outcome, scan: await client.getScan(id), reason };
+  } catch (error) {
+    if (outcome === "refused") throw cause;
+    throw new ToolError("answer_unknown", `${reason}, and the scan could not be read afterwards (${errorText(error)}). Read the scan before answering again`, null, { scan_id: id });
+  }
+}
+
 function estimateSettled(estimate: Estimate): boolean {
   return estimate.status === "completed" || estimate.status === "failed";
 }
@@ -753,7 +799,12 @@ async function poll<T extends { status: string }>(read: () => Promise<T>, status
 }
 
 export function waitForScan(client: ServiceClient, id: string, options: WaitOptions<Scan> = {}): Promise<Scan> {
-  return poll(() => client.getScan(id, { signal: options.signal }), ["pending", "processing", "queued", "running", "completed", "failed"], scanSettled, options);
+  return poll(
+    () => client.getScan(id, { signal: options.signal }),
+    ["pending", "processing", "queued", "running", "awaiting_approval", "completed", "failed"],
+    (scan) => scanSettled(scan) || scanHeld(scan),
+    options,
+  );
 }
 
 export function waitForEstimate(client: ServiceClient, id: string, options: WaitOptions<Estimate> = {}): Promise<Estimate> {

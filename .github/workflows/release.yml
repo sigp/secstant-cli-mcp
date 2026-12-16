@@ -138,11 +138,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-24.04, target: linux-x64, bundled: launch }
-          - { os: ubuntu-24.04-arm, target: linux-arm64, bundled: launch }
-          - { os: macos-15, target: darwin-arm64, bundled: launch }
-          - { os: macos-15-intel, target: darwin-x64, bundled: launch }
-          - { os: windows-2025, target: windows-x64, bundled: secstant-windows-x64.exe, exe: .exe }
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: macos-15, target: darwin-arm64 }
+          - { os: macos-15-intel, target: darwin-x64 }
     env:
       VERSION: ${{ needs.build.outputs.version }}
       SECSTANT_DOWNLOAD_URL: http://127.0.0.1:8765
@@ -172,13 +171,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p site/latest/download
-          cp "site/download/v$VERSION/VERSION" "site/download/v$VERSION/MIN_VERSION" "site/download/v$VERSION/install.sh" "site/download/v$VERSION/install.ps1" site/latest/download/
-          bin_dir="$RUNNER_TEMP/bin"
-          if [ "$RUNNER_OS" = Windows ]; then bin_dir="$RUNNER_TEMP/bin & %i!"; fi
-          echo "SECSTANT_BIN_DIR=$bin_dir" >> "$GITHUB_ENV"
+          cp "site/download/v$VERSION/VERSION" "site/download/v$VERSION/MIN_VERSION" "site/download/v$VERSION/install.sh" site/latest/download/
+          echo "SECSTANT_BIN_DIR=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
 
-      - name: Install with the README command (macOS, Linux)
-        if: runner.os != 'Windows'
+      - name: Install with the README commands
         shell: bash
         run: |
           python3 -m http.server 8765 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
@@ -186,32 +182,20 @@ jobs:
             curl -fsS -o /dev/null "$SECSTANT_DOWNLOAD_URL/latest/download/VERSION" 2>/dev/null && break
             sleep 0.2
           done
-          curl -fsSL "$SECSTANT_DOWNLOAD_URL/latest/download/install.sh" | sh
-
-      - name: Install with the README command (Windows)
-        if: runner.os == 'Windows'
-        shell: powershell
-        run: |
-          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "site" -PassThru -WindowStyle Hidden
-          try {
-            foreach ($attempt in 1..50) {
-              try { Invoke-WebRequest -UseBasicParsing "$env:SECSTANT_DOWNLOAD_URL/latest/download/VERSION" | Out-Null; break } catch { Start-Sleep -Milliseconds 200 }
-            }
-            Invoke-RestMethod "$env:SECSTANT_DOWNLOAD_URL/latest/download/install.ps1" | Invoke-Expression
-          } finally {
-            Stop-Process -Id $server.Id -Force
-          }
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "$SECSTANT_DOWNLOAD_URL/latest/download/install.sh"
+          sh install.sh
 
       - name: Run the installed executable
         shell: bash
-        run: sh scripts/smoke.sh "$SECSTANT_BIN_DIR/secstant${{ matrix.exe }}" "$VERSION"
+        run: sh scripts/smoke.sh "$SECSTANT_BIN_DIR/secstant" "$VERSION"
 
       - name: Start the MCP bundle as its manifest does
         shell: bash
         run: |
           unzip -q "site/download/v$VERSION/secstant.mcpb" -d bundle
           grep -q "\"version\": \"$VERSION\"" bundle/manifest.json
-          sh scripts/smoke.sh "bundle/server/${{ matrix.bundled }}" "$VERSION"
+          sh scripts/smoke.sh "bundle/server/launch" "$VERSION"
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -220,12 +204,12 @@ jobs:
       - name: Exercise a mismatched archive and a real version change
         shell: bash
         run: |
-          installed="$SECSTANT_BIN_DIR/secstant${{ matrix.exe }}"
+          installed="$SECSTANT_BIN_DIR/secstant"
           next="$(jq -r '.version | split("-")[0] | split(".") | .[2] = (.[2] | tonumber + 1 | tostring) | join(".")' package.json)-smoke"
           release="site/download/v$next"
           mkdir -p "$release"
-          cp "site/download/v$VERSION/SHA256SUMS" "site/download/v$VERSION/SHA256SUMS.sig" "site/download/v$VERSION"/secstant-${{ matrix.target }}.* "$release/"
-          "$(command -v python3 || command -v python)" -m http.server 8766 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
+          cp "site/download/v$VERSION/SHA256SUMS" "site/download/v$VERSION/SHA256SUMS.sig" "site/download/v$VERSION"/secstant-${{ matrix.target }}.tar.gz "$release/"
+          python3 -m http.server 8766 --bind 127.0.0.1 --directory site >/dev/null 2>&1 &
           server=$!
           trap 'kill "$server" 2>/dev/null || true' EXIT
           export SECSTANT_DOWNLOAD_URL=http://127.0.0.1:8766
@@ -233,18 +217,13 @@ jobs:
             curl -fsS -o /dev/null "$SECSTANT_DOWNLOAD_URL/latest/download/VERSION" 2>/dev/null && break
             sleep 0.2
           done
-          installer=(sh scripts/install.sh)
           neighbor="$SECSTANT_BIN_DIR/secstant.partial"
-          if [ "$RUNNER_OS" = Windows ]; then
-            installer=(powershell -NoProfile -File scripts/install.ps1)
-            neighbor="$neighbor.exe"
-          fi
           echo unrelated > "$neighbor"
           echo unrelated > "$installed.old"
-          if "${installer[@]}" "$next" > installer.log 2>&1; then exit 1; fi
+          if sh scripts/install.sh "$next" > installer.log 2>&1; then exit 1; fi
           grep -F "does not report secstant" installer.log
           sh scripts/smoke.sh "$installed" "$VERSION"
-          "${installer[@]}" "$VERSION"
+          sh scripts/install.sh "$VERSION"
           grep -Fx unrelated "$neighbor"
           grep -Fx unrelated "$installed.old"
           if "$installed" update "$next" --json > mismatch.json; then exit 1; fi
@@ -254,39 +233,20 @@ jobs:
           if [ "$GITHUB_REF_TYPE" != "tag" ]; then
             bun install --frozen-lockfile
             SECSTANT_SIGNING_KEY="$(cat "$RUNNER_TEMP/smoke-signing-key/key.pem")" bun run build:dist --version "$next" --target "${{ matrix.target }}"
-            cp dist/release/SHA256SUMS dist/release/SHA256SUMS.sig dist/release/secstant-${{ matrix.target }}.* "$release/"
+            cp dist/release/SHA256SUMS dist/release/SHA256SUMS.sig dist/release/secstant-${{ matrix.target }}.tar.gz "$release/"
             "$installed" update "$next"
             sh scripts/smoke.sh "$installed" "$next"
           fi
 
-      - name: Check cleanup expires on permanent access denial
-        if: runner.os == 'Windows'
-        run: bun test test/windows-cleanup.test.ts
-
       - name: Uninstall
         shell: bash
         run: |
-          installed="$SECSTANT_BIN_DIR/secstant${{ matrix.exe }}"
-          if [ "$RUNNER_OS" = Windows ]; then
-            bun --no-env-file scripts/smoke-live-uninstall.ts "$installed" "bundle/server/${{ matrix.bundled }}"
-            cd "$SECSTANT_BIN_DIR"
-            for _ in $(seq 1 35); do
-              compgen -G 'secstant.exe.*.old' >/dev/null || break
-              sleep 1
-            done
-            if compgen -G 'secstant.exe.*.old'; then echo '::error::Windows cleanup left retired executables'; exit 1; fi
-            grep -Fx unrelated secstant.exe.old
-            cd "$GITHUB_WORKSPACE"
-            sh scripts/smoke.sh "$installed" "$VERSION"
-            exit 0
-          fi
+          installed="$SECSTANT_BIN_DIR/secstant"
           "$installed" uninstall
-          for _ in $(seq 1 30); do
-            if [ ! -e "$installed" ]; then exit 0; fi
-            sleep 1
-          done
-          echo "::error::$installed is still there after secstant uninstall"
-          exit 1
+          if [ -e "$installed" ]; then
+            echo "::error::$installed is still there after secstant uninstall"
+            exit 1
+          fi
 
   publish:
     needs: [build, smoke]

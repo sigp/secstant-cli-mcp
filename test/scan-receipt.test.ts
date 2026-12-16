@@ -15,7 +15,7 @@ const quote = "est_eeeeeeee-1111-2222-3333-444444444444";
 const responses = ["", `<html>${token}</html>`, "{}", '{"id":12}', '{"id":"  "}', '{"id":"aaaaaaaa"}', '{"id":"scan_aaaaaaaa"}', JSON.stringify({ id: scanId.replace("scan_", "est_") }), '{"id":"invalid!"}'];
 
 for (const channel of ["cli", "mcp"] as const) {
-  test.skipIf(process.platform === "win32")(`${channel} handles unusable estimate and paid scan receipts`, async () => {
+  test(`${channel} handles unusable estimate and paid scan receipts`, async () => {
     const home = mkdtempSync(join(tmpdir(), "secstant-receipt-"));
     const attempts: { key: string; body: unknown }[] = [];
     const accepted = new Set<string>();

@@ -55,7 +55,6 @@ const LOCK_RETRY_MS = 100;
 const LOCK_WAIT_LIMIT_MS = 150_000;
 const FILE_RETRY_MS = 50;
 const FILE_ATTEMPTS = 10;
-const WINDOWS_BUSY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 
 export class SignInError extends Error {
   override name = "SignInError";
@@ -131,9 +130,6 @@ async function keychainDelete(name: string): Promise<void> {
 }
 
 function defaultConfigDir(): string {
-  if (process.platform === "win32") {
-    return join(process.env.APPDATA?.trim() || join(homedir(), "AppData", "Roaming"), "secstant");
-  }
   return join(homedir(), ".config", "secstant");
 }
 
@@ -152,10 +148,6 @@ function text(value: unknown): value is string {
 
 function codeOf(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
-}
-
-function busyOnWindows(error: unknown): boolean {
-  return process.platform === "win32" && WINDOWS_BUSY_CODES.has(codeOf(error) ?? "");
 }
 
 function signInOf(value: unknown): StoredSignIn | null {
@@ -222,17 +214,11 @@ async function saveFile(file: CredentialsFile): Promise<void> {
   const partial = `${path}.${process.pid}.tmp`;
   writeFileSync(partial, `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
   restrict(partial);
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      renameSync(partial, path);
-      return;
-    } catch (error) {
-      if (attempt >= FILE_ATTEMPTS || !busyOnWindows(error)) {
-        removeQuietly(partial);
-        throw error;
-      }
-      await delay(FILE_RETRY_MS);
-    }
+  try {
+    renameSync(partial, path);
+  } catch (error) {
+    removeQuietly(partial);
+    throw error;
   }
 }
 
@@ -388,7 +374,7 @@ export async function withCredentialsLock<T>(work: () => Promise<T>): Promise<T>
       writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
       break;
     } catch (error) {
-      if (codeOf(error) !== "EEXIST" && !busyOnWindows(error)) throw error;
+      if (codeOf(error) !== "EEXIST") throw error;
       if (Date.now() - started > LOCK_WAIT_LIMIT_MS) {
         throw new SignInError("credentials_locked", `${lock} stayed locked, remove it when no other secstant command is running`);
       }

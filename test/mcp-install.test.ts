@@ -65,7 +65,7 @@ function signedInConfig(): { home: string; directory: string } {
   return { home, directory };
 }
 
-describe.skipIf(process.platform === "win32")("secstant mcp install", () => {
+describe("secstant mcp install", () => {
   test("adds this executable to Claude Code and prints the commands of the other clients", async () => {
     const claude = fakeClaudeCode();
     const result = await install(claude.bin);
@@ -124,28 +124,23 @@ describe.skipIf(process.platform === "win32")("secstant mcp install", () => {
 });
 
 describe("the commands printed for MCP clients", () => {
-  test("quote a path with a space for the shell of the platform", () => {
-    const posix = clientCommands({ command: "/Users/Ada Lovelace/.local/bin/secstant", args: ["mcp"] }, "darwin");
-    expect(posix["Gemini CLI"]).toBe("gemini mcp add --scope user secstant '/Users/Ada Lovelace/.local/bin/secstant' mcp");
-    expect(posix["VS Code"]).toBe(
+  test("quote a path with a space or a quote for the shell", () => {
+    const commands = clientCommands({ command: "/Users/Ada Lovelace/.local/bin/secstant", args: ["mcp"] });
+    expect(commands["Gemini CLI"]).toBe("gemini mcp add --scope user secstant '/Users/Ada Lovelace/.local/bin/secstant' mcp");
+    expect(commands["VS Code"]).toBe(
       `code --add-mcp '{"name":"secstant","type":"stdio","command":"/Users/Ada Lovelace/.local/bin/secstant","args":["mcp"]}'`,
     );
-    const windows = clientCommands({ command: "C:\\Users\\Ada Lovelace\\.local\\bin\\secstant.exe", args: ["mcp"] }, "win32");
-    expect(windows.Codex).toBe("codex mcp add secstant -- 'C:\\Users\\Ada Lovelace\\.local\\bin\\secstant.exe' mcp");
-    const special = { command: "C:\\Ada's $tools\\secstant.exe", args: ["mcp"] };
-    expect(clientCommands(special, "win32").Codex).toBe("codex mcp add secstant -- 'C:\\Ada''s $tools\\secstant.exe' mcp");
-    expect(installText("added", special, "win32")).toContain(JSON.stringify({ servers: { secstant: { type: "stdio", ...special } } }));
-    expect(windows["VS Code"]).toBeUndefined();
+    expect(clientCommands({ command: "/opt/Ada's $tools/secstant", args: ["mcp"] }).Codex).toBe(`codex mcp add secstant -- '/opt/Ada'\\''s $tools/secstant' mcp`);
   });
 
   test("leave out Claude Code once it was added", () => {
-    const text = installText("added", { command: "/usr/local/bin/secstant", args: ["mcp"] }, "linux");
+    const text = installText("added", { command: "/usr/local/bin/secstant", args: ["mcp"] });
     expect(text).not.toContain("claude mcp add");
     expect(text).toContain("codex mcp add secstant -- /usr/local/bin/secstant mcp");
   });
 });
 
-describe.skipIf(process.platform === "win32")("secstant mcp uninstall", () => {
+describe("secstant mcp uninstall", () => {
   test("removes the server that starts this executable and nothing else", async () => {
     const claude = fakeClaudeCode({ registered: true, starts: process.execPath });
     const config = signedInConfig();
@@ -209,7 +204,7 @@ describe.skipIf(process.platform === "win32")("secstant mcp uninstall", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("secstant uninstall", () => {
+describe("secstant uninstall", () => {
   test("signs out, removes the server it added to Claude Code and deletes the config directory", async () => {
     const claude = fakeClaudeCode({ registered: true, starts: process.execPath });
     const config = signedInConfig();

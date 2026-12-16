@@ -1,4 +1,4 @@
-import { crc32, deflateRawSync, gzipSync } from "node:zlib";
+import { crc32, deflateRawSync, gzipSync, inflateRawSync } from "node:zlib";
 
 export interface ArchiveEntry {
   name: string;
@@ -87,4 +87,23 @@ export function zip(entries: ArchiveEntry[], modified = new Date()): Buffer {
   end.writeUInt32LE(directorySize, 12);
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...files, ...directory, end]);
+}
+
+export function unzip(archive: Uint8Array, name: string): Uint8Array {
+  const zip = Buffer.from(archive.buffer, archive.byteOffset, archive.byteLength);
+  const end = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end >= 0) {
+    let offset = zip.readUInt32LE(end + 16);
+    for (let index = 0; index < zip.readUInt16LE(end + 10) && zip.readUInt32LE(offset) === 0x02014b50; index += 1) {
+      const nameLength = zip.readUInt16LE(offset + 28);
+      if (zip.toString("utf-8", offset + 46, offset + 46 + nameLength) === name) {
+        const local = zip.readUInt32LE(offset + 42);
+        const start = local + 30 + zip.readUInt16LE(local + 26) + zip.readUInt16LE(local + 28);
+        const data = zip.subarray(start, start + zip.readUInt32LE(offset + 20));
+        return zip.readUInt16LE(offset + 10) === 0 ? data : inflateRawSync(data);
+      }
+      offset += 46 + nameLength + zip.readUInt16LE(offset + 30) + zip.readUInt16LE(offset + 32);
+    }
+  }
+  throw new Error(`the archive has no ${name}`);
 }

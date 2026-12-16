@@ -157,10 +157,14 @@ export function findingText({ number, finding }: NumberedFinding): string {
   return sections.filter(Boolean).join("\n\n");
 }
 
-export function completedScan(scan: Scan, waitCommand: string): Scan {
+export function completedScan(scan: Scan, waitCommand: string, decisionHint: string): Scan {
   if (scan.status === "completed" && Array.isArray(scan.findings)) return scan;
   if (scan.status === "failed") {
     throw new ToolError(scan.error?.code ?? "scan_failed", `${scan.id} failed, so it has no findings: ${scan.error ? jobFailureSentence(scan.error) : "no reason was given"}`);
+  }
+  // Waiting does not end this state: only an answer to the revised estimate does.
+  if (scan.status === "awaiting_approval" && scan.requote?.answer_pending !== true) {
+    throw new ToolError("scan_awaiting_approval", `${scan.id} is paused for a decision on its revised estimate and has no findings yet, ${decisionHint}`);
   }
   throw new ToolError("scan_not_completed", `${scan.id} has not completed yet, wait for it with: ${waitCommand}`);
 }

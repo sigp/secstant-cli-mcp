@@ -28,6 +28,7 @@ import {
   withFailureAction,
   type Estimate,
   type LatestEstimate,
+  type RequoteAnswer,
   type Scan,
   type ServiceClient,
 } from "./api";
@@ -64,8 +65,10 @@ import {
   rememberEstimate,
   rememberScan,
   prepareJob,
+  scanHeld,
   scanSeconds,
   scanSettled,
+  sendRequoteAnswer,
   shortId,
   submitEstimate,
   submitScan,
@@ -89,6 +92,7 @@ import {
   removeFromClaudeCode,
 } from "./mcp-install";
 import { configDir, storedServices } from "./credentials";
+import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
 import { requireMinimumVersion, update } from "./update";
 
 type CheckStatus = "ok" | "warn" | "fail";
@@ -102,6 +106,9 @@ interface Check {
 const HEALTH_TIMEOUT_MS = 10_000;
 const EXIT_FAILED = 1;
 const EXIT_SIGN_IN_REQUIRED = 3;
+// The command ended on a scan that is paused until someone answers its revised estimate.
+const EXIT_NEEDS_DECISION = 4;
+const NEEDS_DECISION_HINT = "Exit code: 4 when the scan is paused for a decision on a revised estimate. `scan accept` or `scan decline` answers it.";
 const SIGN_IN_HINT = "run: secstant login";
 
 const JOB_OPTIONS: OptionSpecs = {
@@ -121,7 +128,7 @@ const PAGING_OPTIONS: OptionSpecs = {
 };
 
 
-const SCAN_STATUSES = ["pending", "processing", "completed", "failed"];
+const SCAN_STATUSES = ["pending", "processing", "awaiting_approval", "completed", "failed"];
 const SEVERITY_OPTION = { type: "string", multiple: true, description: "Only findings of these severities (repeatable or comma-separated)", valueName: "level" } as const;
 
 async function showAccount(context: ServiceContext): Promise<void> {
@@ -366,6 +373,7 @@ function rememberedDetails(remembered: RememberedJob | null): Details {
 
 type WaitedJob = {
   status: string;
+  requote?: { answer_pending?: boolean };
   estimated_completion_seconds?: number;
   repositories?: { name: string; commit_sha: string | null; base_commit_sha?: string | null }[];
 };
@@ -376,8 +384,20 @@ const OVERDUE = "taking longer than estimated";
 
 function progress(context: ServiceContext, kind: "estimate" | "scan", id: string, started: number, details: Details = [], totalSeconds?: number) {
   let totalMs: number | null = totalSeconds ? totalSeconds * 1000 : null;
+  let delayShown = false;
   let closing: { from: number; clock: number; elapsed: number } | null = null;
   const poll = (job: WaitedJob) => {
+    // Only a scan with a queued answer is waited on in this state. The hold is not part
+    // of the scan's estimated time, so no progress or time left is shown for it.
+    if (job.status === "awaiting_approval") {
+      // A line of its own: the status line is cut to the terminal's width.
+      if (!delayShown) context.info(ACCEPT_DELAY);
+      delayShown = true;
+      const label = `${kind} ${shortId(id)}: applying the answer to the revised estimate`;
+      const elapsed = () => `${formatDuration(Date.now() - started)} elapsed`;
+      context.status.animate(() => `${motionText((Date.now() - started) / 1000)} ${label}  ${elapsed()}`, `${label}, ${elapsed()}`, label);
+      return;
+    }
     if (totalMs === null && typeof job.estimated_completion_seconds === "number" && job.estimated_completion_seconds > 0) {
       totalMs = Date.now() - started + job.estimated_completion_seconds * 1000;
     }
@@ -440,15 +460,13 @@ function outage(context: ServiceContext, kind: "estimate" | "scan", id: string) 
 
 function commandArgument(value: string): string {
   if (/^[a-z0-9_./:=-]+$/i.test(value)) return value;
-  const quote = process.platform === "win32" ? "''" : "'\\''";
-  return `'${value.replaceAll("'", quote)}'`;
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 async function withInterruptHint<T>(context: ServiceContext, message: string, command: string, run: () => Promise<T>): Promise<T> {
   function interrupted(): never {
     context.status.clear();
-    const shell = process.platform === "win32" ? " in PowerShell" : "";
-    writeSync(2, `${message} Continue${shell} with:\n${command}\n`);
+    writeSync(2, `${message} Continue with:\n${command}\n`);
     process.exit(130);
   }
   process.once("SIGINT", interrupted);
@@ -459,7 +477,7 @@ async function withInterruptHint<T>(context: ServiceContext, message: string, co
   }
 }
 
-function jobReadCommand(baseUrl: string, action: "scan show" | "estimate show" | "scan findings", ...args: string[]): string {
+function jobReadCommand(baseUrl: string, action: "scan show" | "estimate show" | "scan findings" | "scan accept" | "scan decline", ...args: string[]): string {
   return [`secstant ${action}`, ...args.map(commandArgument), "--service", commandArgument(serviceReference(baseUrl))].join(" ");
 }
 
@@ -653,19 +671,44 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
-function scanText(scan: Scan, severities: readonly string[], baseUrl: string): string {
+// What a scan paused for a decision on its revised estimate needs from the user.
+function heldLines(scan: Scan, view: RequoteView, baseUrl: string): string[] {
+  const lines = ["", "The scan is paused because its expected cost exceeds the original estimate."];
+  if (view.answer_pending) {
+    return [...lines, `An answer is queued and the service has not applied it yet. ${ACCEPT_DELAY} Follow it with: ${jobReadCommand(baseUrl, "scan show", scan.id, "--wait")}`];
+  }
+  if (view.notice) lines.push(view.notice);
+  const refusal = acceptRefusal(view);
+  if (refusal) lines.push(refusal);
+  if (view.can_answer === false) return [...lines, CANNOT_ANSWER];
+  if (!refusal) lines.push(`Accept and resume at the revised price:  ${jobReadCommand(baseUrl, "scan accept", scan.id)}`);
+  lines.push(`Decline and stop the scan without a charge:  ${jobReadCommand(baseUrl, "scan decline", scan.id)}`);
+  return lines;
+}
+
+function scanText(scan: Scan, severities: readonly string[], baseUrl: string, presented: RequoteView | null = null): string {
   const done = scanSettled(scan) && scan.status === "completed";
+  const held = scan.status === "awaiting_approval" ? (presented ?? presentRequote(scan.requote ?? {}, null)) : null;
+  const decided = !held && scan.requote ? requoteOutcomeText(scan.requote) : null;
   const lines = [
     renderKeyValues([
       ["scan", scan.id],
       ["status", scan.status === "completed" && !done ? "processing" : scan.status],
       ["repository", repositoriesText(scan) || undefined],
       ...(done ? ([["cost", costText(scan.cost_usd, scan.credits)]] as const) : []),
-      ...(!scanSettled(scan) ? ([["remaining", eta(scan.estimated_completion_seconds)]] as const) : []),
+      ...(held
+        ? ([
+            ["original estimate", amountText(held.original, held.unit)],
+            ["revised estimate", amountText(held.revised, held.unit)],
+          ] as const)
+        : []),
+      ...(decided ? ([["revised estimate", decided]] as const) : []),
+      ...(!scanSettled(scan) && !held ? ([["remaining", eta(scan.estimated_completion_seconds)]] as const) : []),
       ...(typeof scan.notes === "string" && scan.notes ? ([["notes", scan.notes]] as const) : []),
       ...(scan.error ? ([["error", jobFailureText(scan.error)]] as const) : []),
     ]),
   ];
+  if (held) lines.push(...heldLines(scan, held, baseUrl));
   if (done) {
     const all = numberedFindings(scan);
     const selected = selectFindings(all, severities);
@@ -709,6 +752,119 @@ async function requiredEstimate(context: ServiceContext, service: ServiceClient,
   return estimate;
 }
 
+function decisionHint(baseUrl: string, id: string): string {
+  return `see its revised estimate with: ${jobReadCommand(baseUrl, "scan show", id)}`;
+}
+
+// The exit code when the service did not confirm the answer. Only a declined scan that did
+// stop for it is a success: any other scan may be running, and charged, on someone else's answer.
+function unconfirmedExit(answer: RequoteAnswer, scan: Scan): number {
+  if (scanHeld(scan)) return EXIT_NEEDS_DECISION;
+  return answer === "decline" && scan.status === "failed" && scan.error?.code === "estimate_not_accepted" ? 0 : EXIT_FAILED;
+}
+
+function answerCommand(answer: RequoteAnswer): CommandSpec<ServiceContext> {
+  const accept = answer === "accept";
+  return {
+    path: ["scan", answer],
+    summary: accept ? "Accept the revised estimate of a paused scan" : "Decline the revised estimate of a paused scan",
+    usage: "<scan-id>",
+    details: [
+      accept
+        ? "The scan resumes and is charged up to the revised estimate. Asks for no confirmation."
+        : "The scan stops without a charge. Asks for no confirmation.",
+      ...(accept
+        ? [
+            "Sends nothing when the estimate cannot be accepted: it is not below the scan cost limit, or the account's credits do not cover it.",
+            `${ACCEPT_DELAY} --wait follows the scan until it ends.`,
+            "With --wait, a scan that an operator continued at its original price and that completed exits 0, with the answer not_applied.",
+          ]
+        : []),
+      "The service applies the answer after it is queued. `scan show` reports what became of it.",
+      "Exit code: 4 when the command ends with the scan still paused for a decision, 1 when the scan is not waiting for one or the answer could not be confirmed.",
+    ].join("\n"),
+    options: accept ? { wait: JOB_OPTIONS.wait } : {},
+    positionals: { min: 1, max: 1 },
+    async run(context, input) {
+      const client = await context.service();
+      // An accept is charged: the account read, the scan read and the answer go out under one account.
+      // A decline needs no account read, which fails when the billing service is down.
+      const bound = accept ? await client.bindAccount() : null;
+      const service = bound?.client ?? client;
+      const id = await resolveScanId(service, input.positional(0, "scan id"));
+      const scan = withFailureAction(await service.getScan(id));
+      const show = jobReadCommand(service.baseUrl, "scan show", id);
+      if (scan.status !== "awaiting_approval") {
+        throw new ToolError("not_awaiting_approval", `scan ${shortId(id)} is not waiting for a decision on a revised estimate (status ${scan.status}), see it with: ${show}`, null, { scan_id: id });
+      }
+      if (!scanHeld(scan)) {
+        throw new ToolError("answer_queued", `an answer to the revised estimate of scan ${shortId(id)} is already queued, follow it with: ${show} --wait`, null, { scan_id: id });
+      }
+      const report = (result: string, current: Scan, view: RequoteView | null, lines: string[], reason?: string) =>
+        context.output({ answer: result, ...(reason ? { reason } : {}), ...scanView(current, view) }, () =>
+          [...lines, "", scanText(current, [], service.baseUrl, view)].join("\n"),
+        );
+      if (bound) {
+        const presented = await presentHeld(service, scan, bound.account.company);
+        const refusal = acceptRefusal(presented);
+        if (refusal) {
+          report("not_sent", scan, presented, ["No answer was sent: the revised estimate cannot be accepted now."], refusal);
+          return EXIT_NEEDS_DECISION;
+        }
+        context.info(
+          `Accepting the revised estimate of ${amountText(presented.revised, presented.unit)} for scan ${shortId(id)} (original estimate ${amountText(presented.original, presented.unit)}).`,
+        );
+      }
+      const sent = await withInterruptHint(context, "The answer may have been sent. Check the scan before answering again.", show, () =>
+        sendRequoteAnswer(service, id, answer),
+      );
+      if (sent.outcome === "queued") {
+        if (accept && input.flag("wait")) {
+          context.info(`Answer queued for scan ${shortId(id)}.`);
+          const ended = withFailureAction(await settledScan(context, id, true));
+          const view = await heldRequote(service, ended);
+          const dropped = scanHeld(ended);
+          const result = acceptResult(ended);
+          const note = dropped
+            ? "The answer was not applied. The scan is paused for a decision again."
+            : result === "not_applied"
+              ? "The answer was not applied."
+              : result === "unconfirmed"
+                ? "The service does not say whether the answer was applied."
+                : null;
+          context.output({ answer: result, ...scanView(ended, view) }, () =>
+            [...(note ? [note, ""] : []), scanText(ended, [], service.baseUrl, view)].join("\n"),
+          );
+          if (dropped) return EXIT_NEEDS_DECISION;
+          return ended.status === "completed" && result !== "unconfirmed" ? 0 : EXIT_FAILED;
+        }
+        context.output({ answer: "queued", ...scanView(sent.scan) }, () =>
+          [
+            accept
+              ? `Answer queued for scan ${shortId(id)}. The scan resumes at the revised price once the service applies it. ${ACCEPT_DELAY}`
+              : `Answer queued for scan ${shortId(id)}. The scan stops without a charge once the service applies it.`,
+            accept ? `Follow it with: ${show} --wait` : `Check it with: ${show}`,
+          ].join("\n"),
+        );
+        return 0;
+      }
+      const current = withFailureAction(sent.scan);
+      const view = await heldRequote(service, current);
+      if (sent.outcome === "refused") {
+        report("not_sent", current, view, [`The service did not take the answer. ${sent.reason}`], sent.reason);
+        return unconfirmedExit(answer, current);
+      }
+      const state = scanHeld(current)
+        ? "No answer is queued: it was not recorded, or the service dropped it. It is safe to run the command again."
+        : current.status === "awaiting_approval"
+          ? "An answer is queued. It could not be confirmed as this one."
+          : "The scan is no longer waiting for a decision.";
+      report("unconfirmed", current, view, [`The answer is not confirmed: ${sent.reason}.`, state], sent.reason);
+      return unconfirmedExit(answer, current);
+    },
+  };
+}
+
 const scanCommands: CommandSpec<ServiceContext>[] = [
   {
     path: ["scan", "start"],
@@ -721,6 +877,8 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       "While an estimate created on this computer is pending, only its own scan starts. `estimate cancel` clears it.",
       "Without --estimate, an estimate is created first when the service requires one. The command prints its cost, then submits the scan.",
       "If the outcome is unknown after sending, run the complete printed recovery command with the original account and key.",
+      "A scan whose expected cost exceeds its estimate is paused until `scan accept` or `scan decline` answers the revised estimate. --wait ends there.",
+      NEEDS_DECISION_HINT,
       "<repository> is owner/name or a github.com URL.",
     ].join("\n"),
     options: {
@@ -815,8 +973,13 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         const current = replayed ? await service.getScan(accepted.id).catch(() => null) : null;
         const status = replayed ? current?.status ?? null : "pending";
         const ended = current !== null && scanSettled(current);
-        const follow = jobReadCommand(service.baseUrl, "scan show", accepted.id, ...(ended ? [] : ["--wait"]));
-        const hint = ended ? `View the result with: ${follow}` : `Monitor it with: ${follow}`;
+        const paused = current !== null && scanHeld(current);
+        const follow = jobReadCommand(service.baseUrl, "scan show", accepted.id, ...(ended || paused ? [] : ["--wait"]));
+        const hint = ended
+          ? `View the result with: ${follow}`
+          : paused
+            ? `It is paused for a decision on a revised estimate. See it with: ${follow}`
+            : `Monitor it with: ${follow}`;
         const displayStatus = status === "completed" && !ended ? "processing (waiting for findings)" : status ?? "unavailable";
         context.output(
           {
@@ -833,7 +996,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
             base_commit_sha: job.baseSha,
             scope: job.scope,
             team_id: accepted.team_id === undefined ? job.teamId : accepted.team_id,
-            estimated_completion_seconds: replayed ? current?.estimated_completion_seconds ?? null : seconds,
+            estimated_completion_seconds: replayed ? (current?.status === "awaiting_approval" ? null : current?.estimated_completion_seconds ?? null) : seconds,
           },
           () => [started, ...(replayed ? [`Current status: ${displayStatus}`] : []), hint].join("\n"),
         );
@@ -856,8 +1019,12 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
           );
         }),
       );
-      context.output({ ...scan, replayed, idempotency_key: idempotencyKey, estimate_id: estimateId ?? null }, () => scanText(scan, [], service.baseUrl));
-      return scan.status === "completed" ? 0 : 1;
+      // The account read before the scan predates its hold, so the balance is read again.
+      const presented = await heldRequote(service, scan);
+      context.output({ ...scanView(scan, presented), replayed, idempotency_key: idempotencyKey, estimate_id: estimateId ?? null }, () =>
+        scanText(scan, [], service.baseUrl, presented),
+      );
+      return scan.status === "completed" ? 0 : scanHeld(scan) ? EXIT_NEEDS_DECISION : 1;
     },
   },
   {
@@ -873,7 +1040,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       if (status !== undefined && !SCAN_STATUSES.includes(status)) throw new UsageError(`--status must be one of ${SCAN_STATUSES.join(", ")}`);
       const service = await context.service();
       const list = await service.listScans({ status, ...paging(input) });
-      context.output(list, () =>
+      context.output(scanListView(list), () =>
         renderTable(list.scans, [
           { header: "scan", value: (scan) => shortId(scan.id) },
           { header: "status", value: (scan) => scan.status },
@@ -889,8 +1056,11 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     path: ["scan", "show"],
     summary: "Show a scan: status, cost and findings",
     usage: "<scan-id>",
-    details:
+    details: [
       "Findings are numbered by severity, then confidence. `secstant scan findings` uses the same numbers.",
+      "A scan paused for a decision shows its original and revised estimate and the commands that answer it. --wait ends there.",
+      "Exit code: 1 when the scan failed, 4 when --wait ends on a scan paused for a decision.",
+    ].join("\n"),
     options: {
       wait: JOB_OPTIONS.wait,
       severity: SEVERITY_OPTION,
@@ -903,15 +1073,19 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       const scan = withFailureAction(await settledScan(context, id, input.flag("wait")));
       const number = input.integer("finding", { min: 1 });
       if (number !== undefined) {
-        const completed = completedScan(scan, jobReadCommand(service.baseUrl, "scan show", id, "--wait"));
+        const completed = completedScan(scan, jobReadCommand(service.baseUrl, "scan show", id, "--wait"), decisionHint(service.baseUrl, id));
         const found = findingByNumber(id, numberedFindings(completed), number);
         context.output({ scan_id: scan.id, number: found.number, ...found.finding }, () => findingText(found));
         return 0;
       }
-      context.output(scan, () => scanText(scan, input.list("severity"), service.baseUrl));
-      return scan.status === "failed" ? 1 : 0;
+      const presented = await heldRequote(service, scan);
+      context.output(scanView(scan, presented), () => scanText(scan, input.list("severity"), service.baseUrl, presented));
+      if (scan.status === "failed") return 1;
+      return input.flag("wait") && scanHeld(scan) ? EXIT_NEEDS_DECISION : 0;
     },
   },
+  answerCommand("accept"),
+  answerCommand("decline"),
   {
     path: ["scan", "findings"],
     summary: "Print the findings of a completed scan, or save them with --out <file>",
@@ -927,7 +1101,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       const format = context.json ? "json" : "md";
       const service = await context.service();
       const id = await resolveScanId(service, input.positional(0, "scan id"));
-      const scan = completedScan(await service.getScan(id), jobReadCommand(service.baseUrl, "scan show", id, "--wait"));
+      const scan = completedScan(await service.getScan(id), jobReadCommand(service.baseUrl, "scan show", id, "--wait"), decisionHint(service.baseUrl, id));
       const severities = input.list("severity");
       const text = findingsFileText(scan, format, severities);
       const out = input.string("out");
@@ -1054,16 +1228,14 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
             ...(hadDirectory ? [`Removed ${directory}`] : []),
             executable.path === null
               ? "No installed executable to remove (running from source)."
-              : executable.removed === true
+              : executable.removed
                 ? `Removed ${executable.path}`
-                : executable.removed === "scheduled"
-                  ? `Removed ${executable.path} from its install location. Windows will try to remove the old copy for up to five minutes.`
-                  : `Could not remove ${executable.path}${executable.error ? ` (${executable.error})` : ""}. Delete it yourself.`,
+                : `Could not remove ${executable.path}${executable.error ? ` (${executable.error})` : ""}. Delete it yourself.`,
             "",
             "Other MCP clients and the Claude Desktop extension were not changed.",
           ].join("\n"),
       );
-      return executable.path !== null && executable.removed === false ? 1 : 0;
+      return executable.path !== null && !executable.removed ? 1 : 0;
     },
   },
 ];

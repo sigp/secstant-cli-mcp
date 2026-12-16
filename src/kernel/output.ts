@@ -540,7 +540,6 @@ function underWsl(): boolean {
 
 function launchers(url: string): Launcher[] {
   if (process.platform === "darwin") return [["open", [url]]];
-  if (process.platform === "win32") return [["rundll32", ["url.dll,FileProtocolHandler", url]]];
   if (underWsl()) {
     return [
       ["wslview", [url]],

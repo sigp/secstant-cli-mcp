@@ -3,10 +3,9 @@ import { createHash, generateKeyPairSync, verify } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tarGz, zip } from "../scripts/archive";
+import { tarGz, unzip, zip } from "../scripts/archive";
 import { compileCommand, releaseMinimum, requireNotices, verifiedArchive } from "../scripts/build";
 import { packageRoots, thirdPartyNotices } from "../scripts/notices";
-import { unzip } from "../src/service/update";
 
 test("the newest executable can satisfy the published minimum, including prereleases", () => {
   expect(releaseMinimum("0.2.0", "0.2.0")).toBe("0.2.0");
@@ -73,7 +72,7 @@ test("a Bun runtime is used only when its archive matches the pinned checksum", 
 
 test("the compiler is given the verified runtime for every target", () => {
   // Without this argument Bun uses its own executable, a cached runtime or an unchecked download.
-  for (const target of ["bun-linux-x64", "bun-darwin-arm64", "bun-windows-x64"]) {
+  for (const target of ["bun-linux-x64", "bun-darwin-arm64"]) {
     const command = compileCommand(target, "/verified/bun", "/out/secstant");
     expect(command).toContain(`--target=${target}`);
     expect(command).toContain("--compile-executable-path=/verified/bun");
@@ -98,7 +97,6 @@ test("the notices carry the license text of every package the bundler read", () 
     ];
     const roots = packageRoots(inputs);
     expect(roots).toEqual([join(dir, "node_modules/@scope/alpha"), join(dir, "node_modules/zebra"), join(dir, "node_modules/zebra/node_modules/nested")]);
-    expect(packageRoots(["C:\\repo\\node_modules\\@scope\\alpha\\dist\\index.js"])[0]).toEndWith("node_modules\\@scope\\alpha");
 
     const notices = thirdPartyNotices(roots, "9.8.7");
     expect(notices).toContain("Bun 9.8.7");
@@ -136,7 +134,7 @@ test("an archive without the expected license files stops the build", () => {
     return join(dir, name);
   };
   try {
-    for (const name of ["secstant-linux-x64.tar.gz", "secstant-windows-x64.zip", "secstant.mcpb"]) {
+    for (const name of ["secstant-linux-x64.tar.gz", "secstant.mcpb"]) {
       expect(() => requireNotices(write(name, [executable, ...notices]), notices)).not.toThrow();
       expect(() => requireNotices(write(name, [executable, notices[0]]), notices)).toThrow(`${name} does not hold the expected THIRD_PARTY_NOTICES.txt`);
       expect(() => requireNotices(write(name, [executable, { ...notices[0], data: Buffer.from("another license") }, notices[1]]), notices)).toThrow(`${name} does not hold the expected LICENSE`);

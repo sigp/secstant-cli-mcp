@@ -2,10 +2,10 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { untarGz, unzip } from "../src/service/update";
+import { untarGz } from "../src/service/update";
 import { compareVersions } from "../src/service/version";
 import { configuredPublicKeys, publicKeyOf, signChecksums, signingKey } from "./sign-release";
-import { tarGz, zip, type ArchiveEntry } from "./archive";
+import { tarGz, unzip, zip, type ArchiveEntry } from "./archive";
 import { packageRoots, thirdPartyNotices } from "./notices";
 
 const PACKAGE = resolve(import.meta.dir, "..");
@@ -15,22 +15,21 @@ const BUNDLE = join(DIST, "secstant.js");
 const RELEASE = join(DIST, "release");
 const MANIFEST = join(PACKAGE, "packaging/manifest.json");
 const LAUNCHER = join(PACKAGE, "packaging/launch");
-const INSTALLERS = ["install.sh", "install.ps1"];
+const INSTALLER = "install.sh";
 // The Bun release that runs this build and is placed inside every executable. The workflows install the same version.
 const BUN_VERSION = "1.4.4";
 // Bun does not verify a runtime it downloads, so the build downloads each one itself and checks it first.
-// SHA-256 of each archive, from SHASUMS256.txt of the bun-v1.4.4 release. Replace all five when BUN_VERSION changes.
+// SHA-256 of each archive, from SHASUMS256.txt of the bun-v1.4.4 release. Replace all four when BUN_VERSION changes.
 const RUNTIMES: Record<string, { archive: string; sha256: string }> = {
   "bun-linux-x64": { archive: "bun-linux-x64.zip", sha256: "bf8ccbfb2b0b80159e0f9a6d15c55317add8077534dbc6130a3edb52fccb395c" },
   "bun-linux-arm64": { archive: "bun-linux-aarch64.zip", sha256: "baa6bb36f51d6e58561e02bbea825038a9df454f673d6d776e8bbf86f8c7850e" },
   "bun-darwin-x64": { archive: "bun-darwin-x64.zip", sha256: "50a3491f73abc2fe81673171a85762d3bc2cc1680ccecadd983de99adf77977e" },
   "bun-darwin-arm64": { archive: "bun-darwin-aarch64.zip", sha256: "c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510" },
-  "bun-windows-x64": { archive: "bun-windows-x64.zip", sha256: "cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5" },
 };
 const TARGETS = Object.keys(RUNTIMES);
 const RUNTIME_CACHE = join(PACKAGE, "node_modules/.cache/bun-runtimes", BUN_VERSION);
 const DOWNLOAD_TIMEOUT_MS = 300_000;
-const HOST = `bun-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`;
+const HOST = `bun-${process.platform}-${process.arch}`;
 const SEMVER = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 const USAGE = `usage: bun --no-env-file scripts/build.ts [--version <version>] [--target <name>]...
 targets: ${TARGETS.join(", ")} (default: all)`;
@@ -134,7 +133,7 @@ export async function verifiedArchive(archive: string, sha256: string, cache: st
 
 async function runtime(target: string): Promise<string> {
   const { archive, sha256 } = RUNTIMES[target];
-  const name = `${archive.replace(/\.zip$/, "")}/${target.includes("windows") ? "bun.exe" : "bun"}`;
+  const name = `${archive.replace(/\.zip$/, "")}/bun`;
   const bytes = Buffer.from(unzip(await verifiedArchive(archive, sha256, RUNTIME_CACHE), name));
   // The pinned runtimes are the standard builds. On a system that runs another build of Bun, such as musl or baseline, the executable would not start.
   if (target === HOST && !bytes.equals(readFileSync(process.execPath))) {
@@ -147,8 +146,7 @@ async function runtime(target: string): Promise<string> {
 }
 
 function binaryName(target: string): string {
-  const name = target.replace(/^bun-/, "secstant-");
-  return target.includes("windows") ? `${name}.exe` : name;
+  return target.replace(/^bun-/, "secstant-");
 }
 
 export function compileCommand(target: string, runtime: string, outfile: string): string[] {
@@ -183,10 +181,9 @@ function compile(target: string, runtime: string): string {
 
 function pack(target: string, binary: string, notices: ArchiveEntry[]): string {
   const platform = target.replace(/^bun-/, "");
-  const windows = platform.startsWith("windows");
-  const executable = { name: windows ? "secstant.exe" : "secstant", data: readFileSync(binary), mode: 0o755 };
-  const archive = join(RELEASE, `secstant-${platform}.${windows ? "zip" : "tar.gz"}`);
-  writeFileSync(archive, windows ? zip([executable, ...notices]) : tarGz([executable, ...notices]));
+  const executable = { name: "secstant", data: readFileSync(binary), mode: 0o755 };
+  const archive = join(RELEASE, `secstant-${platform}.tar.gz`);
+  writeFileSync(archive, tarGz([executable, ...notices]));
   return archive;
 }
 
@@ -268,10 +265,8 @@ async function run(argv: string[]): Promise<number> {
   }
   // Each archive is read back, so a writer that leaves the notices out stops the build.
   for (const archive of released) requireNotices(archive, noticeFiles);
-  for (const name of INSTALLERS) {
-    copyFileSync(join(PACKAGE, "scripts", name), join(RELEASE, name));
-    released.push(join(RELEASE, name));
-  }
+  copyFileSync(join(PACKAGE, "scripts", INSTALLER), join(RELEASE, INSTALLER));
+  released.push(join(RELEASE, INSTALLER));
   writeFileSync(join(RELEASE, "VERSION"), `${options.version}\n`);
   released.push(join(RELEASE, "VERSION"));
   writeFileSync(join(RELEASE, "MIN_VERSION"), `${minimum}\n`);

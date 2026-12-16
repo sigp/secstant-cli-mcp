@@ -106,7 +106,24 @@ export interface LatestEstimate {
   created_date?: string | null;
 }
 
-type ScanStatus = "pending" | "processing" | "queued" | "running" | "completed" | "failed";
+type ScanStatus = "pending" | "processing" | "queued" | "running" | "awaiting_approval" | "completed" | "failed";
+
+// The revised estimate of a scan held for the customer's decision, as the service sends it.
+// It stays on the scan after the decision. Output shows it through ./requote, never as is.
+export interface Requote {
+  state?: string | null;
+  outcome?: string | null;
+  original_usd?: number | null;
+  deep_usd?: number | null;
+  deep_credits?: number | null;
+  estimate_cost_limit_usd?: number | null;
+  requested_at?: string | null;
+  decided_at?: string | null;
+  answer_pending?: boolean;
+  notice?: string | null;
+}
+
+export type RequoteAnswer = "accept" | "decline";
 
 interface ScanFindingDetail {
   file_path: string;
@@ -137,6 +154,7 @@ export interface Scan {
   error?: JobError;
   team_id?: string | null;
   initiated_by?: JobInitiator;
+  requote?: Requote;
 }
 
 export interface ScanListEntry {
@@ -150,9 +168,10 @@ export interface ScanListEntry {
   team_id: string | null;
   initiated_by: JobInitiator;
   repositories?: JobRepository[];
+  requote?: Requote;
 }
 
-interface ScanList {
+export interface ScanList {
   scans: ScanListEntry[];
   limit: number;
   offset: number;
@@ -275,6 +294,12 @@ export class ServiceClient {
   async getScan(id: string, options: RequestOptions = {}): Promise<Scan> {
     return creditBilled(await this.transport.get<Scan>(`${BASE}/company/scans/${segment(id)}`, options));
   }
+
+  // The service only queues the answer. It takes no idempotency key and is never resent,
+  // and no caller signal reaches it: an abort after dispatch would leave the outcome unknown.
+  async answerRequote(id: string, answer: RequoteAnswer): Promise<Scan> {
+    return creditBilled(await this.transport.post<Scan>(`${BASE}/company/scans/${segment(id)}/requote/${answer}`));
+  }
 }
 
 function errorRecord(body: unknown): Record<string, unknown> {
@@ -315,7 +340,14 @@ function serviceFailureMessage(error: SecstantApiError): string | null {
     case "estimate_scope_mismatch":
       return "The scan does not match its estimate. Use the estimate's commit, base and scope, or create a new estimate.";
     case "estimate_cost_limit":
-      return costLimitMessage(error.message);
+      // The service states the limit in USD, which a credit-billed account must not see.
+      return error.path.includes("/requote/")
+        ? "The revised estimate is not below the account's scan cost limit, so it cannot be accepted. Decline the scan, or ask an account admin to raise the limit."
+        : costLimitMessage(error.message);
+    case "not_awaiting_approval":
+      return "The scan is not waiting for a decision on a revised estimate, or an answer is already queued.";
+    case "requote_price_unavailable":
+      return "The revised price is not available. Wait and try again, or decline the scan.";
     case "not_open_yet":
       return "Secstant is not open for this account yet. Contact Sigma Prime.";
     case "organisation_not_mapped":
@@ -359,6 +391,10 @@ function jobFailureAction(code: string): string | null {
       return "The scan is over the account's scan cost limit. Choose a smaller scope.";
     case "insufficient_credits":
       return "The account's credits do not cover the scan. Ask an account admin to top up.";
+    case "estimate_not_accepted":
+      return "The revised estimate was not accepted: it was declined, or the account's balance did not cover it. The scan stopped without a charge.";
+    case "scan_resume_failed":
+      return "The scan could not be resumed after its revised estimate was decided. Start it again.";
     default:
       return null;
   }

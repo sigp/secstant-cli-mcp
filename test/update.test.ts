@@ -3,12 +3,11 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tarGz, zip } from "../scripts/archive";
+import { tarGz, unzip, zip } from "../scripts/archive";
 import { ToolError } from "../src/kernel/errors";
-import { releaseTarget, requireMinimumVersion, untarGz, unzip, update } from "../src/service/update";
+import { releaseTarget, requireMinimumVersion, untarGz, update } from "../src/service/update";
 
-const unix = process.platform === "linux" || process.platform === "darwin";
-const TARGET = unix ? releaseTarget() : "linux-x64";
+const TARGET = releaseTarget();
 const ASSET = `secstant-${TARGET}.tar.gz`;
 
 let root: string;
@@ -119,7 +118,7 @@ test("minimum-version refresh backs off briefly on failure and keeps the last kn
   }
 });
 
-describe.skipIf(!unix)("secstant update", () => {
+describe("secstant update", () => {
   test("replaces the executable with the latest release", async () => {
     const current = installed("1.2.3");
     const downloads: string[] = [];
@@ -196,16 +195,16 @@ describe("release versions and archives", () => {
     const data = Buffer.from("x".repeat(70_000));
     const entries = [
       { name: "README", data: Buffer.from("readme"), mode: 0o644 },
-      { name: "secstant.exe", data, mode: 0o755 },
+      { name: "secstant", data, mode: 0o755 },
     ];
-    expect(Buffer.from(unzip(zip(entries), "secstant.exe")).equals(data)).toBe(true);
-    expect(Buffer.from(untarGz(tarGz(entries), "secstant.exe")).equals(data)).toBe(true);
+    expect(Buffer.from(unzip(zip(entries), "secstant")).equals(data)).toBe(true);
+    expect(Buffer.from(untarGz(tarGz(entries), "secstant")).equals(data)).toBe(true);
     expect(() => unzip(zip(entries), "missing")).toThrow("the archive has no missing");
   });
 
   test("names the build of each supported system", () => {
     expect(releaseTarget("darwin", "arm64")).toBe("darwin-arm64");
-    expect(releaseTarget("win32", "x64")).toBe("windows-x64");
+    expect(releaseTarget("linux", "x64")).toBe("linux-x64");
     expect(() => releaseTarget("freebsd", "x64")).toThrow("no secstant build for freebsd on x64");
   });
 });

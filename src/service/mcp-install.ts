@@ -1,6 +1,4 @@
-import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFileSync, renameSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ToolError } from "../kernel/errors";
@@ -17,7 +15,7 @@ export type ClaudeCodeRemoval = "removed" | "kept" | "absent";
 
 export interface ExecutableRemoval {
   path: string | null;
-  removed: boolean | "scheduled";
+  removed: boolean;
   error?: string;
 }
 
@@ -32,13 +30,12 @@ export function mcpLaunch(): McpLaunch {
   return { command: process.execPath, args: installedExecutable() ? ["mcp"] : [Bun.main, "mcp"] };
 }
 
-function quoted(value: string, platform: NodeJS.Platform): string {
-  if (platform === "win32") return /^[A-Za-z0-9_\\/.:-]+$/.test(value) ? value : `'${value.replace(/'/g, "''")}'`;
+function quoted(value: string): string {
   return /^[A-Za-z0-9_/.:@%+=,-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function commandLine(words: readonly string[], platform: NodeJS.Platform): string {
-  return words.map((word) => quoted(word, platform)).join(" ");
+function commandLine(words: readonly string[]): string {
+  return words.map(quoted).join(" ");
 }
 
 function claudeCodeArguments(launch: McpLaunch): string[] {
@@ -49,17 +46,14 @@ export function mcpConfiguration(launch: McpLaunch): { mcpServers: Record<string
   return { mcpServers: { [SERVER_NAME]: { command: launch.command, args: launch.args } } };
 }
 
-export function clientCommands(launch: McpLaunch, platform: NodeJS.Platform = process.platform): Record<string, string> {
+export function clientCommands(launch: McpLaunch): Record<string, string> {
   const start = [launch.command, ...launch.args];
-  const commands: Record<string, string> = {
-    "Claude Code": commandLine(["claude", ...claudeCodeArguments(launch)], platform),
-    Codex: commandLine(["codex", "mcp", "add", SERVER_NAME, "--", ...start], platform),
-    "Gemini CLI": commandLine(["gemini", "mcp", "add", "--scope", "user", SERVER_NAME, ...start], platform),
+  return {
+    "Claude Code": commandLine(["claude", ...claudeCodeArguments(launch)]),
+    Codex: commandLine(["codex", "mcp", "add", SERVER_NAME, "--", ...start]),
+    "Gemini CLI": commandLine(["gemini", "mcp", "add", "--scope", "user", SERVER_NAME, ...start]),
+    "VS Code": commandLine(["code", "--add-mcp", JSON.stringify({ name: SERVER_NAME, type: "stdio", ...launch })]),
   };
-  if (platform !== "win32") {
-    commands["VS Code"] = commandLine(["code", "--add-mcp", JSON.stringify({ name: SERVER_NAME, type: "stdio", ...launch })], platform);
-  }
-  return commands;
 }
 
 function run(claude: string, args: string[]): { success: boolean; exitCode: number | null; output: string } {
@@ -107,7 +101,7 @@ export function addToClaudeCode(launch: McpLaunch): ClaudeCodeOutcome {
   }
   throw new ToolError(
     "claude_code_failed",
-    `\`claude mcp add\` failed${first.exitCode === null ? "" : ` with exit code ${first.exitCode}`}${first.output ? ` (${first.output})` : ""}. Run it yourself: ${commandLine(["claude", ...add], process.platform)}`,
+    `\`claude mcp add\` failed${first.exitCode === null ? "" : ` with exit code ${first.exitCode}`}${first.output ? ` (${first.output})` : ""}. Run it yourself: ${commandLine(["claude", ...add])}`,
   );
 }
 
@@ -117,8 +111,8 @@ const OUTCOME_TEXT: Record<ClaudeCodeOutcome, string> = {
   not_found: "Claude Code not found (`claude` is not on PATH).",
 };
 
-export function installText(outcome: ClaudeCodeOutcome, launch: McpLaunch, platform: NodeJS.Platform = process.platform): string {
-  const commands = Object.entries(clientCommands(launch, platform)).filter(([client]) => outcome === "not_found" || client !== "Claude Code");
+export function installText(outcome: ClaudeCodeOutcome, launch: McpLaunch): string {
+  const commands = Object.entries(clientCommands(launch)).filter(([client]) => outcome === "not_found" || client !== "Claude Code");
   const width = Math.max(...commands.map(([client]) => client.length));
   return [
     OUTCOME_TEXT[outcome],
@@ -127,11 +121,6 @@ export function installText(outcome: ClaudeCodeOutcome, launch: McpLaunch, platf
     "",
     ...commands.map(([client, command]) => `  ${client.padEnd(width)}  ${command}`),
     "",
-    ...(platform === "win32" ? [
-      "In VS Code, open your user mcp.json and add Secstant to servers:",
-      `  ${JSON.stringify({ servers: { secstant: { type: "stdio", ...launch } } })}`,
-      "",
-    ] : []),
     "For any other client, add to its MCP configuration:",
     "",
     `  ${JSON.stringify(mcpConfiguration(launch))}`,
@@ -153,55 +142,12 @@ export const REMOVAL_TEXT: Record<ClaudeCodeRemoval, string> = {
   absent: "No secstant server in Claude Code.",
 };
 
-export const windowsCleanupScript = `
-  param([int]$TimeoutMs = 300000)
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  $delayMs = 1000
-  while ($true) {
-    try {
-      [IO.File]::Delete($env:SECSTANT_RETIRED_EXECUTABLE)
-      exit 0
-    } catch {
-      $code = $_.Exception.GetBaseException().HResult -band 0xffff
-      # Windows can report access denied (5), sharing violation (32), or lock violation (33) for an in-use image.
-      if ($code -notin 5, 32, 33) { exit 1 }
-    }
-    $remainingMs = $TimeoutMs - $clock.ElapsedMilliseconds
-    if ($remainingMs -le 0) { exit 2 }
-    Start-Sleep -Milliseconds ([Math]::Min([long]$delayMs, $remainingMs))
-    $delayMs = [Math]::Min(30000, $delayMs * 2)
-  }
-`;
-
-export function deleteWhenReleased(path: string): boolean {
-  // The path stays literal even when the install directory contains shell characters.
-  const command = Buffer.from(windowsCleanupScript, "utf16le").toString("base64");
-  // Wait for cmd to launch a separate PowerShell host. The CLI can then exit
-  // while the helper waits for other processes to release the old file.
-  const start = `"start "" /min "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${command}"`;
-  const result = spawnSync("cmd.exe", ["/d", "/v:off", "/s", "/c", start], {
-    windowsVerbatimArguments: true,
-    env: { ...process.env, SECSTANT_RETIRED_EXECUTABLE: path },
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  return result.status === 0;
-}
-
 export function removeExecutable(): ExecutableRemoval {
   const path = installedExecutable();
   if (!path) return { path: null, removed: false };
   try {
-    if (process.platform !== "win32") {
-      unlinkSync(path);
-      return { path, removed: true };
-    }
-    const retired = `${path}.${randomUUID()}.old`;
-    renameSync(path, retired);
-    if (!deleteWhenReleased(retired)) {
-      return { path: retired, removed: false, error: "Windows cleanup could not start" };
-    }
-    return { path, removed: "scheduled" };
+    unlinkSync(path);
+    return { path, removed: true };
   } catch (error) {
     return { path, removed: false, error: error instanceof Error ? error.message : String(error) };
   }

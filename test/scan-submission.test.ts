@@ -738,7 +738,7 @@ test("CLI replay reports the stored scan status and preserves the ID if status l
   const config = mkdtempSync(join(tmpdir(), "secstant-replay-"));
   process.env.XDG_CONFIG_HOME = config;
   try {
-    for (const status of ["completed", "failed", "processing", null]) {
+    for (const status of ["completed", "failed", "processing", "awaiting_approval", null]) {
       replayStatus = status;
       await start.run(context, input);
       expect(output.mock.lastCall?.[0]).toMatchObject({ scan_id, replayed: true, status });

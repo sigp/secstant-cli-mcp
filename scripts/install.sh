@@ -41,7 +41,7 @@ platform() {
     case "$os" in
         Linux) os="linux" ;;
         Darwin) os="darwin" ;;
-        *) fail "no secstant build for $os, on Windows run install.ps1 in PowerShell" ;;
+        *) fail "no secstant build for $os" ;;
     esac
     case "$arch" in
         x86_64 | amd64) arch="x64" ;;
