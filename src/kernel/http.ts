@@ -27,6 +27,7 @@ export interface TransportOptions {
   retryJsonErrors?: boolean;
   fetchImplementation?: typeof fetch;
   userAgent?: string;
+  describe?: (url: string) => string;
 }
 
 const RETRYABLE_STATUSES = new Set([502, 503]);
@@ -70,8 +71,8 @@ export class SecstantConnectionError extends Error {
   override name = "SecstantConnectionError";
   readonly url: string;
 
-  constructor(url: string, cause: unknown, readonly method?: string) {
-    super(`cannot reach ${url}: ${cause instanceof Error ? cause.message : String(cause)}`);
+  constructor(url: string, cause: unknown, readonly method?: string, shown: string = url) {
+    super(`cannot reach ${shown}: ${cause instanceof Error ? cause.message : String(cause)}`);
     this.url = url;
     this.cause = cause;
   }
@@ -81,9 +82,18 @@ export function errorMessageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function isLoopbackHost(hostname: string): boolean {
+function isLoopbackHost(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
   return host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host);
+}
+
+export function isSecureUrl(url: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(url);
+    return protocol === "https:" || (protocol === "http:" && isLoopbackHost(hostname));
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeBaseUrl(raw: string): string {
@@ -180,6 +190,10 @@ export class HttpTransport {
     this.options = { ...options, fetchImplementation: this.fetchImplementation };
   }
 
+  private shown(url: string): string {
+    return this.options.describe?.(url) ?? url;
+  }
+
   withCredentialCheck(check: CredentialCheck): HttpTransport {
     const scoped = new HttpTransport(this.options, check);
     scoped.reached = this.reached;
@@ -233,7 +247,7 @@ export class HttpTransport {
       });
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      throw new SecstantConnectionError(url, error, method);
+      throw new SecstantConnectionError(url, error, method, this.shown(url));
     }
   }
 
@@ -281,7 +295,7 @@ export class HttpTransport {
       status: response.status,
       code: errorCodeOf(body) ?? (location ? "redirected" : null),
       message: location
-        ? `${this.baseUrl} redirects ${method} ${path} to ${location}, use the address the service is at now`
+        ? `${this.shown(this.baseUrl)} redirects ${method} ${path} to ${location}, use the address the service is at now`
         : errorMessageOfBody(body, response.status, typeof body === "string" ? body : ""),
       body,
       method,
@@ -329,7 +343,8 @@ export class HttpTransport {
       return await response.text();
     } catch (error) {
       if (options.signal?.aborted) throw error;
-      throw new SecstantConnectionError(this.url(path, options.query), error, method);
+      const url = this.url(path, options.query);
+      throw new SecstantConnectionError(url, error, method, this.shown(url));
     }
   }
 

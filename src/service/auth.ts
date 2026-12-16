@@ -1,4 +1,4 @@
-import { delay, errorMessageOf, isLoopbackHost, normalizeBaseUrl, type RequestAuth } from "../kernel/http";
+import { delay, errorMessageOf, isSecureUrl, normalizeBaseUrl, type RequestAuth } from "../kernel/http";
 import { openBrowser } from "../kernel/output";
 import {
   SignInError,
@@ -14,6 +14,10 @@ import {
 
 export const PRODUCTION_SERVICE_URL = "https://portal-api.sigpstant.vip";
 const WORKOS_API_URL = "https://api.workos.com";
+
+export function serviceLabel(baseUrl: string, address: string = baseUrl): string {
+  return normalizeBaseUrl(baseUrl) === PRODUCTION_SERVICE_URL ? "Secstant" : address;
+}
 
 export function workosApiUrl(baseUrl: string, configured?: string): string {
   return normalizeBaseUrl(baseUrl) === PRODUCTION_SERVICE_URL ? WORKOS_API_URL : configured || WORKOS_API_URL;
@@ -298,15 +302,6 @@ async function endSession(config: SignInConfig, sessionId: string, deps: WorkosD
   }
 }
 
-function secure(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.protocol === "https:" || (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname));
-  } catch {
-    return false;
-  }
-}
-
 function signInPending(prompt: SignInPrompt): SignInError {
   return new SignInError(
     "sign_in_required",
@@ -398,7 +393,7 @@ export class ServiceAuth implements RequestAuth {
   }
 
   private interactive(): SignInOptions {
-    if (!this.options) throw new SignInError("sign_in_required", `not signed in to ${this.baseUrl}, run: secstant login`);
+    if (!this.options) throw new SignInError("sign_in_required", `not signed in to ${serviceLabel(this.baseUrl)}, run: secstant login`);
     return this.options;
   }
 
@@ -479,7 +474,7 @@ export class ServiceAuth implements RequestAuth {
       const stored = await this.credentials();
       if (!stored) return false;
       const accounts = await this.accounts(stored.accessToken);
-      if (!accounts) throw new SignInError("accounts_unavailable", `${this.baseUrl} does not list accounts`);
+      if (!accounts) throw new SignInError("accounts_unavailable", `${serviceLabel(this.baseUrl)} does not list accounts`);
       const chosen = this.named(accounts, account);
       if (chosen.workosOrganisationId !== stored.organizationId) {
         await writeCredentials(this.baseUrl, { ...stored, ...(await this.move(stored, chosen)) }, true);
@@ -514,14 +509,14 @@ export class ServiceAuth implements RequestAuth {
   }
 
   private async begin(options: SignInOptions, account?: string): Promise<PendingSignIn> {
-    if (!secure(this.baseUrl)) {
+    if (!isSecureUrl(this.baseUrl)) {
       throw new SignInError(
         "insecure_service",
         `${this.baseUrl} is neither HTTPS nor a loopback address`,
       );
     }
     const config = this.config(this.baseUrl, this.stored());
-    if (!secure(config.apiUrl)) throw new SignInError("insecure_service", `${config.apiUrl} is not HTTPS`);
+    if (!isSecureUrl(config.apiUrl)) throw new SignInError("insecure_service", `${config.apiUrl} is not HTTPS`);
     const wanted = account ?? config.account ?? null;
     const last = config.organizationId ?? null;
     const completed = ({ user, account: entered }: Admitted) => {
@@ -536,7 +531,7 @@ export class ServiceAuth implements RequestAuth {
     } catch (error) {
       throw new SignInError("sign_in_unavailable", `starting the sign-in failed: ${errorMessageOf(error)}`);
     }
-    if (!secure(device.verificationUriComplete) || !secure(device.verificationUri)) {
+    if (!isSecureUrl(device.verificationUriComplete) || !isSecureUrl(device.verificationUri)) {
       throw new SignInError("sign_in_unavailable", "the sign-in page is not HTTPS");
     }
     const prompt: SignInPrompt = {
@@ -560,7 +555,7 @@ export class ServiceAuth implements RequestAuth {
   private async admit(session: StoredCredentials, wanted: string | null, last: string | null, options: SignInOptions): Promise<Admitted> {
     const accounts = await this.accounts(session.accessToken);
     if (!accounts) {
-      if (wanted) throw new SignInError("accounts_unavailable", `${this.baseUrl} does not list accounts`);
+      if (wanted) throw new SignInError("accounts_unavailable", `${serviceLabel(this.baseUrl)} does not list accounts`);
       await this.accept(session);
       return { user: session.user, account: null };
     }
@@ -655,7 +650,7 @@ export class ServiceAuth implements RequestAuth {
         signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
       });
     } catch (error) {
-      throw new SignInError("sign_in_unavailable", `cannot reach ${url}: ${errorMessageOf(error)}`);
+      throw new SignInError("sign_in_unavailable", `cannot reach ${serviceLabel(this.baseUrl, url)}: ${errorMessageOf(error)}`);
     }
     if (!response.ok) {
       const body = (await response.json().catch(() => null)) as { error?: { code?: unknown; message?: unknown } } | null;
@@ -667,10 +662,10 @@ export class ServiceAuth implements RequestAuth {
         no_company: `no Secstant account under the organisation of this sign-in${
           credentials.organizationId ? ` (${credentials.organizationId})` : ""
         }, open Secstant from your account in the Sigma Prime Portal to check which account you have`,
-        invalid_client: `${this.baseUrl} does not accept sign-ins from WorkOS client ${credentials.clientId}`,
-        invalid_issuer: `${this.baseUrl} does not accept the issuer of this sign-in`,
+        invalid_client: `${serviceLabel(this.baseUrl)} does not accept sign-ins from WorkOS client ${credentials.clientId}`,
+        invalid_issuer: `${serviceLabel(this.baseUrl)} does not accept the issuer of this sign-in`,
       };
-      throw new SignInError(code, hints[code] ?? `${this.baseUrl} did not accept the sign-in: ${detail}`);
+      throw new SignInError(code, hints[code] ?? `${serviceLabel(this.baseUrl)} did not accept the sign-in: ${detail}`);
     }
     await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true));
   }

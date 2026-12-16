@@ -286,8 +286,8 @@ export async function readCredentials(baseUrl: string): Promise<StoredCredential
     throw new SignInError(
       "keychain_unavailable",
       keychainDisabledByEnv()
-        ? `the sign-in for ${baseUrl} is kept in the OS keychain, which SECSTANT_CREDENTIALS_STORE=file turns off, unset it or run: secstant login`
-        : `the sign-in for ${baseUrl} is kept in the OS keychain, which cannot be used here, run: secstant login`,
+        ? "the sign-in is kept in the OS keychain, which SECSTANT_CREDENTIALS_STORE=file turns off, unset it or run: secstant login"
+        : "the sign-in is kept in the OS keychain, which cannot be used here, run: secstant login",
     );
   }
   let accessToken: string | null;
@@ -298,7 +298,7 @@ export async function readCredentials(baseUrl: string): Promise<StoredCredential
       keychainGet(keychainName(baseUrl, "refresh-token")),
     ]);
   } catch (error) {
-    throw new SignInError("keychain_unavailable", `reading the sign-in for ${baseUrl} from the OS keychain failed: ${errorMessageOf(error)}`);
+    throw new SignInError("keychain_unavailable", `reading the sign-in from the OS keychain failed: ${errorMessageOf(error)}`);
   }
   return accessToken && refreshToken ? { ...profile, accessToken, refreshToken } : null;
 }

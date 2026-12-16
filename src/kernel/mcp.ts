@@ -1,9 +1,33 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError, type CallToolResult, type RequestId } from "@modelcontextprotocol/sdk/types.js";
 import { errorBody } from "./errors";
 
 export const SIGN_IN_WAIT_MS = 45_000;
+export const USER_ANSWER_MS = 45_000;
+
+type UserAnswer = "accepted" | "declined" | "closed" | "timeout" | "unavailable";
+
+export function canAskUser(server: McpServer): boolean {
+  return server.server.getClientCapabilities()?.elicitation?.form !== undefined;
+}
+
+export async function askUser(
+  server: McpServer,
+  message: string,
+  options: { signal: AbortSignal; requestId: RequestId; timeoutMs: number },
+): Promise<UserAnswer> {
+  try {
+    const { action } = await server.server.elicitInput(
+      { message, requestedSchema: { type: "object", properties: {} } },
+      { signal: options.signal, timeout: options.timeoutMs, relatedRequestId: options.requestId },
+    );
+    return action === "accept" ? "accepted" : action === "decline" ? "declined" : "closed";
+  } catch (error) {
+    options.signal.throwIfAborted();
+    return error instanceof McpError && error.code === ErrorCode.RequestTimeout ? "timeout" : "unavailable";
+  }
+}
 
 interface ServeOptions {
   name: string;

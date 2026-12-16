@@ -1,19 +1,19 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ElicitRequestSchema, ErrorCode, McpError, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
-import { ServiceAuth } from "../src/service/auth";
-import { ServiceContext } from "../src/service/context";
-import { knownIdempotencyKey } from "../src/service/jobs";
+import { PRODUCTION_SERVICE_URL, ServiceAuth } from "../src/service/auth";
+import { ServiceContext, scanUrl, serviceArguments } from "../src/service/context";
+import { knownIdempotencyKey, recallScan, rememberScan, type ResolvedJob } from "../src/service/jobs";
 import { DEFAULT_WAIT_SECONDS, registerServiceTools, ServiceSession } from "../src/service/mcp";
 
 const commit = "a".repeat(40);
@@ -408,6 +408,227 @@ test("requesting a finding before completion points to the MCP wait handle", asy
   await expect(call("scan_get", { scan_id: scanId, finding: 1 })).rejects.toThrow("secstant_wait with wait_id " + wait_id);
   statusOverride = () => Response.json({ id: scanId, status: "completed", findings: [] });
   expect(await call("wait", { wait_id })).toMatchObject({ wait_id, status: "completed" });
+});
+
+async function withDialogs(answer: () => ElicitResult | Promise<ElicitResult>) {
+  await client.close();
+  await server.close();
+  const dialogs: string[] = [];
+  const session = new ServiceSession(new CommandInput([], {}));
+  server = new McpServer(peer);
+  registerServiceTools(server, session);
+  client = new Client(peer, { capabilities: { elicitation: {} } });
+  client.setRequestHandler(ElicitRequestSchema, ({ params }) => {
+    if (!("requestedSchema" in params)) throw new Error("expected a form");
+    expect(params.requestedSchema.properties).toEqual({});
+    dialogs.push(params.message);
+    return answer();
+  });
+  const [local, remote] = InMemoryTransport.createLinkedPair();
+  await server.connect(remote);
+  await client.connect(local);
+  return { session, dialogs };
+}
+
+const accept = (): ElicitResult => ({ action: "accept", content: {} });
+
+test("a paid scan is submitted only after the user accepts the dialog", async () => {
+  const { dialogs } = await withDialogs(accept);
+  const ready = await call("scan_start", target);
+  expect(ready.next).toContain("confirmation dialog");
+  expect(dialogs).toEqual([]);
+  const started = await call("scan_start", ready.scan_arguments);
+  expect(started).toMatchObject({ status: "running", replayed: false });
+  expect(dialogs).toHaveLength(1);
+  expect(dialogs[0]).toContain("acme/example @ aaaaaaaaaaaa");
+  expect(dialogs[0]).toContain("not known without an estimate");
+  expect(await call("scan_start", ready.recovery_arguments)).toMatchObject({ replayed: true });
+  expect(dialogs).toHaveLength(1);
+});
+
+test("declining offers the cost when it is unknown, and the estimate can be cancelled when there is one", async () => {
+  await withDialogs(() => ({ action: "decline" }));
+  const { scan_arguments } = await call("scan_start", target);
+  const unpriced = await call("scan_start", scan_arguments);
+  expect(unpriced.reason).toContain("The user declined");
+  expect(unpriced.next).toContain("secstant_estimate_create");
+  const quote = await call("estimate_create", { ...target, deep_estimate: true });
+  const priced = await call("scan_start", quote.scan_arguments);
+  expect(priced.next).not.toContain("secstant_estimate_create");
+  expect(priced.next).toContain("secstant_estimate_cancel with estimate_id " + estimateId);
+  expect(attempts).toEqual([]);
+});
+
+test("an unfinished, failed or unreadable estimate starts nothing and shows no dialog", async () => {
+  const { dialogs } = await withDialogs(accept);
+  requiresEstimate = true;
+  estimateStatus = "processing";
+  const pending = await call("scan_start", { ...target, deep_estimate: true });
+  const early = await call("scan_start", pending.scan_arguments);
+  expect(early).toMatchObject({ status: "estimate_pending", wait_id: pending.wait_id, scan_arguments: pending.scan_arguments });
+  expect((await call("scan_start", { ...target, estimate_id: estimateId })).status).toBe("estimate_pending");
+  estimateStatus = "failed";
+  await expect(call("scan_start", pending.scan_arguments)).rejects.toThrow("nothing was submitted or charged");
+  statusOverride = () => new Response(null, { status: 404 });
+  await expect(call("scan_start", pending.scan_arguments)).rejects.toThrow();
+  expect(dialogs).toEqual([]);
+  expect(attempts).toEqual([]);
+  statusOverride = undefined;
+  estimateStatus = "completed";
+  expect(await call("scan_start", pending.scan_arguments)).toMatchObject({ status: "running" });
+  expect(dialogs).toHaveLength(1);
+  statusOverride = () => new Response(null, { status: 404 });
+  expect(await call("scan_start", pending.scan_arguments)).toMatchObject({ replayed: true });
+});
+
+for (const [name, answer] of [
+  ["closed", () => ({ action: "cancel" })],
+  ["left unanswered", () => new Promise<ElicitResult>(() => {})],
+] as [string, () => ElicitResult | Promise<ElicitResult>][]) {
+  test(`a dialog ${name} starts nothing, and the conversation can replace one that never appeared`, async () => {
+    const { session, dialogs } = await withDialogs(answer);
+    session.answerMs = 50;
+    const { scan_arguments } = await call("scan_start", target);
+    const early = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
+    expect(early).toMatchObject({ status: "not_started", scan_arguments });
+    expect(dialogs).toHaveLength(1);
+    expect(await call("scan_start", early.scan_arguments)).toMatchObject({ status: "not_started" });
+    expect(dialogs).toHaveLength(2);
+    expect(attempts).toEqual([]);
+    expect(await call("scan_start", { ...scan_arguments, dialog_not_shown: true })).toMatchObject({ status: "running" });
+    expect(dialogs).toHaveLength(2);
+    expect((await call("scan_start", target)).next).toContain("tell the user");
+  });
+}
+
+test("a client that fails to show the dialog falls back to the conversation", async () => {
+  const { dialogs } = await withDialogs(() => { throw new McpError(ErrorCode.MethodNotFound, "no dialogs"); });
+  const { scan_arguments } = await call("scan_start", target);
+  const fallback = await call("scan_start", scan_arguments);
+  expect(fallback).toMatchObject({ status: "confirmation_required", scan_arguments });
+  expect(fallback.next).toContain("In the conversation");
+  expect(attempts).toEqual([]);
+  expect(await call("scan_start", fallback.scan_arguments)).toMatchObject({ status: "running" });
+  expect(dialogs).toHaveLength(1);
+});
+
+test("cancelling the tool call while the dialog is open submits nothing", async () => {
+  const shown = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<ElicitResult>();
+  await withDialogs(() => {
+    shown.resolve();
+    return answer.promise;
+  });
+  const { scan_arguments } = await call("scan_start", target);
+  const cancel = new AbortController();
+  const attempt = call("scan_start", scan_arguments, cancel.signal);
+  await shown.promise;
+  cancel.abort();
+  await expect(attempt).rejects.toThrow();
+  answer.resolve(accept());
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(attempts).toEqual([]);
+});
+
+test("scans link to their web page only when the address of the web app is known", async () => {
+  const previous = process.env.SECSTANT_WEB_URL;
+  const page = "https://web.fixture.invalid/scans/";
+  try {
+    delete process.env.SECSTANT_WEB_URL;
+    const unknown = await call("scan_start", (await call("scan_start", target)).scan_arguments);
+    expect(unknown.scan_url).toBeUndefined();
+    expect(unknown.next).not.toContain("scan_url");
+    for (const invalid of ["http://web.fixture.invalid", "not a url"]) {
+      process.env.SECSTANT_WEB_URL = invalid;
+      expect(scanUrl(serviceUrl, scanId)).toBeNull();
+    }
+    process.env.SECSTANT_WEB_URL = "https://web.fixture.invalid/";
+    const started = await call("scan_start", (await call("scan_start", target)).scan_arguments);
+    expect(started.scan_url).toBe(page + started.scan_id);
+    expect(started.next).toContain("follow it at scan_url");
+    statusOverride = () => Response.json({ id: scanId, status: "running" });
+    expect((await call("wait", { wait_id: "scan:" + scanId, timeout_seconds: 1 })).scan_url).toBe(page + scanId);
+    completedWith("code");
+    expect((await call("wait", { wait_id: "scan:" + scanId })).scan_url).toBe(page + scanId);
+    expect((await call("scan_get", { scan_id: scanId })).scan_url).toBe(page + scanId);
+    expect(serviceArguments(PRODUCTION_SERVICE_URL)).toEqual([]);
+    expect(scanUrl(PRODUCTION_SERVICE_URL, scanId)).toBe("https://secstant.sigmaprime.io/scans/" + scanId);
+  } finally {
+    if (previous === undefined) delete process.env.SECSTANT_WEB_URL;
+    else process.env.SECSTANT_WEB_URL = previous;
+  }
+});
+
+test("a recovered scan keeps a known start time and never invents one", () => {
+  const job = {
+    account: { company: { id: accountId } }, repository: { url: "https://github.com/acme/example" }, commitSha: commit, baseSha: null, scope: [], teamId: null,
+  } as unknown as ResolvedJob;
+  rememberScan(serviceUrl, scanId, job, { replayed: true });
+  expect(recallScan(serviceUrl, scanId)).toMatchObject({ id: scanId, commitSha: commit });
+  expect(recallScan(serviceUrl, scanId)?.createdAt).toBeUndefined();
+  const started = "scan_" + crypto.randomUUID();
+  rememberScan(serviceUrl, started, job, { replayed: false });
+  const createdAt = recallScan(serviceUrl, started)?.createdAt;
+  expect(createdAt).toBeNumber();
+  rememberScan(serviceUrl, started, job, { replayed: true });
+  expect(recallScan(serviceUrl, started)?.createdAt).toBe(createdAt!);
+});
+
+function completedWith(snippet: string) {
+  const findings = ["low", "critical", "high"].map((severity) => ({
+    title: `${severity} issue`,
+    description: "What happens",
+    severity,
+    details: [{ file_path: "src/a.ts", snippet, explanation: "Why", fix: "Do this" }],
+  }));
+  statusOverride = () => Response.json({ id: scanId, status: "completed", findings });
+}
+
+test("several findings come back in one call, in the order asked for", async () => {
+  completedWith("code");
+  const brief = await call("scan_get", { scan_id: scanId, findings: [3, 1, 3] });
+  expect(brief.findings.map((entry: { number: number; title: string }) => [entry.number, entry.title])).toEqual([[3, "low issue"], [1, "critical issue"]]);
+  expect(brief.findings[0].details).toEqual([{ file_path: "src/a.ts", explanation: "Why" }]);
+  expect(brief.remaining_findings).toEqual([]);
+  const full = await call("scan_get", { scan_id: scanId, findings: [2], detail: "full" });
+  expect(full.findings[0]).toMatchObject({ number: 2, details: [{ snippet: "code", fix: "Do this" }] });
+  expect(full.next).toBeUndefined();
+  await expect(call("scan_get", { scan_id: scanId, findings: [1, 4] })).rejects.toThrow("has no finding 4");
+  await expect(call("scan_get", { scan_id: scanId, finding: 1, findings: [2] })).rejects.toThrow("not both");
+});
+
+test("a reply over the size limit lists the findings left to read", async () => {
+  completedWith("x".repeat(70_000));
+  let left = [1, 2, 3];
+  const read: number[] = [];
+  while (left.length > 0) {
+    const reply = await call("scan_get", { scan_id: scanId, findings: left, detail: "full" });
+    expect(reply.findings).toHaveLength(1);
+    read.push(reply.findings[0].number);
+    left = reply.remaining_findings;
+  }
+  expect(read).toEqual([1, 2, 3]);
+});
+
+test("saving findings writes the chosen format and keeps an existing file", async () => {
+  completedWith("code");
+  const markdown = join(configHome, "findings.md");
+  const json = join(configHome, "findings.json");
+  expect(await call("findings_save", { scan_id: scanId, path: markdown })).toEqual({ scan_id: scanId, file: markdown, format: "md", findings: 3 });
+  expect(readFileSync(markdown, "utf8")).toContain("## 1. critical issue");
+  await expect(call("findings_save", { scan_id: scanId, path: markdown, severity: ["high"] })).rejects.toThrow("file_exists");
+  expect(readFileSync(markdown, "utf8")).toContain("## 1. critical issue");
+  await call("findings_save", { scan_id: scanId, path: markdown, severity: ["high"], overwrite: true });
+  expect(readFileSync(markdown, "utf8")).not.toContain("critical issue");
+  await call("findings_save", { scan_id: scanId, path: json });
+  expect(JSON.parse(readFileSync(json, "utf8"))).toMatchObject({ scan_id: scanId, finding_count: 3 });
+  await expect(call("findings_save", { scan_id: scanId, path: "findings.md" })).rejects.toThrow("not an absolute path");
+  await expect(call("findings_save", { scan_id: scanId, path: join(configHome, ".bashrc") })).rejects.toThrow("does not end in");
+  await expect(call("findings_save", { scan_id: scanId, path: join(configHome, "missing", "a.md") })).rejects.toThrow("does not exist");
+  statusOverride = () => Response.json({ id: scanId, status: "running" });
+  const early = join(configHome, "early.md");
+  await expect(call("findings_save", { scan_id: scanId, path: early })).rejects.toThrow("scan_not_completed");
+  expect(existsSync(early)).toBe(false);
 });
 
 test("an MCP wait returns the remaining Retry-After when its own deadline expires", async () => {

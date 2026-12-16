@@ -123,9 +123,23 @@ Show the most severe findings of that scan.
 
 ### Guidance
 
-Guidance tells the review what the code does not show: documentation, invariants that must hold, and the threat model. The review treats it as true, so a trusted interface lowers the severity of findings reachable only through it.
-In the CLI, give a file with `--guidance-file <path>` on `estimate create` or `scan start`. With MCP, tell the agent about your documentation, invariants or threat model, and it passes them as guidance.
-Guidance is sent with the scan only and does not change the estimate's cost. It is at most 16384 bytes. Give only text you wrote or approved, with no secrets.
+Optional: give the review context that the code does not show, such as documentation, invariants and the threat model.
+
+In the CLI, pass a text file of up to 16 KB:
+
+```sh
+secstant estimate create owner/repo --guidance-file guidance.md --wait
+```
+
+The printed `secstant scan start` command includes the file.
+
+With MCP, tell the agent what to use:
+
+```text
+Scan owner/repo with Secstant. Use docs/threat-model.md as guidance.
+```
+
+The review treats guidance as true. Findings reachable only through an interface it marks as trusted get a lower severity. Guidance does not change the estimate's cost. Do not include secrets.
 
 ## Security
 

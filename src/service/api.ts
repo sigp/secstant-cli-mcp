@@ -449,6 +449,11 @@ export function accountSummary(
   };
 }
 
+export function costText(usd: number | null | undefined, credits: number | null | undefined): string {
+  if (typeof credits === "number") return `${credits} credit${credits === 1 ? "" : "s"}`;
+  return typeof usd === "number" ? formatUsd(usd) : "-";
+}
+
 export function billingEntry(company: AccountResponse["company"]): readonly ["credits" | "billing", string] {
   const { credits, scanEstimateCostLimitUsd: limit } = company;
   if (credits) return ["credits", `${credits.plan} plan, ${credits.availableCredits} credit${credits.availableCredits === 1 ? "" : "s"} available`];

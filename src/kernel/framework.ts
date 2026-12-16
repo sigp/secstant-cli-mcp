@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import { UsageError, errorBody, errorText, exitCodeOf } from "./errors";
-import { LOGO_PANEL_COLUMNS, StatusLine, besideLogo, printable, type PanelLine } from "./output";
+import { StatusLine, printable, showWelcome, type PanelLine } from "./output";
 
 interface OptionSpec {
   type: "string" | "boolean";
@@ -9,6 +9,7 @@ interface OptionSpec {
   short?: string;
   description: string;
   valueName?: string;
+  hidden?: boolean;
 }
 
 export type OptionSpecs = Record<string, OptionSpec>;
@@ -234,7 +235,7 @@ function resolveCommand(groups: readonly CommandGroup[], argv: readonly string[]
 }
 
 function optionLines(specs: OptionSpecs): string[] {
-  const entries = Object.entries(specs);
+  const entries = Object.entries(specs).filter(([, spec]) => !spec.hidden);
   const labels = entries.map(([name, spec]) => {
     const short = spec.short ? `-${spec.short}, ` : "    ";
     const value = spec.type === "string" ? ` <${spec.valueName ?? "value"}>` : "";
@@ -348,6 +349,15 @@ export class BaseContext {
     this.status.log(text);
   }
 
+  async busy<T>(text: string, run: () => Promise<T>): Promise<T> {
+    this.status.busy(text, true);
+    try {
+      return await run();
+    } finally {
+      this.status.clear();
+    }
+  }
+
   warn(text: string): void {
     this.status.log(`warning: ${text}`);
   }
@@ -373,11 +383,10 @@ export async function main(argv: string[], groups: readonly CommandGroup[]): Pro
     json = resolved.input.flag("json");
     if (!resolved.command || !resolved.group) {
       const unknown = resolved.input.positionals[0];
-      const columns = process.stdout.columns ?? 0;
       const entered = groups.find((group) => group.prefix.join(" ") === resolved.path.join(" "));
       const plain = !unknown && !helpRequested && !resolved.input.flag("help") && !json;
-      if (entered?.welcome && plain && process.stdout.isTTY && columns >= LOGO_PANEL_COLUMNS) {
-        process.stdout.write(`${besideLogo(null, entered.welcome(resolved.input), columns).join("\n")}\n`);
+      if (entered?.welcome && plain && process.stdout.isTTY) {
+        await showWelcome(entered.welcome(resolved.input), process.stdout);
         return 0;
       }
       if (unknown === "secstant" && !helpRequested) {
