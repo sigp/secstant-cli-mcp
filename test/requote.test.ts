@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ElicitRequestSchema, type ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { CommandInput } from "../src/kernel/framework";
 import { ToolError } from "../src/kernel/errors";
 import { HttpTransport, SecstantApiError } from "../src/kernel/http";
@@ -663,6 +663,48 @@ describe("commands and tools", () => {
     const sent = await call("scan_requote", { scan_id: SCAN_ID, answer: "accept", revised_amount: 5 });
     expect(sent).toMatchObject({ isError: false, body: { answer: "queued", wait_id: "scan:" + SCAN_ID, status: "awaiting_approval" } });
     expect(posts(service.requests)).toEqual([`POST /scans/${SCAN_ID}/requote/accept`]);
+  });
+
+  test("the MCP accept is sent only after the user confirms it in the dialog", async () => {
+    await client.close();
+    await server.close();
+    const peer = { name: "requote-test", version: "1" };
+    const questions: string[] = [];
+    const answers: (ElicitResult["action"] | "fails")[] = ["decline", "cancel", "accept", "fails"];
+    server = new McpServer(peer);
+    registerServiceTools(server, new ServiceSession(new CommandInput([], {})));
+    client = new Client(peer, { capabilities: { elicitation: {} } });
+    client.setRequestHandler(ElicitRequestSchema, ({ params }) => {
+      questions.push(params.message);
+      const action = answers.shift()!;
+      if (action === "fails") throw new Error("no dialog");
+      return { action };
+    });
+    const [local, remote] = InMemoryTransport.createLinkedPair();
+    await server.connect(remote);
+    await client.connect(local);
+    service.scan = [held()];
+    const accept = { scan_id: SCAN_ID, answer: "accept", revised_amount: 5 };
+
+    expect((await call("scan_get", { scan_id: SCAN_ID })).body.next).toContain("Do not ask them first");
+    for (const _ of ["decline", "cancel"]) {
+      const kept = await call("scan_requote", accept);
+      expect(kept).toMatchObject({ isError: false, body: { answer: "not_sent", status: "awaiting_approval" } });
+      expect(kept.body.next).toContain("no answer was sent");
+    }
+    expect(questions[0]).toContain("Revised estimate: 5 credits.");
+    expect((await call("scan_get", { scan_id: SCAN_ID })).body.next).toContain("Let the user decide");
+    expect(posts(service.requests)).toEqual([]);
+
+    expect((await call("scan_requote", accept)).body.answer).toBe("queued");
+    expect(posts(service.requests)).toHaveLength(1);
+    const fallback = await call("scan_requote", accept);
+    expect(fallback.body).toMatchObject({ answer: "not_sent", next: expect.stringContaining("Let the user decide") });
+    expect(posts(service.requests)).toHaveLength(1);
+    expect((await call("scan_requote", accept)).body.answer).toBe("queued");
+    expect((await call("scan_requote", { scan_id: SCAN_ID, answer: "decline" })).body.answer).toBe("queued");
+    expect(questions).toHaveLength(4);
+    expect(posts(service.requests)).toHaveLength(3);
   });
 
   test("the MCP accept compares USD to the cent", async () => {

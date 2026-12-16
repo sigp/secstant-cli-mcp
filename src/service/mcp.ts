@@ -13,7 +13,7 @@ import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Es
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
 import { SignInError } from "./credentials";
-import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, selectFindings, severityCounts, type NumberedFinding } from "./findings";
+import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, repositoriesText, selectFindings, severityCounts, type NumberedFinding } from "./findings";
 import { isObjectId, repositoryLabel } from "./github";
 import {
   ESTIMATE_TYPICAL_SECONDS,
@@ -43,7 +43,7 @@ import {
   type JobInput,
   type ResolvedJob,
 } from "./jobs";
-import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, heldRequote, presentHeld, presentRequote, requoteSummary, sameAmount, type RequoteView } from "./requote";
+import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, amountText, heldRequote, presentHeld, presentRequote, requoteSummary, sameAmount, type RequoteView } from "./requote";
 import { requireMinimumVersion } from "./update";
 
 type JobHandle = { kind: "scan" | "estimate"; id: string };
@@ -73,13 +73,16 @@ const DIALOG_DECISION =
 const REQUOTE_DECISION =
   "Tell the user the original and the revised estimate from `requote` (in its `unit`), that accepting resumes the scan and charges it up to the revised estimate, and that declining stops it without a charge. Let the user decide. Then call secstant_scan_requote with their answer. Do not call secstant_wait for this scan before an answer was sent: nothing changes until then.";
 
+const REQUOTE_DIALOG =
+  "Write one sentence to the user with the original and the revised estimate from `requote` (in its `unit`), then in the same turn call secstant_scan_requote with answer accept and requote.revised as revised_amount. That call is how the user is asked: it shows them a confirmation dialog with both prices, and sends the accept only when they confirm. Do not ask them first, in the conversation or with a question tool, because they would have to confirm twice. If the user already said to stop the scan, call it with answer decline instead. Do not call secstant_wait for this scan before an answer was sent: nothing changes until then.";
+
 export const SERVICE_MCP_INSTRUCTIONS = [
   "Secstant scans GitHub repositories for security vulnerabilities through the Secstant service, under the user's Sigma Prime account. A scan is charged to the account.",
   "The service scans a commit on GitHub, not local files. When the user asks to scan a local checkout, use its GitHub remote, tell the user which branch or commit will be scanned, and warn them if the checkout has changes that are not committed and pushed.",
   "Flow: secstant_account (credits, cost limit, teams) -> secstant_scan_start -> secstant_wait -> secstant_scan_get.",
-  "A scan whose expected cost exceeds its estimate is paused by the service with status awaiting_approval and a `requote` holding the original and the revised estimate. secstant_wait and secstant_scan_get return it. " + REQUOTE_DECISION + " When `requote.can_answer` is false, the user may not answer it: follow `next` instead. After an answer, secstant_wait reports what became of it: the scan runs on, has failed with estimate_not_accepted, or is awaiting_approval again because the answer was not applied.",
+  "A scan whose expected cost exceeds its estimate is paused by the service with status awaiting_approval and a `requote` holding the original and the revised estimate. secstant_wait and secstant_scan_get return it. Accepting resumes the scan and charges it up to the revised estimate. Declining stops it without a charge. Follow the `next` of that result to get the user's decision. When `requote.can_answer` is false, the user may not answer it. After an answer, secstant_wait reports what became of it: the scan runs on, has failed with estimate_not_accepted, or is awaiting_approval again because the answer was not applied.",
   "When the service requires an estimate and secstant_scan_start has no estimate_id, it creates the estimate and returns status estimate_pending with wait_id estimate:<id> and scan_arguments. Pass that wait_id to secstant_wait until the estimate is completed, then follow the `next` of its result. scan_arguments carry the estimate_id and the exact commit, base, scope and team of the estimate.",
-  "Starting a scan is the user's decision. When the client can show dialogs, secstant_scan_start asks the user to confirm before it submits, and returns status not_started when they did not. Otherwise no tool asks the user, so get their decision in the conversation first. The `next` of a result says which of the two applies.",
+  "Starting a scan is the user's decision. When the client can show dialogs, secstant_scan_start asks the user to confirm before it submits, and returns status not_started when they did not. secstant_scan_requote asks the same way before it sends an accept, and returns answer not_sent when they did not confirm. Otherwise no tool asks the user, so get their decision in the conversation first. The `next` of a result says which of the two applies.",
   "secstant_estimate_create prices a scan without starting it. Use it only when the user wants the cost first.",
   "The service refuses a scan that the account's credits, spend limits or cost limit do not allow. The one check the tools make themselves: secstant_scan_requote does not send an accept that the account's credits or cost limit cannot cover, because the service would end the scan.",
   "A paid submission requires an idempotency_key. If secstant_scan_start returns ready_to_start, that call submitted and charged nothing: follow its `next`. After submission_unknown, retry with the returned scan_arguments. After cancellation or a lost response, add recover: true to the original pinned scan_arguments before resubmitting. If the arguments were lost, check scan history before starting again. Use a fresh key for a new scan.",
@@ -190,7 +193,7 @@ function scanLink(baseUrl: string, scanId: string): { scan_url?: string } {
   return url ? { scan_url: url } : {};
 }
 
-function heldNext(scan: Scan, view: RequoteView): string {
+function heldNext(scan: Scan, view: RequoteView, dialog: boolean): string {
   if (view.answer_pending) {
     return `An answer to the revised estimate is queued and the service has not applied it yet. ${ACCEPT_DELAY} Call secstant_wait with wait_id scan:${scan.id}, and again while it returns running.`;
   }
@@ -198,13 +201,14 @@ function heldNext(scan: Scan, view: RequoteView): string {
     return `The scan is paused because its expected cost exceeds the original estimate. The user's role does not allow them to accept or decline it, so do not ask them to decide. Tell them both prices from \`requote\` and that: ${CANNOT_ANSWER} Do not call secstant_wait for this scan before someone has answered: nothing changes until then.`;
   }
   const refusal = acceptRefusal(view);
+  if (dialog && !refusal) return `The scan is paused because its expected cost exceeds the original estimate. ${REQUOTE_DIALOG}`;
   const blocked = refusal ? ` It cannot be accepted now: ${refusal} The user can decline, or accept once that is resolved.` : "";
   const amount = refusal ? "" : " For accept, pass requote.revised as revised_amount.";
   return `The scan is paused because its expected cost exceeds the original estimate. ${REQUOTE_DECISION}${amount}${blocked}`;
 }
 
 // presented carries the prices of a held scan. Without it, a held scan reports them as unknown.
-function scanResult(baseUrl: string, scan: Scan, page: FindingsPage = {}, presented: RequoteView | null = null): Record<string, unknown> {
+function scanResult(baseUrl: string, scan: Scan, page: FindingsPage = {}, presented: RequoteView | null = null, dialog = false): Record<string, unknown> {
   const done = scan.status === "completed" && Array.isArray(scan.findings);
   const held = scan.status === "awaiting_approval" ? (presented ?? presentRequote(scan.requote ?? {}, null)) : null;
   const running = !done && scan.status !== "failed" && !held;
@@ -221,7 +225,7 @@ function scanResult(baseUrl: string, scan: Scan, page: FindingsPage = {}, presen
     estimated_completion_seconds: running ? (scan.estimated_completion_seconds ?? SCAN_MINIMUM_SECONDS) : null,
     error: withFailureAction(scan).error ?? null,
     ...(held
-      ? { requote: held.answer_pending && !presented ? requoteSummary(scan.requote ?? {}) : held, next: heldNext(scan, held) }
+      ? { requote: held.answer_pending && !presented ? requoteSummary(scan.requote ?? {}) : held, next: heldNext(scan, held, dialog) }
       : scan.requote
         ? { requote: requoteSummary(scan.requote) }
         : {}),
@@ -321,7 +325,7 @@ async function waitForJob(
   handle: JobHandle,
   timeoutSeconds: number | undefined,
   signal: AbortSignal,
-  dialog: boolean,
+  dialog: (scanId?: string) => boolean,
 ): Promise<Record<string, unknown>> {
   let waitId: string | undefined;
   let link: { scan_url?: string } = {};
@@ -353,6 +357,7 @@ async function waitForJob(
             {},
             // An unreadable account or the wait's own deadline leaves the prices unknown. It does not turn a held scan into a running one.
             await heldRequote(service, held, combined, signal),
+            dialog(id),
           )
         : estimateResult(
             await waitForEstimate(service, id, {
@@ -362,7 +367,7 @@ async function waitForJob(
                 remaining = estimate.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS;
               },
             }),
-            dialog,
+            dialog(),
           );
     return { wait_id: waitId, ...result };
   } catch (error) {
@@ -460,8 +465,8 @@ function scanArguments(job: ResolvedJob, estimateId: string | undefined, idempot
   };
 }
 
-function showsDialogs(server: McpServer, session: ServiceSession): boolean {
-  return session.dialogsWork && canAskUser(server);
+function showsDialogs(server: McpServer, session: ServiceSession, unconfirmed?: string): boolean {
+  return session.dialogsWork && canAskUser(server) && !(unconfirmed !== undefined && session.unconfirmedKeys.has(unconfirmed));
 }
 
 function scopeText(scope: readonly string[]): string {
@@ -474,9 +479,11 @@ function scanQuestion(job: ResolvedJob, estimateId: string | undefined, estimate
   return printable([
     `Start a paid scan of ${repositoryLabel(job.repository)} @ ${job.commitSha.slice(0, 12)}?`,
     estimateId ? `Estimated cost: ${cost === "-" ? "not available" : cost}.` : "Cost: not known without an estimate.",
-    `Account: ${job.account.company.name}.`,
-    ...(job.baseSha ? [`Changes since: ${job.baseSha.slice(0, 12)}.`] : []),
-    ...(job.scope.length > 0 ? [`Scope: ${scopeText(job.scope)}.`] : []),
+    [
+      `Account: ${job.account.company.name}.`,
+      ...(job.baseSha ? [`Changes since: ${job.baseSha.slice(0, 12)}.`] : []),
+      ...(job.scope.length > 0 ? [`Scope: ${scopeText(job.scope)}.`] : []),
+    ].join(" "),
   ].join("\n"));
 }
 
@@ -491,6 +498,12 @@ function estimatePending(job: ResolvedJob, estimate: Pick<Estimate, "id" | "esti
     scan_arguments: scanArguments(job, estimate.id, key),
     next: "Call secstant_wait with wait_id until the estimate status is completed, then follow the `next` of its result.",
   };
+}
+
+function unansweredText(session: ServiceSession, answer: "closed" | "timeout"): string {
+  return answer === "closed"
+    ? "The confirmation dialog was closed without an answer."
+    : `The confirmation dialog got no answer within ${Math.round(session.answerMs / 1000)} seconds.`;
 }
 
 async function unconfirmedScan(
@@ -519,11 +532,7 @@ async function unconfirmedScan(
     };
   }
   session.unconfirmedKeys.add(key);
-  const outcome = {
-    declined: "The user declined the scan.",
-    closed: "The confirmation dialog was closed without an answer.",
-    timeout: `The confirmation dialog got no answer within ${Math.round(session.answerMs / 1000)} seconds.`,
-  }[answer];
+  const outcome = answer === "declined" ? "The user declined the scan." : unansweredText(session, answer);
   const question = answer !== "declined"
     ? "ask only whether to show the confirmation again"
     : estimateId
@@ -538,6 +547,42 @@ async function unconfirmedScan(
       "Do not call secstant_scan_start again before they reply. If they then want the scan, call it with scan_arguments to show the dialog again.",
       ...(estimateId ? [`If they say they do not want the scan, call secstant_estimate_cancel with estimate_id ${estimateId}.`] : []),
       "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to start the charged scan, add dialog_not_shown: true.",
+    ].join(" "),
+  };
+}
+
+async function unconfirmedAccept(
+  server: McpServer,
+  session: ServiceSession,
+  scan: Scan,
+  view: RequoteView,
+  account: string,
+  dialogNotShown: boolean | undefined,
+  call: { signal: AbortSignal; requestId: RequestId },
+): Promise<{ reason: string; next: string } | null> {
+  if (!showsDialogs(server, session)) return null;
+  if (dialogNotShown && session.unconfirmedKeys.has(scan.id)) {
+    session.dialogsWork = false;
+    return null;
+  }
+  const question = printable([
+    `Accept the revised estimate of the paid scan of ${repositoriesText(scan) || shortId(scan.id)}?`,
+    `Revised estimate: ${amountText(view.revised, view.unit)}. Original estimate: ${amountText(view.original, view.unit)}.`,
+    `Account: ${account}. Declining keeps the scan paused.`,
+  ].join("\n"));
+  const answer = await askUser(server, question, { ...call, timeoutMs: session.answerMs });
+  if (answer === "accepted") return null;
+  if (answer === "unavailable") {
+    session.dialogsWork = false;
+    return { reason: "This client could not show the confirmation dialog. No answer was sent.", next: heldNext(scan, view, false) };
+  }
+  session.unconfirmedKeys.add(scan.id);
+  return {
+    reason: `${answer === "declined" ? "The user did not confirm the accept." : unansweredText(session, answer)} No answer was sent.`,
+    next: [
+      `Tell the user that no answer was sent and that the scan is still paused, ${answer === "declined" ? "ask whether to stop the scan or leave it paused" : "ask only whether to show the confirmation again"}, and end your turn now.`,
+      "Do not call secstant_scan_requote again before they reply. Send decline only if they say to stop the scan. If they want to accept, call it again with the same arguments to show the dialog again.",
+      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to accept the revised estimate, add dialog_not_shown: true.",
     ].join(" "),
   };
 }
@@ -790,7 +835,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         const scan = await service.getScan(id, { signal: extra.signal });
         if (args.findings) return findingsResult(scan, args.findings, args.detail === "full");
         if (args.finding === undefined) {
-          return scanResult(service.baseUrl, scan, { severities: args.severity, limit: args.limit, offset: args.offset }, await heldRequote(service, scan, extra.signal));
+          return scanResult(service.baseUrl, scan, { severities: args.severity, limit: args.limit, offset: args.offset }, await heldRequote(service, scan, extra.signal), showsDialogs(server, session, id));
         }
         return findingResult(scan, args.finding, args.detail === "full");
       }),
@@ -801,13 +846,14 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
     {
       title: "Answer a revised estimate",
       description:
-        "Answer the revised estimate of a scan that is paused with status awaiting_approval. accept resumes the scan and charges it up to the revised estimate. decline stops the scan without a charge and cannot be undone. Call it only after the user was shown both prices and decided. " +
+        "Answer the revised estimate of a scan that is paused with status awaiting_approval. accept resumes the scan and charges it up to the revised estimate. decline stops the scan without a charge and cannot be undone. When the client can show dialogs, calling it with accept is how the user is asked: the tool shows them both prices, sends the accept only when they confirm, and returns not_sent when they did not. Otherwise it asks nothing, so call it only after the user was shown both prices and decided. It never asks before a decline: send one only when the user said to stop the scan. " +
         "accept needs revised_amount: the `revised` number from the scan's `requote` that the user agreed to. The tool sends nothing when it differs from the current revised estimate, or when the estimate cannot be accepted because of the scan cost limit or the account's credits. " +
         "The service applies the answer after this call returns: pass wait_id to secstant_wait to learn what became of it. If the scan returns to awaiting_approval, the answer was not applied and its `requote.notice` may say why.",
       inputSchema: {
         scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
         answer: z.enum(["accept", "decline"]).describe("The user's decision"),
         revised_amount: z.number().optional().describe("With accept: requote.revised of the scan, in the unit of requote.unit, as shown to the user"),
+        dialog_not_shown: z.boolean().optional().describe("Only after a not_sent result, when the user says that no dialog appeared and decided in the conversation to accept the revised estimate"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
@@ -845,6 +891,8 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
               requote: presented,
             });
           }
+          const unconfirmed = await unconfirmedAccept(server, session, scan, presented, bound.account.company.name, args.dialog_not_shown, extra);
+          if (unconfirmed) return { answer: "not_sent", wait_id: waitId, ...scanResult(service.baseUrl, scan, {}, presented), ...unconfirmed };
         }
         extra.signal.throwIfAborted();
         // No signal: a cancellation after dispatch would leave the outcome unknown.
@@ -852,7 +900,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         if (sent.outcome === "queued") {
           return { answer: "queued", wait_id: waitId, ...scanResult(service.baseUrl, sent.scan), next: queuedNext };
         }
-        const result = scanResult(service.baseUrl, sent.scan, {}, await heldRequote(service, sent.scan, extra.signal));
+        const result = scanResult(service.baseUrl, sent.scan, {}, await heldRequote(service, sent.scan, extra.signal), showsDialogs(server, session, id));
         if (sent.outcome === "refused") return { answer: "not_sent", reason: sent.reason, wait_id: waitId, ...result };
         const next = scanHeld(sent.scan)
           ? "No answer is queued: it was not recorded, or the service dropped it. It is safe to call secstant_scan_requote again."
@@ -903,6 +951,6 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
       annotations: { readOnlyHint: true },
     },
     (args, extra) =>
-      session.run(async (context) => waitForJob(await context.service(), parseJobWaitId(args.wait_id), args.timeout_seconds, extra.signal, showsDialogs(server, session))),
+      session.run(async (context) => waitForJob(await context.service(), parseJobWaitId(args.wait_id), args.timeout_seconds, extra.signal, (scanId) => showsDialogs(server, session, scanId))),
   );
 }
