@@ -80,6 +80,7 @@ export interface JobRequest {
     source_estimate_id?: string;
     description: string;
     build_estimate?: boolean;
+    documentation?: string;
   };
 }
 
