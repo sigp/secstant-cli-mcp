@@ -4,10 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixtureCli } from "./fixtures/cli";
 
-for (const phase of ["required estimate", "scan submission", "scan status", "scan cost lookup", "cost lookup without --wait"] as const) {
+for (const phase of ["required estimate", "scan submission", "scan status"] as const) {
   const kind = phase === "required estimate" ? "estimate" : "scan";
   test.skipIf(process.platform === "win32")(`Ctrl-C during ${phase} prints one recovery command`, async () => {
-    const costLookup = phase === "scan cost lookup" || phase === "cost lookup without --wait";
     const id = (kind === "scan" ? "scan_" : "est_") + "11111111-2222-3333-4444-555555555555";
     const home = mkdtempSync(join(tmpdir(), "secstant-wait-"));
     const reading = Promise.withResolvers<void>();
@@ -38,10 +37,6 @@ for (const phase of ["required estimate", "scan submission", "scan status", "sca
           }
           return Response.json({ id });
         }
-        if (costLookup && path.includes("/estimates/")) {
-          reading.resolve();
-          return new Promise<Response>((resolve) => request.signal.addEventListener("abort", () => resolve(new Response(null, { status: 499 }))));
-        }
         if (path.endsWith("/" + id)) {
           reading.resolve();
           return Response.json({ id, status: completed ? "completed" : kind === "estimate" ? "processing" : "running", findings: [] });
@@ -51,9 +46,8 @@ for (const phase of ["required estimate", "scan submission", "scan status", "sca
     });
     const url = server.url.origin;
     const { run, runPrinted } = fixtureCli(home, { timeout: 4_000 });
-    const quote = costLookup ? ["--estimate", "est_aaaaaaaa-1111-2222-3333-444444444444"] : [];
     const scopes = phase === "scan submission" ? ["--scope=--vendor", "--scope", "user's files"] : ["--scope", "src"];
-    const start = run(["scan", "start", "acme/example", ...scopes, ...quote, "--deep-estimate", ...(phase === "cost lookup without --wait" ? [] : ["--wait"]), "--json", "--service", url]);
+    const start = run(["scan", "start", "acme/example", ...scopes, "--deep-estimate", "--wait", "--json", "--service", url]);
     try {
       const stderr = new Response(start.stderr).text();
       await Promise.race([reading.promise, start.exited.then(async (code) => { throw new Error(`CLI exited ${code}: ${await stderr}`); })]);
@@ -61,7 +55,6 @@ for (const phase of ["required estimate", "scan submission", "scan status", "sca
       expect(await start.exited).toBe(130);
       expect(await new Response(start.stdout).text()).toBe("");
       const output = await stderr;
-      if (costLookup) expect(output).toContain(`Scan ID: ${id}\n`);
       const commands = output.split("\n").filter((line) => line.startsWith("secstant "));
       expect(commands).toHaveLength(1);
       if (phase === "scan submission") {
@@ -414,6 +407,56 @@ test.skipIf(process.platform === "win32")("upgraded and current cached quotes bi
     expect(submitted).toEqual([account, account]);
   } finally {
     await server.stop(true);
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 30_000);
+
+test.skipIf(process.platform === "win32")("scan start submits nothing until its estimate has completed", async () => {
+  const home = mkdtempSync(join(tmpdir(), "secstant-unfinished-quote-"));
+  const { run, runPrinted } = fixtureCli(home);
+  const estimateId = "est_aaaaaaaa-1111-2222-3333-444444444444";
+  let status = "processing";
+  const keys = new Set<string>();
+  const service = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path.endsWith("/company")) return Response.json({ company: { id: "a", name: "Acme" } });
+      if (path.endsWith("/units")) return Response.json({ units: [] });
+      if (path.endsWith("/estimates")) return Response.json({ id: estimateId });
+      if (path.endsWith("/" + estimateId)) {
+        return status === "unavailable" ? new Response(null, { status: 404 }) : Response.json({ id: estimateId, status, estimated_credits: 3 });
+      }
+      if (path.endsWith("/scans") && request.method === "POST") {
+        const key = request.headers.get("Idempotency-Key")!;
+        const replayed = keys.has(key);
+        keys.add(key);
+        return Response.json({ id: "scan_" + key, replayed });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  async function cli(...args: string[]) {
+    const child = run([...args, "--json"], service.url.origin);
+    const code = await child.exited;
+    return { code, result: await new Response(child.stdout).json() };
+  }
+  const start = ["scan", "start", "--estimate", "aaaaaaaa"];
+  try {
+    await cli("estimate", "create", "acme/example", "--deep-estimate");
+    const early = await cli(...start);
+    expect(early).toMatchObject({ code: 1, result: { code: "estimate_pending" } });
+    status = "completed";
+    expect(await runPrinted(early.result.error.slice(early.result.error.indexOf("secstant estimate show"))).exited).toBe(0);
+    expect(keys.size).toBe(0);
+    const started = await cli(...start);
+    expect(started).toMatchObject({ code: 0, result: { replayed: false, estimated_credits: 3 } });
+    status = "unavailable";
+    const key = started.result.idempotency_key;
+    expect(await cli(...start, "--account-id", "a", "--idempotency-key", key)).toMatchObject({ code: 0, result: { replayed: true } });
+    expect(keys.size).toBe(1);
+  } finally {
+    await service.stop(true);
     rmSync(home, { recursive: true, force: true });
   }
 }, 30_000);

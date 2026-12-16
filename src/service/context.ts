@@ -1,13 +1,14 @@
 import { BaseContext, type Channel, type CommandInput } from "../kernel/framework";
-import { HttpTransport, isLoopbackHost, normalizeBaseUrl } from "../kernel/http";
+import { HttpTransport, isSecureUrl, normalizeBaseUrl, type TransportOptions } from "../kernel/http";
 import { ServiceClient } from "./api";
 import { createInterface } from "node:readline/promises";
-import { AuthRegistry, PRODUCTION_SERVICE_URL, ServiceAuth, workosApiUrl, type AccountChoice, type SignInConfig, type SignInOptions, type SignInPrompt } from "./auth";
+import { AuthRegistry, PRODUCTION_SERVICE_URL, ServiceAuth, serviceLabel, workosApiUrl, type AccountChoice, type SignInConfig, type SignInOptions, type SignInPrompt } from "./auth";
 import { SignInError, lastOrganization, storedService, type StoredSignIn } from "./credentials";
 
 interface NamedService {
   name: string;
   baseUrl: string;
+  webUrl: string;
   clientId: string;
 }
 
@@ -25,9 +26,9 @@ interface ServiceContextOptions {
 }
 
 const SERVICES: readonly NamedService[] = [
-  { name: "production", baseUrl: PRODUCTION_SERVICE_URL, clientId: "client_01M261WKCCW7TTV89FSQSTSXTW" },
+  { name: "production", baseUrl: PRODUCTION_SERVICE_URL, webUrl: "https://secstant.sigmaprime.io", clientId: "client_01M261WKCCW7TTV89FSQSTSXTW" },
 ];
-export const DEFAULT_SERVICE_NAME = "production";
+const DEFAULT_SERVICE_NAME = "production";
 
 const SERVICE_NAME = /^[a-z][a-z0-9_-]*$/i;
 
@@ -35,6 +36,26 @@ let serviceAnnounced = false;
 
 function namedService(baseUrl: string): NamedService | null {
   return SERVICES.find((service) => normalizeBaseUrl(service.baseUrl) === baseUrl) ?? null;
+}
+
+export function serviceReference(baseUrl: string): string {
+  return namedService(baseUrl)?.name ?? baseUrl;
+}
+
+function configuredWebUrl(): string | null {
+  const configured = process.env.SECSTANT_WEB_URL?.trim();
+  if (!configured) return null;
+  try {
+    const webUrl = normalizeBaseUrl(configured);
+    return isSecureUrl(webUrl) ? webUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+export function scanUrl(baseUrl: string, scanId: string): string | null {
+  const webUrl = namedService(normalizeBaseUrl(baseUrl))?.webUrl ?? configuredWebUrl();
+  return webUrl && `${webUrl}/scans/${encodeURIComponent(scanId)}`;
 }
 
 function serviceAddress(value: string): string {
@@ -48,14 +69,12 @@ function serviceAddress(value: string): string {
     );
   }
   let baseUrl: string;
-  let address: URL;
   try {
     baseUrl = normalizeBaseUrl(wanted);
-    address = new URL(baseUrl);
   } catch {
     throw new SignInError("unknown_service", `${wanted} is neither a Secstant service name nor a URL`);
   }
-  if (address.protocol !== "https:" && !(address.protocol === "http:" && isLoopbackHost(address.hostname))) {
+  if (!isSecureUrl(baseUrl)) {
     throw new SignInError("insecure_service", `${baseUrl} is neither HTTPS nor a loopback address`);
   }
   return baseUrl;
@@ -98,7 +117,7 @@ export function signInConfigFrom(
 
 export function signInLines(prompt: SignInPrompt): string[] {
   return [
-    `Sign in to Secstant (${prompt.service}) to continue.`,
+    `Sign in to ${serviceLabel(prompt.service)} to continue.`,
     prompt.browserOpened ? `  Browser opened: ${prompt.url}` : `  Open: ${prompt.url}`,
     `  Code: ${prompt.userCode}`,
   ];
@@ -143,9 +162,19 @@ export class ServiceContext extends BaseContext {
     return {
       waitMs: null,
       openBrowser: true,
-      announce: (prompt) => this.info([...signInLines(prompt), "Waiting for the sign-in in the browser..."].join("\n")),
+      announce: (prompt) => {
+        this.info(signInLines(prompt).join("\n"));
+        this.status.busy("Waiting for the sign-in in the browser...");
+      },
       completed: (user, account) => this.info(`Signed in as ${user.email ?? user.id}${account ? `, account ${account}` : ""}.`),
-      ...(process.stdin.isTTY && process.stderr.isTTY ? { choose: chooseAccount } : {}),
+      ...(process.stdin.isTTY && process.stderr.isTTY
+        ? {
+            choose: (accounts: AccountChoice[], preselected: string | null) => {
+              this.status.clear();
+              return chooseAccount(accounts, preselected);
+            },
+          }
+        : {}),
       ...overrides,
     };
   }
@@ -166,15 +195,17 @@ export class ServiceContext extends BaseContext {
   storedSignInOnly(): { auth: ServiceAuth; client: ServiceClient } {
     const { baseUrl } = this.resolveService();
     const auth = new ServiceAuth(baseUrl, null, signInConfigFrom(undefined));
-    return { auth, client: new ServiceClient(new HttpTransport({ baseUrl, userAgent: this.userAgent, auth, retryBudgetMs: 0 })) };
+    return { auth, client: this.client(baseUrl, auth, { retryBudgetMs: 0 }) };
+  }
+
+  private client(baseUrl: string, auth: ServiceAuth, options: Pick<TransportOptions, "retryBudgetMs" | "retryJsonErrors">): ServiceClient {
+    return new ServiceClient(new HttpTransport({ baseUrl, userAgent: this.userAgent, auth, describe: (url) => serviceLabel(baseUrl, url), ...options }));
   }
 
   async service(): Promise<ServiceClient> {
     if (!this.cachedService) {
       const { baseUrl } = this.resolveService();
-      this.cachedService = new ServiceClient(
-        new HttpTransport({ baseUrl, userAgent: this.userAgent, auth: this.auths.for(baseUrl), retryJsonErrors: false }),
-      );
+      this.cachedService = this.client(baseUrl, this.auths.for(baseUrl), { retryJsonErrors: false });
     }
     return this.cachedService;
   }

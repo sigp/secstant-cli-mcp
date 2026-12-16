@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ToolError } from "../kernel/errors";
 import { SecstantApiError, SecstantConnectionError, delay } from "../kernel/http";
-import type { AccountResponse, Estimate, JobAccepted, JobRequest, Scan, ScanListEntry, ServiceClient, Team } from "./api";
+import { jobFailureSentence, type AccountResponse, type Estimate, type JobAccepted, type JobRequest, type Scan, type ScanListEntry, type ServiceClient, type Team } from "./api";
 import { MAX_SCOPE_PATH_LENGTH, checkBaseIsAncestor, invalid, isObjectId, isRequestableRef, isValidScopePath, parseRepository, readAdvertisement, repositoryLabel, resolveRef, type Repository } from "./github";
 import { SignInError, configDir } from "./credentials";
 import { collectEstimationFiles } from "./repository-files";
@@ -310,8 +310,21 @@ async function resolveJobId(kind: "scan" | "estimate", reference: string, page: 
   throw new ToolError("unknown_id", `No recent ${kind} starts with ${reference}. Use the full ID for older jobs.`);
 }
 
+const listedScanDates = new Map<string, string | undefined>();
+
+async function listScans(client: ServiceClient, offset: number, signal?: AbortSignal): Promise<ScanListEntry[]> {
+  const { scans } = await client.listScans({ limit: ID_SEARCH_PAGE, offset }, signal);
+  for (const scan of scans) listedScanDates.set(scan.id, scan.created_date);
+  return scans;
+}
+
+export async function scanCreatedDate(client: ServiceClient, id: string): Promise<string | undefined> {
+  if (!listedScanDates.has(id)) await listScans(client, 0).catch(() => undefined);
+  return listedScanDates.get(id);
+}
+
 export function resolveScanId(client: ServiceClient, reference: string, signal?: AbortSignal): Promise<string> {
-  return resolveJobId("scan", reference, async (offset) => (await client.listScans({ limit: ID_SEARCH_PAGE, offset }, signal)).scans.map((scan) => scan.id));
+  return resolveJobId("scan", reference, async (offset) => (await listScans(client, offset, signal)).map((scan) => scan.id));
 }
 
 export function resolveEstimateId(client: ServiceClient, reference: string, signal?: AbortSignal): Promise<string> {
@@ -325,7 +338,7 @@ export interface RememberedJob {
   baseSha: string | null;
   scope: string[];
   teamId: string | null;
-  createdAt: number;
+  createdAt?: number;
   accountId?: string;
   estimatedCostUsd?: number | null;
   estimatedCredits?: number | null;
@@ -363,8 +376,12 @@ export function rememberEstimate(baseUrl: string, id: string, job: ResolvedJob):
   rememberJob(baseUrl, id, job, { state: "pending" });
 }
 
-export function rememberScan(baseUrl: string, id: string, job: ResolvedJob, cost: { usd?: number | null; credits?: number | null }): void {
-  rememberJob(baseUrl, id, job, { estimatedCostUsd: cost.usd ?? null, estimatedCredits: cost.credits ?? null });
+export function rememberScan(baseUrl: string, id: string, job: ResolvedJob, known: { usd?: number | null; credits?: number | null; replayed: boolean }): void {
+  rememberJob(baseUrl, id, job, {
+    estimatedCostUsd: known.usd ?? null,
+    estimatedCredits: known.credits ?? null,
+    ...(known.replayed ? { createdAt: undefined } : {}),
+  });
 }
 
 export function recallScan(baseUrl: string, id: string): RememberedJob | null {
@@ -442,7 +459,10 @@ function rememberJob(baseUrl: string, id: string, job: ResolvedJob, extra: Parti
     createdAt: Date.now(),
     ...extra,
   };
-  writeJobs(baseUrl, (entries) => [entry, ...entries.filter((other) => other.id !== id)].slice(0, REMEMBERED_JOBS));
+  writeJobs(baseUrl, (entries) => {
+    const earlier = entries.find((other) => other.id === id)?.createdAt;
+    return [typeof earlier === "number" ? { ...entry, createdAt: earlier } : entry, ...entries.filter((other) => other.id !== id)].slice(0, REMEMBERED_JOBS);
+  });
 }
 
 function closeEstimate(baseUrl: string, id: string, state: EstimateState, scanId?: string): void {
@@ -596,6 +616,28 @@ export async function submitEstimate(client: ServiceClient, job: ResolvedJob, op
     outcome = reason;
   }
   throw new ToolError("submission_unknown", `${outcome} after the estimate was sent and it may have been created, check the estimate list before creating another`);
+}
+
+export async function estimateForScan(
+  client: ServiceClient,
+  id: string,
+  { submitted, recover, signal }: { submitted: boolean; recover?: boolean; signal?: AbortSignal },
+): Promise<{ estimate: Estimate | null; unfinished: boolean }> {
+  let estimate: Estimate;
+  try {
+    estimate = await client.getEstimate(id, { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (submitted || recover) return { estimate: null, unfinished: false };
+    throw error;
+  }
+  if (!submitted && estimate.status === "failed") {
+    throw new ToolError(
+      estimate.error?.code ?? "estimation_failed",
+      `estimate ${shortId(id)} failed, nothing was submitted or charged: ${estimate.error ? jobFailureSentence(estimate.error) : "no reason was given"}`,
+    );
+  }
+  return { estimate, unfinished: !submitted && estimate.status !== "completed" };
 }
 
 export async function submitScan(

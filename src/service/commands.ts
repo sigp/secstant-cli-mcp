@@ -3,24 +3,25 @@ import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
 import { cliVersion, type CommandGroup, type CommandInput, type CommandSpec, type OptionSpecs } from "../kernel/framework";
 import { serve } from "../kernel/mcp";
+import { clamp } from "../kernel/motion";
 import {
-  LOGO_HEIGHT,
-  LOGO_PANEL_COLUMNS,
-  besideLogo,
   formatDuration,
   formatTimestamp,
-  formatUsd,
+  motionText,
   printable,
   progressBar,
+  progressView,
   renderKeyValues,
   renderTable,
-  spinnerFrame,
+  serverTimestamp,
+  styled,
   type PanelLine,
 } from "../kernel/output";
 import {
   accountSummary,
   accountText,
   billingEntry,
+  costText,
   jobFailureSentence,
   jobFailureText,
   newIdempotencyKey,
@@ -30,25 +31,27 @@ import {
   type Scan,
   type ServiceClient,
 } from "./api";
-import type { ServiceAuth } from "./auth";
-import { DEFAULT_SERVICE_NAME, ServiceContext } from "./context";
+import { serviceLabel, type ServiceAuth } from "./auth";
+import { ServiceContext, serviceReference } from "./context";
 import {
   countsText,
   completedScan,
   findingByNumber,
   findingFiles,
   findingText,
-  findingsDocument,
-  findingsMarkdown,
+  findingsFileText,
   numberedFindings,
+  repositoriesText,
   selectFindings,
   severityCounts,
 } from "./findings";
 import { repositoryLabel } from "./github";
 import {
   ESTIMATE_TYPICAL_SECONDS,
+  scanCreatedDate,
   WAIT_OUTAGE_LIMIT_MS,
   cancelPendingEstimate,
+  estimateForScan,
   estimateReasonText,
   estimateRequirement,
   findPendingEstimate,
@@ -102,9 +105,9 @@ const EXIT_SIGN_IN_REQUIRED = 3;
 const SIGN_IN_HINT = "run: secstant login";
 
 const JOB_OPTIONS: OptionSpecs = {
-  ref: { type: "string", description: "Branch, tag or commit SHA (default: the default branch)", valueName: "ref" },
+  ref: { type: "string", description: "Branch, tag or full commit SHA (default: the default branch)", valueName: "ref" },
   scope: { type: "string", multiple: true, description: "Repository path to scan (repeatable or comma-separated, default: the whole repository)", valueName: "path" },
-  base: { type: "string", description: "Scan only the changes since this branch, tag or commit SHA", valueName: "ref" },
+  base: { type: "string", description: "Scan only the changes since this branch, tag or full commit SHA", valueName: "ref" },
   "base-last-scan": { type: "boolean", description: "Scan only the changes since the account's last completed scan of the repository" },
   team: { type: "string", description: "Team name or id, required when you are in several teams", valueName: "team" },
   token: { type: "string", description: "GitHub token for a private repository (default: SECSTANT_GITHUB_TOKEN)", valueName: "token" },
@@ -126,7 +129,7 @@ async function showAccount(context: ServiceContext): Promise<void> {
   const [account, teams] = await Promise.all([service.account(), service.teams()]);
   const signedIn = context.serviceAuth(service.baseUrl).stored()?.user ?? null;
   context.output(accountSummary(service.baseUrl, account, teams, signedIn), () =>
-    accountText(service.baseUrl, account, teams, signedIn),
+    accountText(serviceLabel(service.baseUrl), account, teams, signedIn),
   );
 }
 
@@ -165,10 +168,10 @@ const authCommands: CommandSpec<ServiceContext>[] = [
       context.output(
         { service: baseUrl, signed_out: result.removed, session_ended: result.sessionEnded, tokens_removed: result.tokensRemoved },
         () => {
-          if (!result.removed) return `No stored sign-in for ${baseUrl}.`;
+          if (!result.removed) return `No stored sign-in for ${serviceLabel(baseUrl)}.`;
           return result.sessionEnded
-            ? `Signed out of ${baseUrl}.`
-            : `Signed out of ${baseUrl}. The session could not be ended and may stay active until it expires.`;
+            ? `Signed out of ${serviceLabel(baseUrl)}.`
+            : `Signed out of ${serviceLabel(baseUrl)}. The session could not be ended and may stay active until it expires.`;
         },
       );
     },
@@ -197,9 +200,9 @@ async function reachable(baseUrl: string, label: string, userAgent: string): Pro
     await response.body?.cancel().catch(() => undefined);
     return response.ok
       ? { name: "service", status: "ok", detail: label }
-      : { name: "service", status: "fail", detail: `${url} answered HTTP ${response.status}` };
+      : { name: "service", status: "fail", detail: `${serviceLabel(baseUrl, url)} answered HTTP ${response.status}` };
   } catch (error) {
-    return { name: "service", status: "fail", detail: `cannot reach ${url}: ${errorBody(error).message}` };
+    return { name: "service", status: "fail", detail: `cannot reach ${serviceLabel(baseUrl, url)}: ${errorBody(error).message}` };
   }
 }
 
@@ -244,7 +247,7 @@ const statusCommands: CommandSpec<ServiceContext>[] = [
     async run(context) {
       const { baseUrl, name } = context.resolveService();
       const { auth, client } = context.storedSignInOnly();
-      const checks: Check[] = [await reachable(baseUrl, name ? `${baseUrl} (${name})` : baseUrl, context.userAgent)];
+      const checks: Check[] = [await reachable(baseUrl, name ?? baseUrl, context.userAgent)];
       const signIn = auth.stored();
       if (signIn) {
         const tokens = signIn.tokens === "keychain" ? "the OS keychain" : "credentials.json";
@@ -305,11 +308,6 @@ function eta(seconds: number | null | undefined): string {
   return typeof seconds === "number" ? `about ${formatDuration(seconds * 1000)} left` : "";
 }
 
-function costText(usd: number | null | undefined, credits: number | null | undefined): string {
-  if (typeof credits === "number") return `${credits} credit${credits === 1 ? "" : "s"}`;
-  return typeof usd === "number" ? formatUsd(usd) : "-";
-}
-
 function jobLabel(job: ResolvedJob): string {
   const base = job.baseSha ? `, changes since ${job.baseSha.slice(0, 12)}` : "";
   const scope = job.scope.length > 0 ? `, scope ${job.scope.join(", ")}` : "";
@@ -327,7 +325,7 @@ function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { acco
   args.push("--pin-team");
   if (estimateId) args.push("--estimate", estimateId);
   if (idempotencyKey) args.push("--idempotency-key", idempotencyKey, "--recover");
-  args.push("--service", baseUrl);
+  args.push("--service", serviceReference(baseUrl));
   return args.map(commandArgument).join(" ");
 }
 
@@ -372,17 +370,24 @@ type WaitedJob = {
   repositories?: { name: string; commit_sha: string | null; base_commit_sha?: string | null }[];
 };
 
+const FINISH_MS = 700;
+const FINISH_HOLD_MS = 350;
+const OVERDUE = "taking longer than estimated";
+
 function progress(context: ServiceContext, kind: "estimate" | "scan", id: string, started: number, details: Details = [], totalSeconds?: number) {
   let totalMs: number | null = totalSeconds ? totalSeconds * 1000 : null;
-  return (job: WaitedJob) => {
+  let closing: { from: number; clock: number; elapsed: number } | null = null;
+  const poll = (job: WaitedJob) => {
     if (totalMs === null && typeof job.estimated_completion_seconds === "number" && job.estimated_completion_seconds > 0) {
       totalMs = Date.now() - started + job.estimated_completion_seconds * 1000;
     }
     const total = totalMs;
-    const label = `${kind} ${shortId(id)}: ${job.status}`;
+    const status = () => (closing ? "completed" : job.status);
+    const label = () => `${kind} ${shortId(id)}: ${status()}`;
+    const spent = () => closing?.elapsed ?? Date.now() - started;
     const timing = () => {
-      const elapsed = Date.now() - started;
-      const left = total === null ? "" : elapsed < total ? `about ${formatDuration(total - elapsed)} left` : "taking longer than estimated";
+      const elapsed = spent();
+      const left = total === null || closing ? "" : elapsed < total ? `about ${formatDuration(total - elapsed)} left` : OVERDUE;
       return [`${formatDuration(elapsed)} elapsed`, left].filter(Boolean).join(", ");
     };
     const repository = job.repositories?.[0];
@@ -393,28 +398,37 @@ function progress(context: ServiceContext, kind: "estimate" | "scan", id: string
           ? jobDetails({ repository: repository.name, commitSha: repository.commit_sha, baseSha: repository.base_commit_sha ?? null, scope: null })
           : [];
     const animated = (): string | string[] => {
-      const elapsed = Date.now() - started;
-      const ratio = total === null ? null : Math.min(elapsed / total, 0.99);
-      const { columns, rows } = context.status.size();
-      if (ratio !== null && total !== null && columns >= LOGO_PANEL_COLUMNS && rows > LOGO_HEIGHT + 4) {
+      const elapsed = spent();
+      const filled = closing ? 1 - (1 - clamp((performance.now() - closing.clock) / FINISH_MS)) ** 3 : 0;
+      const ratio = total === null ? null : closing ? closing.from + (1 - closing.from) * filled : Math.min(clamp(elapsed / total), 0.99);
+      const percent = ratio === null ? "" : `${Math.floor(ratio * 100)}%`;
+      const motion = motionText((Date.now() - started) / 1000);
+      if (ratio !== null && total !== null) {
         const panel: PanelLine[] = [
           { text: "secstant", style: "bold" },
           { text: kind === "estimate" ? "Estimating the cost of a scan" : "Scanning for security vulnerabilities", style: "dim" },
           "",
           [kind === "estimate" ? "Estimate" : "Scan", shortId(id)],
           ...shown,
-          ["Status", `${spinnerFrame()} ${job.status}`],
-          ["Progress", `${Math.floor(ratio * 100)}%`],
+          ["Status", status(), motion],
+          ["Progress", percent],
           ["Elapsed", formatDuration(elapsed)],
-          ["Remaining", elapsed < total ? `about ${formatDuration(total - elapsed)}` : "taking longer than estimated"],
+          ["Remaining", closing ? formatDuration(0) : elapsed < total ? `about ${formatDuration(total - elapsed)}` : OVERDUE],
         ];
-        return besideLogo(ratio, panel, columns);
+        const view = progressView(ratio, panel, context.status.size());
+        if (view) return view;
       }
-      const bar = ratio === null ? "" : `${progressBar(ratio)} ${Math.floor(ratio * 100)}%  `;
-      return `${spinnerFrame()} ${label}  ${bar}${timing()}`;
+      return `${motion} ${label()}  ${ratio === null ? "" : `${progressBar(ratio)} ${percent}  `}${styled(timing(), "dim")}`;
     };
-    context.status.animate(animated, `${label}, ${timing()}`, label);
+    context.status.animate(animated, `${label()}, ${timing()}`, label());
   };
+  const finish = async (): Promise<void> => {
+    if (totalMs === null || !context.status.live) return;
+    const elapsed = Date.now() - started;
+    closing = { from: Math.min(clamp(elapsed / totalMs), 0.99), clock: performance.now(), elapsed };
+    await new Promise((resolve) => setTimeout(resolve, FINISH_MS + FINISH_HOLD_MS));
+  };
+  return { poll, finish };
 }
 
 function outage(context: ServiceContext, kind: "estimate" | "scan", id: string) {
@@ -446,7 +460,7 @@ async function withInterruptHint<T>(context: ServiceContext, message: string, co
 }
 
 function jobReadCommand(baseUrl: string, action: "scan show" | "estimate show" | "scan findings", ...args: string[]): string {
-  return [`secstant ${action}`, ...args.map(commandArgument), "--service", commandArgument(baseUrl)].join(" ");
+  return [`secstant ${action}`, ...args.map(commandArgument), "--service", commandArgument(serviceReference(baseUrl))].join(" ");
 }
 
 function interruptibleWait<T>(context: ServiceContext, baseUrl: string, kind: "scan" | "estimate", id: string, read: () => Promise<T>): Promise<T> {
@@ -461,30 +475,41 @@ function resolveShowId(context: ServiceContext, service: ServiceClient, kind: "s
   return withInterruptHint(context, `Stopped looking up the ${kind} ID.`, jobReadCommand(service.baseUrl, `${kind} show`, reference, "--wait"), read);
 }
 
+function beganAt(at: number | null | undefined): number | null {
+  return typeof at === "number" && Number.isFinite(at) ? Math.min(at, Date.now()) : null;
+}
+
 async function settledEstimate(context: ServiceContext, service: ServiceClient, id: string, wait: boolean, details?: Details): Promise<Estimate> {
   if (!wait) return service.getEstimate(id);
-  const shown = details ?? rememberedDetails(recallEstimate(service.baseUrl, id));
-  return interruptibleWait(context, service.baseUrl, "estimate", id, () => waitForEstimate(service, id, {
-    onPoll: progress(context, "estimate", id, Date.now(), shown),
-    onOutage: outage(context, "estimate", id),
-  }));
+  const remembered = recallEstimate(service.baseUrl, id);
+  const { estimate, view } = await interruptibleWait(context, service.baseUrl, "estimate", id, async () => {
+    const view = progress(context, "estimate", id, beganAt(remembered?.createdAt) ?? Date.now(), details ?? rememberedDetails(remembered));
+    const estimate = await waitForEstimate(service, id, { onPoll: view.poll, onOutage: outage(context, "estimate", id) });
+    return { estimate, view };
+  });
+  if (estimate.status === "completed") await view.finish();
+  return estimate;
 }
 
 async function settledScan(context: ServiceContext, id: string, wait: boolean, details?: Details, totalSeconds?: number): Promise<Scan> {
   const service = await context.service();
   if (!wait) return service.getScan(id);
-  const shown = details ?? rememberedDetails(recallScan(service.baseUrl, id));
-  return interruptibleWait(context, service.baseUrl, "scan", id, () => waitForScan(service, id, {
-    onPoll: progress(context, "scan", id, Date.now(), shown, totalSeconds),
-    onOutage: outage(context, "scan", id),
-  }));
+  const remembered = recallScan(service.baseUrl, id);
+  const { scan, view } = await interruptibleWait(context, service.baseUrl, "scan", id, async () => {
+    const began = beganAt(remembered?.createdAt) ?? beganAt(serverTimestamp(await scanCreatedDate(service, id))) ?? Date.now();
+    const view = progress(context, "scan", id, began, details ?? rememberedDetails(remembered), totalSeconds);
+    const scan = await waitForScan(service, id, { onPoll: view.poll, onOutage: outage(context, "scan", id) });
+    return { scan, view };
+  });
+  if (scan.status === "completed") await view.finish();
+  return scan;
 }
 
 async function preflight(service: ServiceClient, accountId: string, options: { estimateId?: string; idempotencyKey?: string } = {}): Promise<void> {
   if (options.idempotencyKey && knownIdempotencyKey(service.baseUrl, options.idempotencyKey)) return;
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
-  const serviceArgs = ["--service", service.baseUrl];
+  const serviceArgs = ["--service", serviceReference(service.baseUrl)];
   const quote = pending.remembered;
   const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key);
   const cancel = ["secstant", "estimate", "cancel", quote.id, ...serviceArgs].map(commandArgument).join(" ");
@@ -529,9 +554,13 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
     positionals: { min: 1, max: 1 },
     async run(context, input) {
       await requireMinimumVersion(cliVersion());
-      const { job, service } = await prepareJob(await context.service(), jobInput(input));
-      await preflight(service, job.account.company.id);
-      const accepted = await submitEstimate(service, job, { deep: input.flag("deep-estimate") });
+      const client = await context.service();
+      const { job, service } = await context.busy("Preparing the estimate", async () => {
+        const prepared = await prepareJob(client, jobInput(input));
+        await preflight(prepared.service, prepared.job.account.company.id);
+        return prepared;
+      });
+      const accepted = await context.busy("Submitting the estimate", () => submitEstimate(service, job, { deep: input.flag("deep-estimate") }));
       rememberEstimate(service.baseUrl, accepted.id, job);
       const seconds = accepted.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS;
       const next = scanCommand(service.baseUrl, job, accepted.id);
@@ -624,24 +653,13 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
-function repositoriesText(scan: Pick<Scan, "repositories">): string | undefined {
-  const text = (scan.repositories ?? [])
-    .map((repo) => {
-      const commit = repo.commit_sha ? ` @ ${repo.commit_sha.slice(0, 12)}` : "";
-      const base = repo.base_commit_sha ? ` (changes since ${repo.base_commit_sha.slice(0, 12)})` : "";
-      return `${repo.name}${commit}${base}`;
-    })
-    .join(", ");
-  return text || undefined;
-}
-
 function scanText(scan: Scan, severities: readonly string[], baseUrl: string): string {
   const done = scanSettled(scan) && scan.status === "completed";
   const lines = [
     renderKeyValues([
       ["scan", scan.id],
       ["status", scan.status === "completed" && !done ? "processing" : scan.status],
-      ["repository", repositoriesText(scan)],
+      ["repository", repositoriesText(scan) || undefined],
       ...(done ? ([["cost", costText(scan.cost_usd, scan.credits)]] as const) : []),
       ...(!scanSettled(scan) ? ([["remaining", eta(scan.estimated_completion_seconds)]] as const) : []),
       ...(typeof scan.notes === "string" && scan.notes ? ([["notes", scan.notes]] as const) : []),
@@ -650,7 +668,7 @@ function scanText(scan: Scan, severities: readonly string[], baseUrl: string): s
   ];
   if (done) {
     const all = numberedFindings(scan);
-    const selected = selectFindings(scan, severities);
+    const selected = selectFindings(all, severities);
     const counts = countsText(severityCounts(all));
     lines.push(
       "",
@@ -667,6 +685,7 @@ function scanText(scan: Scan, severities: readonly string[], baseUrl: string): s
       lines.push("");
       if (selected.length > 0) lines.push(`One finding in full: ${jobReadCommand(baseUrl, "scan show", scan.id, "--finding", String(selected[0].number))}`);
       lines.push(`All findings: ${jobReadCommand(baseUrl, "scan findings", scan.id)}`);
+      lines.push(`Save them to a file: ${jobReadCommand(baseUrl, "scan findings", scan.id, "--out", "findings.md")}`);
     }
   }
   return lines.join("\n");
@@ -698,6 +717,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     details: [
       "Charged to the account's credits. Asks for no confirmation.",
       "With --estimate alone, the scan uses the repository, commit, base, scope and team of that estimate.",
+      "An estimate must have completed before its scan starts.",
       "While an estimate created on this computer is pending, only its own scan starts. `estimate cancel` clears it.",
       "Without --estimate, an estimate is created first when the service requires one. The command prints its cost, then submits the scan.",
       "If the outcome is unknown after sending, run the complete printed recovery command with the original account and key.",
@@ -731,27 +751,38 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       if (remembered?.accountId && expectedAccountId !== undefined && remembered.accountId !== expectedAccountId) {
         throw new ToolError("account_mismatch", "The specified account differs from the account that created this estimate.");
       }
-      const { job, service } = await prepareJob(client, {
-        ...jobInput(input, remembered),
-        expectedAccountId: remembered?.accountId ?? expectedAccountId,
-        recover,
-        pinTeam: input.flag("pin-team") || (useRememberedTarget && remembered !== null),
+      const { job, service } = await context.busy("Preparing the scan", async () => {
+        const prepared = await prepareJob(client, {
+          ...jobInput(input, remembered),
+          expectedAccountId: remembered?.accountId ?? expectedAccountId,
+          recover,
+          pinTeam: input.flag("pin-team") || (useRememberedTarget && remembered !== null),
+        });
+        await preflight(prepared.service, prepared.job.account.company.id, { estimateId: remembered?.id ?? reference, idempotencyKey: given });
+        return prepared;
       });
-      await preflight(service, job.account.company.id, { estimateId: remembered?.id ?? reference, idempotencyKey: given });
       context.info(`Account: ${job.account.company.name}`);
       const idempotencyKey = given ?? (remembered?.state === "pending" ? remembered.scanAttempt?.key : undefined) ?? newIdempotencyKey();
       let estimateId = remembered?.id ?? reference;
-      // With an old cache entry, only the service can establish that the current account owns the quote.
-      // A pinned recovery must still work if the original quote has since become unavailable.
-      let estimate: Estimate | null = remembered && !remembered.accountId && !recover
-        ? await service.getEstimate(remembered.id)
-        : null;
+      let estimate: Estimate | null = null;
+      if (estimateId) {
+        const id = estimateId;
+        const submitted = knownIdempotencyKey(service.baseUrl, idempotencyKey);
+        const read = await context.busy("Checking the estimate", () => estimateForScan(service, id, { submitted, recover }));
+        if (read.unfinished) {
+          throw new ToolError(
+            "estimate_pending",
+            `estimate ${shortId(id)} has not completed, nothing was submitted or charged, wait for it with: ${jobReadCommand(service.baseUrl, "estimate show", id, "--wait")}`,
+          );
+        }
+        estimate = read.estimate;
+      }
 
       if (!estimateId && !recover) {
         const requirement = estimateRequirement(job.account, job.baseSha !== null);
         if (requirement.required) {
           const reason = estimateReasonText(requirement);
-          const created = await submitEstimate(service, job, { deep: input.flag("deep-estimate") });
+          const created = await context.busy("Submitting the estimate", () => submitEstimate(service, job, { deep: input.flag("deep-estimate") }));
           rememberEstimate(service.baseUrl, created.id, job);
           estimateId = created.id;
           context.info(
@@ -769,16 +800,12 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       const retry = scanCommand(service.baseUrl, job, estimateId, idempotencyKey);
       const recovery = "Use the same account" + (job.token ? " and the same GitHub token in SECSTANT_GITHUB_TOKEN." : ".");
       const accepted = await withInterruptHint(context, `The scan may have been accepted. ${recovery}`, retry, () =>
-        submitScan(service, job, estimateId, idempotencyKey, `${recovery} Retry with: ${retry}`),
+        context.busy("Submitting the scan", () => submitScan(service, job, estimateId, idempotencyKey, `${recovery} Retry with: ${retry}`)),
       );
       context.info(`Scan ID: ${accepted.id}`);
       if (estimateId) markEstimateUsed(service.baseUrl, estimateId, accepted.id);
-      if (estimateId && !estimate) {
-        const id = estimateId;
-        estimate = await interruptibleWait(context, service.baseUrl, "scan", accepted.id, () => service.getEstimate(id).catch(() => null));
-      }
-      rememberScan(service.baseUrl, accepted.id, job, { usd: estimate?.estimated_cost_usd, credits: estimate?.estimated_credits });
       const replayed = accepted.replayed === true;
+      rememberScan(service.baseUrl, accepted.id, job, { usd: estimate?.estimated_cost_usd, credits: estimate?.estimated_credits, replayed });
       const seconds = scanSeconds(accepted, estimate);
       const started = replayed
         ? `Scan ${shortId(accepted.id)} already exists for this idempotency key. No new scan was started.`
@@ -876,7 +903,8 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       const scan = withFailureAction(await settledScan(context, id, input.flag("wait")));
       const number = input.integer("finding", { min: 1 });
       if (number !== undefined) {
-        const found = findingByNumber(completedScan(scan, jobReadCommand(service.baseUrl, "scan show", id, "--wait")), number);
+        const completed = completedScan(scan, jobReadCommand(service.baseUrl, "scan show", id, "--wait"));
+        const found = findingByNumber(id, numberedFindings(completed), number);
         context.output({ scan_id: scan.id, number: found.number, ...found.finding }, () => findingText(found));
         return 0;
       }
@@ -886,7 +914,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
   },
   {
     path: ["scan", "findings"],
-    summary: "Print or save the findings of a completed scan",
+    summary: "Print the findings of a completed scan, or save them with --out <file>",
     usage: "<scan-id>",
     details:
       "Writes every finding in full as Markdown, or as JSON with --json.",
@@ -901,7 +929,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       const id = await resolveScanId(service, input.positional(0, "scan id"));
       const scan = completedScan(await service.getScan(id), jobReadCommand(service.baseUrl, "scan show", id, "--wait"));
       const severities = input.list("severity");
-      const text = format === "json" ? `${JSON.stringify(findingsDocument(scan, severities), null, 2)}\n` : findingsMarkdown(scan, severities);
+      const text = findingsFileText(scan, format, severities);
       const out = input.string("out");
       if (!out) {
         context.print(text);
@@ -909,7 +937,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
       }
       const path = resolve(out);
       writeFileSync(path, printable(text));
-      const count = selectFindings(scan, severities).length;
+      const count = selectFindings(numberedFindings(scan), severities).length;
       context.output({ scan_id: scan.id, format, findings: count, file: path }, () => `Wrote ${count} finding${count === 1 ? "" : "s"} of ${shortId(scan.id)} to ${path}`);
     },
   },
@@ -977,7 +1005,7 @@ const updateCommand: CommandSpec<ServiceContext> = {
       executable,
       current: cliVersion(),
       version: requested,
-      onDownload: (version) => context.info(`Downloading secstant ${version}`),
+      onDownload: (version) => context.status.busy(`Downloading secstant ${version}`),
     });
     context.output(result, () => {
       if (result.updated) return `Updated secstant ${result.from} to ${result.to}.`;
@@ -1020,7 +1048,7 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
           [
             ...signedOut.map(
               (entry) =>
-                `Signed out of ${entry.service}.${entry.session_ended ? "" : " The session could not be ended and may stay active until it expires."}${entry.tokens_removed ? "" : " Its tokens could not be removed from the OS keychain (service name: secstant)."}`,
+                `Signed out of ${serviceLabel(entry.service)}.${entry.session_ended ? "" : " The session could not be ended and may stay active until it expires."}${entry.tokens_removed ? "" : " Its tokens could not be removed from the OS keychain (service name: secstant)."}`,
             ),
             ...(claudeCode === "absent" ? [] : [REMOVAL_TEXT[claudeCode]]),
             ...(hadDirectory ? [`Removed ${directory}`] : []),
@@ -1046,8 +1074,8 @@ function welcome(): PanelLine[] {
     { text: "Security scans for your codebase, developed by Sigma Prime.", style: "dim" },
     "",
     ["Sign in", "secstant login"],
-    ["Estimate", "secstant estimate create <owner/repo>"],
-    ["Scan", "secstant scan start <owner/repo>"],
+    ["Estimate", "secstant estimate create <owner/repo> [--ref <branch|commit>]"],
+    ["Scan", "secstant scan start <owner/repo> [--ref <branch|commit>]"],
     ["Results", "secstant scan show <scan-id>"],
     ["Agents", "secstant mcp install"],
     ["Commands", "secstant --help"],

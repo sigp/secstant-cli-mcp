@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test, type Mock } from "bun:test";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -16,8 +16,11 @@ let respond: (req: IncomingMessage, res: ServerResponse) => void;
 let http: ReturnType<typeof createServer>;
 let client: Client;
 let server: McpServer;
+let clock: Mock<typeof Date.now>;
 
 beforeEach(async () => {
+  const started = Date.now() - performance.now();
+  clock = spyOn(Date, "now").mockImplementation(() => Math.floor(started + performance.now()));
   http = createServer((req, res) => respond(req, res));
   await new Promise<void>(resolve => http.listen(0, "127.0.0.1", resolve));
   const address = http.address();
@@ -36,6 +39,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  clock.mockRestore();
   http.closeAllConnections();
   await Promise.all([new Promise<void>(resolve => http.close(() => resolve())), client.close(), server.close()]);
 });

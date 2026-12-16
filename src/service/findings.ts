@@ -1,7 +1,7 @@
 import { ToolError } from "../kernel/errors";
 import { jobFailureSentence, type Scan, type ScanFinding } from "./api";
 
-interface NumberedFinding {
+export interface NumberedFinding {
   number: number;
   finding: ScanFinding;
 }
@@ -32,18 +32,14 @@ export function numberedFindings(scan: Scan): NumberedFinding[] {
     .map(({ finding }, index) => ({ number: index + 1, finding }));
 }
 
-export function selectFindings(scan: Scan, severities: readonly string[] = []): NumberedFinding[] {
+export function selectFindings(findings: NumberedFinding[], severities: readonly string[] = []): NumberedFinding[] {
   const wanted = new Set(severities.map((severity) => severity.toLowerCase()));
-  const all = numberedFindings(scan);
-  return wanted.size === 0 ? all : all.filter(({ finding }) => wanted.has((finding.severity ?? "").toLowerCase()));
+  return wanted.size === 0 ? findings : findings.filter(({ finding }) => wanted.has((finding.severity ?? "").toLowerCase()));
 }
 
-export function findingByNumber(scan: Scan, number: number): NumberedFinding {
-  const found = numberedFindings(scan).find((entry) => entry.number === number);
-  if (!found) {
-    const count = scan.findings?.length ?? 0;
-    throw new ToolError("unknown_id", `${scan.id} has no finding ${number}, its findings are numbered 1 to ${count}`);
-  }
+export function findingByNumber(scanId: string, findings: readonly NumberedFinding[], number: number): NumberedFinding {
+  const found = findings[number - 1];
+  if (!found) throw new ToolError("unknown_id", `${scanId} has no finding ${number}, its findings are numbered 1 to ${findings.length}`);
   return found;
 }
 
@@ -66,7 +62,7 @@ export function findingFiles(finding: ScanFinding): string[] {
   return [...new Set((finding.details ?? []).map((detail) => detail.file_path).filter(Boolean))];
 }
 
-function repositoryLine(scan: Scan): string {
+export function repositoriesText(scan: Pick<Scan, "repositories">): string {
   return (scan.repositories ?? [])
     .map((repository) => {
       const commit = repository.commit_sha ? ` @ ${repository.commit_sha.slice(0, 12)}` : "";
@@ -76,9 +72,9 @@ function repositoryLine(scan: Scan): string {
     .join(", ");
 }
 
-export function findingsDocument(scan: Scan, severities: readonly string[] = []): Record<string, unknown> {
+function findingsDocument(scan: Scan, severities: readonly string[] = []): Record<string, unknown> {
   const all = numberedFindings(scan);
-  const selected = selectFindings(scan, severities);
+  const selected = selectFindings(all, severities);
   return {
     scan_id: scan.id,
     status: scan.status,
@@ -131,16 +127,16 @@ function findingMarkdown({ number, finding }: NumberedFinding): string {
   return sections.filter(Boolean).join("\n\n");
 }
 
-export function findingsMarkdown(scan: Scan, severities: readonly string[] = []): string {
+function findingsMarkdown(scan: Scan, severities: readonly string[] = []): string {
   const all = numberedFindings(scan);
-  const selected = selectFindings(scan, severities);
+  const selected = selectFindings(all, severities);
   const counts = countsText(severityCounts(all));
   const summary = [
     `Scan \`${scan.id}\``,
     `${all.length} finding${all.length === 1 ? "" : "s"}${counts ? ` (${counts})` : ""}`,
     ...(selected.length !== all.length ? [`${selected.length} shown`] : []),
   ].join(" · ");
-  const sections = [`# Secstant findings: ${repositoryLine(scan) || scan.id}`, summary, ...selected.map(findingMarkdown)];
+  const sections = [`# Secstant findings: ${repositoriesText(scan) || scan.id}`, summary, ...selected.map(findingMarkdown)];
   return `${sections.join("\n\n")}\n`;
 }
 
@@ -167,4 +163,8 @@ export function completedScan(scan: Scan, waitCommand: string): Scan {
     throw new ToolError(scan.error?.code ?? "scan_failed", `${scan.id} failed, so it has no findings: ${scan.error ? jobFailureSentence(scan.error) : "no reason was given"}`);
   }
   throw new ToolError("scan_not_completed", `${scan.id} has not completed yet, wait for it with: ${waitCommand}`);
+}
+
+export function findingsFileText(scan: Scan, format: "json" | "md", severities: readonly string[] = []): string {
+  return format === "json" ? `${JSON.stringify(findingsDocument(scan, severities), null, 2)}\n` : findingsMarkdown(scan, severities);
 }

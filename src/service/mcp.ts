@@ -1,19 +1,25 @@
+import { existsSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { extname, isAbsolute, join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { RequestId } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { SecstantApiError } from "../kernel/http";
 import { errorBody, ToolError } from "../kernel/errors";
 import { cliVersion, type CommandInput } from "../kernel/framework";
-import { McpSessionBase, SIGN_IN_WAIT_MS } from "../kernel/mcp";
-import { accountSummary, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
-import { AuthRegistry } from "./auth";
-import { ServiceContext, signInConfigFrom, signInLines } from "./context";
+import { McpSessionBase, SIGN_IN_WAIT_MS, USER_ANSWER_MS, askUser, canAskUser } from "../kernel/mcp";
+import { printable } from "../kernel/output";
+import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
+import { AuthRegistry, serviceLabel } from "./auth";
+import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
 import { SignInError } from "./credentials";
-import { completedScan, findingByNumber, findingFiles, numberedFindings, selectFindings, severityCounts } from "./findings";
+import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, selectFindings, severityCounts, type NumberedFinding } from "./findings";
 import { isObjectId, repositoryLabel } from "./github";
 import {
   ESTIMATE_TYPICAL_SECONDS,
   SCAN_MINIMUM_SECONDS,
   cancelPendingEstimate,
+  estimateForScan,
   estimateReasonText,
   estimateRequirement,
   findPendingEstimate,
@@ -26,6 +32,7 @@ import {
   resolveScanId,
   retryableWaitError,
   scanSeconds,
+  shortId,
   submitEstimate,
   submitScan,
   validateIdempotencyKey,
@@ -49,22 +56,32 @@ interface JobArguments {
 
 const FINDINGS_PAGE = 5;
 const MAX_FINDINGS_PAGE = 100;
+const FINDINGS_DETAIL_CHARS = 60_000;
 
 const COST_DECISION =
   "tell the user that starting the scan is charged to their account and how much the estimate says it costs, and let the user decide whether to start or cancel.";
 
+const UNPRICED_DECISION =
+  "tell the user the repository and commit, that the scan is charged to their account and that its cost is not known without an estimate, and let the user decide whether to start, to get the cost first with secstant_estimate_create, or not to scan.";
+
+const DIALOG_DECISION =
+  "That call shows the user a confirmation dialog with the repository, the commit and the cost, and submits only when they accept, so do not ask for the same confirmation in the conversation.";
+
 export const SERVICE_MCP_INSTRUCTIONS = [
   "Secstant scans GitHub repositories for security vulnerabilities through the Secstant service, under the user's Sigma Prime account. A scan is charged to the account.",
+  "The service scans a commit on GitHub, not local files. When the user asks to scan a local checkout, use its GitHub remote, tell the user which branch or commit will be scanned, and warn them if the checkout has changes that are not committed and pushed.",
   "Flow: secstant_account (credits, cost limit, teams) -> secstant_scan_start -> secstant_wait -> secstant_scan_get.",
-  "When the service requires an estimate and secstant_scan_start has no estimate_id, it creates the estimate and returns status estimate_pending with wait_id estimate:<id> and scan_arguments. Pass that wait_id to secstant_wait until the estimate is completed. Then " + COST_DECISION + " Call secstant_scan_start again with scan_arguments, which carry the estimate_id and the exact commit, base, scope and team of the estimate, only after the user decided to start.",
+  "When the service requires an estimate and secstant_scan_start has no estimate_id, it creates the estimate and returns status estimate_pending with wait_id estimate:<id> and scan_arguments. Pass that wait_id to secstant_wait until the estimate is completed, then follow the `next` of its result. scan_arguments carry the estimate_id and the exact commit, base, scope and team of the estimate.",
+  "Starting a scan is the user's decision. When the client can show dialogs, secstant_scan_start asks the user to confirm before it submits, and returns status not_started when they did not. Otherwise no tool asks the user, so get their decision in the conversation first. The `next` of a result says which of the two applies.",
   "secstant_estimate_create prices a scan without starting it. Use it only when the user wants the cost first.",
-  "The tools do not ask the user anything and apply no limit of their own: the service refuses a scan that the account's credits, spend limits or cost limit do not allow.",
-  "A paid submission requires an idempotency_key. If secstant_scan_start returns ready_to_start, use its scan_arguments for the authorized scan. After submission_unknown, retry with the returned scan_arguments. After cancellation or a lost response, add recover: true to the original pinned scan_arguments before resubmitting. If the arguments were lost, check scan history before starting again. Use a fresh key for a new scan.",
+  "The tools apply no limit of their own: the service refuses a scan that the account's credits, spend limits or cost limit do not allow.",
+  "A paid submission requires an idempotency_key. If secstant_scan_start returns ready_to_start, that call submitted and charged nothing: follow its `next`. After submission_unknown, retry with the returned scan_arguments. After cancellation or a lost response, add recover: true to the original pinned scan_arguments before resubmitting. If the arguments were lost, check scan history before starting again. Use a fresh key for a new scan.",
   "An estimate created on this computer is pending until a scan uses it or secstant_estimate_cancel clears it. While one is pending, secstant_estimate_create and secstant_scan_start for another scan return code pending_estimate. Ask the user whether to start its scan or cancel it.",
   "Long operations return a wait_id (scan:<id> or estimate:<id>). Pass it to secstant_wait until status is no longer running, waiting at least retry_after_seconds between calls when returned. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.",
   "A private repository needs a GitHub token with read access to its contents in SECSTANT_GITHUB_TOKEN of this server's environment. The tools take no token. When it is missing, ask the user to set it in the MCP server's configuration. Never ask the user to paste a token into the conversation.",
+  "scan_url is the web page of a scan, where the user can follow it and read its findings. Give it to the user as it is. When a result has no scan_url, do not guess an address: the user can ask for the scan by its scan_id. account_page_url manages the account and shows no scans.",
   "Findings have no ids: they are numbered by severity within one scan, and secstant_scan_get takes that number.",
-  `A completed scan returns the counts by severity and its ${FINDINGS_PAGE} most severe findings. secstant_scan_get pages through the rest and opens one finding. Give the user the counts and the findings returned, then ask which finding or severity to open. Do not list every finding. \`secstant scan findings <scan-id> --out <file>\` in a terminal writes all findings to a file.`,
+  `A completed scan returns the counts by severity and its ${FINDINGS_PAGE} most severe findings. secstant_scan_get pages through the rest and opens one finding. Give the user the counts and the findings returned, then ask which finding or severity to open. Do not list every finding. To work on several findings, pass their numbers together in \`findings\` of secstant_scan_get instead of one call each. secstant_findings_save writes the findings in full to a file on this computer.`,
   "The tools need a sign-in. Code sign_in_required means the sign-in page was opened in the user's browser and the message carries its address and code. Show both to the user and call the tool again once they have signed in.",
   "Code account_required means the user has several Secstant accounts and the message names them: ask the user which one and call secstant_account with `account` set to its name, then repeat the tool that failed. Do not choose for the user. secstant_account with `account` also moves a signed-in user to another of their accounts.",
   "Code client_outdated means this secstant is older than the minimum version. For Claude Desktop, install the latest secstant.mcpb and restart Desktop. For a CLI-backed MCP server, run `secstant update` and restart the server.",
@@ -75,7 +92,7 @@ export const DEFAULT_WAIT_SECONDS = 30;
 export const MAX_WAIT_SECONDS = 3600;
 
 const jobInput = {
-  repository: z.string().min(1).describe("GitHub repository: owner/name, github.com/owner/name or https://github.com/owner/name"),
+  repository: z.string().min(1).describe("GitHub repository: owner/name, github.com/owner/name or https://github.com/owner/name. Only commits pushed to GitHub are scanned"),
   ref: z.string().optional().describe("Branch, tag or full commit SHA (default: the default branch)"),
   scope: z.array(z.string()).optional().describe("Repository paths to scan (default: the whole repository)"),
   base: z.string().optional().describe("Scan only the changes since this branch, tag or 40-character commit SHA. Such a scan needs an estimate"),
@@ -102,6 +119,9 @@ class ServiceToolContext extends ServiceContext {
 
 export class ServiceSession extends McpSessionBase<ServiceToolContext> {
   readonly input: CommandInput;
+  readonly unconfirmedKeys = new Set<string>();
+  dialogsWork = true;
+  answerMs = USER_ANSWER_MS;
   readonly auths = new AuthRegistry(
     {
       waitMs: SIGN_IN_WAIT_MS,
@@ -132,7 +152,7 @@ function parseJobWaitId(waitId: string): JobHandle {
   return { kind: match[1] as JobHandle["kind"], id: match[2] };
 }
 
-function estimateResult(estimate: Estimate): Record<string, unknown> {
+function estimateResult(estimate: Estimate, dialog: boolean): Record<string, unknown> {
   const processing = estimate.status === "processing";
   return {
     estimate_id: estimate.id,
@@ -142,7 +162,13 @@ function estimateResult(estimate: Estimate): Record<string, unknown> {
     estimated_scan_seconds: estimate.estimated_scan_seconds ?? null,
     estimated_completion_seconds: processing ? (estimate.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS) : null,
     error: withFailureAction(estimate).error ?? null,
-    ...(estimate.status === "completed" ? { next: `Before a scan is started against this estimate, ${COST_DECISION} If the user decides to start, call secstant_scan_start with the scan_arguments that came with this estimate.` } : {}),
+    ...(estimate.status === "completed"
+      ? {
+          next: dialog
+            ? `Tell the user how much the estimate says the scan costs. If the user wants the scan, call secstant_scan_start with the scan_arguments that came with this estimate. ${DIALOG_DECISION} If the user does not want it, call secstant_estimate_cancel.`
+            : `Before a scan is started against this estimate, ${COST_DECISION} If the user decides to start, call secstant_scan_start with the scan_arguments that came with this estimate.`,
+        }
+      : {}),
   };
 }
 
@@ -152,16 +178,22 @@ interface FindingsPage {
   offset?: number;
 }
 
-function scanResult(scan: Scan, page: FindingsPage = {}): Record<string, unknown> {
+function scanLink(baseUrl: string, scanId: string): { scan_url?: string } {
+  const url = scanUrl(baseUrl, scanId);
+  return url ? { scan_url: url } : {};
+}
+
+function scanResult(baseUrl: string, scan: Scan, page: FindingsPage = {}): Record<string, unknown> {
   const done = scan.status === "completed" && Array.isArray(scan.findings);
   const running = !done && scan.status !== "failed";
   const all = done ? numberedFindings(scan) : [];
-  const selected = done ? selectFindings(scan, page.severities ?? []) : [];
+  const selected = selectFindings(all, page.severities);
   const offset = page.offset ?? 0;
   const shown = selected.slice(offset, offset + (page.limit ?? FINDINGS_PAGE));
   const more = Math.max(0, selected.length - offset - shown.length);
   return {
     scan_id: scan.id,
+    ...scanLink(baseUrl, scan.id),
     status: scan.status === "completed" && !done ? "processing" : scan.status,
     repositories: scan.repositories ?? [],
     estimated_completion_seconds: running ? (scan.estimated_completion_seconds ?? SCAN_MINIMUM_SECONDS) : null,
@@ -189,20 +221,72 @@ function scanResult(scan: Scan, page: FindingsPage = {}): Record<string, unknown
   };
 }
 
-function findingResult(scan: Scan, number: number, full: boolean): Record<string, unknown> {
-  const { finding } = findingByNumber(completedScan(scan, `secstant_wait with wait_id scan:${scan.id}`), number);
-  const identity = { scan_id: scan.id, number };
-  if (full) return { ...identity, ...finding };
+const SNIPPETS_LEFT_OUT = 'The code snippets and fixes are left out; call again with detail "full" to get them.';
+
+function completedForTools(scan: Scan): Scan {
+  return completedScan(scan, `secstant_wait with wait_id scan:${scan.id}`);
+}
+
+function findingFields({ number, finding }: NumberedFinding, full: boolean): Record<string, unknown> {
+  if (full) return { number, ...finding };
   return {
-    ...identity,
+    number,
     severity: finding.severity,
     confidence: finding.confidence ?? null,
     title: finding.title,
     description: finding.description,
     recommendation: finding.recommendation ?? null,
     details: (finding.details ?? []).map((detail) => ({ file_path: detail.file_path, explanation: detail.explanation ?? null })),
-    next: 'The code snippets and fixes are left out; call again with detail "full" to get them.',
   };
+}
+
+function findingResult(scan: Scan, number: number, full: boolean): Record<string, unknown> {
+  const found = findingByNumber(scan.id, numberedFindings(completedForTools(scan)), number);
+  return { scan_id: scan.id, ...findingFields(found, full), ...(full ? {} : { next: SNIPPETS_LEFT_OUT }) };
+}
+
+function findingsResult(scan: Scan, numbers: readonly number[], full: boolean): Record<string, unknown> {
+  const all = numberedFindings(completedForTools(scan));
+  const entries = [...new Set(numbers)].map((number) => findingFields(findingByNumber(scan.id, all, number), full));
+  let count = 0;
+  for (let size = 0; count < entries.length; count += 1) {
+    size += JSON.stringify(entries[count]).length;
+    if (count > 0 && size > FINDINGS_DETAIL_CHARS) break;
+  }
+  const remaining = entries.slice(count).map((entry) => entry.number);
+  const next = [
+    ...(remaining.length > 0 ? ["The reply reached its size limit: call secstant_scan_get again with findings set to remaining_findings."] : []),
+    ...(full ? [] : [SNIPPETS_LEFT_OUT]),
+  ];
+  return {
+    scan_id: scan.id,
+    findings: entries.slice(0, count),
+    remaining_findings: remaining,
+    ...(next.length > 0 ? { next: next.join(" ") } : {}),
+  };
+}
+
+function findingsPath(requested: string | undefined, scanId: string): string {
+  const given = requested?.trim();
+  if (!given) {
+    const downloads = join(homedir(), "Downloads");
+    return join(existsSync(downloads) ? downloads : homedir(), `secstant-${shortId(scanId)}-findings.md`);
+  }
+  const path = /^~[\\/]/.test(given) ? join(homedir(), given.slice(2)) : given;
+  if (!isAbsolute(path)) throw new ToolError("invalid_argument", `${given} is not an absolute path`);
+  if (![".md", ".json"].includes(extname(path).toLowerCase())) throw new ToolError("invalid_argument", `${given} does not end in .md or .json`);
+  return resolve(path);
+}
+
+function saveFindings(path: string, text: string, overwrite: boolean): void {
+  try {
+    writeFileSync(path, text, { flag: overwrite ? "w" : "wx" });
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "EEXIST") throw new ToolError("file_exists", `${path} already exists, choose another path, or call again with overwrite true after the user agreed to replace it`);
+    if (code === "ENOENT") throw new ToolError("write_failed", `the folder of ${path} does not exist`);
+    throw new ToolError("write_failed", `cannot write ${path}: ${errorBody(error).message}`);
+  }
 }
 
 async function waitForJob(
@@ -210,8 +294,10 @@ async function waitForJob(
   handle: JobHandle,
   timeoutSeconds: number | undefined,
   signal: AbortSignal,
+  dialog: boolean,
 ): Promise<Record<string, unknown>> {
   let waitId: string | undefined;
+  let link: { scan_url?: string } = {};
   const timeout = AbortSignal.timeout(Math.min(timeoutSeconds ?? DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS) * 1000);
   const combined = AbortSignal.any([signal, timeout]);
   let remaining: number | null = null;
@@ -221,9 +307,11 @@ async function waitForJob(
     const resolve = handle.kind === "scan" ? resolveScanId : resolveEstimateId;
     const id = await resolve(service, handle.id, combined);
     waitId = jobWaitId({ kind: handle.kind, id });
+    if (handle.kind === "scan") link = scanLink(service.baseUrl, id);
     const result =
       handle.kind === "scan"
         ? scanResult(
+            service.baseUrl,
             await waitForScan(service, id, {
               signal: combined,
               onRateLimit,
@@ -240,6 +328,7 @@ async function waitForJob(
                 remaining = estimate.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS;
               },
             }),
+            dialog,
           );
     return { wait_id: waitId, ...result };
   } catch (error) {
@@ -264,6 +353,7 @@ async function waitForJob(
     return {
       status: "running",
       wait_id: waitId,
+      ...link,
       estimated_completion_seconds: remaining,
       ...(retryAfter > 0 ? { retry_after_seconds: retryAfter, next: `Wait at least ${retryAfter} seconds before calling secstant_wait again.` } : {}),
     };
@@ -335,10 +425,93 @@ function scanArguments(job: ResolvedJob, estimateId: string | undefined, idempot
   };
 }
 
+function showsDialogs(server: McpServer, session: ServiceSession): boolean {
+  return session.dialogsWork && canAskUser(server);
+}
+
+function scopeText(scope: readonly string[]): string {
+  const shown = scope.slice(0, 5).join(", ");
+  return scope.length > 5 ? `${shown} and ${scope.length - 5} more` : shown;
+}
+
+function scanQuestion(job: ResolvedJob, estimateId: string | undefined, estimate: Estimate | null): string {
+  const cost = estimate?.status === "completed" ? costText(estimate.estimated_cost_usd, estimate.estimated_credits) : "-";
+  return printable([
+    `Start a paid scan of ${repositoryLabel(job.repository)} @ ${job.commitSha.slice(0, 12)}?`,
+    estimateId ? `Estimated cost: ${cost === "-" ? "not available" : cost}.` : "Cost: not known without an estimate.",
+    `Account: ${job.account.company.name}.`,
+    ...(job.baseSha ? [`Changes since: ${job.baseSha.slice(0, 12)}.`] : []),
+    ...(job.scope.length > 0 ? [`Scope: ${scopeText(job.scope)}.`] : []),
+  ].join("\n"));
+}
+
+function estimatePending(job: ResolvedJob, estimate: Pick<Estimate, "id" | "estimated_completion_seconds">, reason: string, key: string | undefined): Record<string, unknown> {
+  return {
+    status: "estimate_pending",
+    reason,
+    estimate_id: estimate.id,
+    wait_id: jobWaitId({ kind: "estimate", id: estimate.id }),
+    ...resolvedFields(job),
+    estimated_completion_seconds: estimate.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS,
+    scan_arguments: scanArguments(job, estimate.id, key),
+    next: "Call secstant_wait with wait_id until the estimate status is completed, then follow the `next` of its result.",
+  };
+}
+
+async function unconfirmedScan(
+  server: McpServer,
+  session: ServiceSession,
+  job: ResolvedJob,
+  request: { key: string; submitted: boolean; estimateId?: string; estimate: Estimate | null; recover?: boolean; dialogNotShown?: boolean },
+  call: { signal: AbortSignal; requestId: RequestId },
+): Promise<Record<string, unknown> | null> {
+  const { key, estimateId, estimate } = request;
+  if (request.submitted || !showsDialogs(server, session)) return null;
+  if (request.dialogNotShown && session.unconfirmedKeys.has(key)) {
+    session.dialogsWork = false;
+    return null;
+  }
+  const answer = await askUser(server, scanQuestion(job, estimateId, estimate), { ...call, timeoutMs: session.answerMs });
+  if (answer === "accepted") return null;
+  const prepared = { ...scanArguments(job, estimateId, key), ...(request.recover ? { recover: true } : {}) };
+  if (answer === "unavailable") {
+    session.dialogsWork = false;
+    return {
+      status: "confirmation_required",
+      reason: "This client could not show the confirmation dialog. This call submitted and charged nothing.",
+      scan_arguments: prepared,
+      next: `In the conversation, ${estimateId ? COST_DECISION : UNPRICED_DECISION} Only after the user decided to start, call secstant_scan_start with scan_arguments.`,
+    };
+  }
+  session.unconfirmedKeys.add(key);
+  const outcome = {
+    declined: "The user declined the scan.",
+    closed: "The confirmation dialog was closed without an answer.",
+    timeout: `The confirmation dialog got no answer within ${Math.round(session.answerMs / 1000)} seconds.`,
+  }[answer];
+  const question = answer !== "declined"
+    ? "ask only whether to show the confirmation again"
+    : estimateId
+      ? "ask nothing else"
+      : "offer to get the cost first with secstant_estimate_create";
+  return {
+    status: "not_started",
+    reason: `${outcome} This call submitted and charged nothing.`,
+    scan_arguments: prepared,
+    next: [
+      `Tell the user that the scan was not started and not charged, ${question}, and end your turn now.`,
+      "Do not call secstant_scan_start again before they reply. If they then want the scan, call it with scan_arguments to show the dialog again.",
+      ...(estimateId ? [`If they say they do not want the scan, call secstant_estimate_cancel with estimate_id ${estimateId}.`] : []),
+      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to start the charged scan, add dialog_not_shown: true.",
+    ].join(" "),
+  };
+}
+
 export function registerServiceTools(server: McpServer, session: ServiceSession): void {
   server.registerTool(
     "secstant_account",
     {
+      title: "Show or switch account",
       description:
         "Show the signed-in Secstant user: account, role, permissions, credits, the scan cost limit, whether the plan requires an estimate before a scan, and the teams with their ids. The first call opens the sign-in page in the user's browser when no sign-in is stored. With `account`, signs in to that one of the user's accounts, or moves the sign-in to it. Use it after account_required, with the account the user chose.",
       inputSchema: {
@@ -351,15 +524,18 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         if (wanted) await context.serviceAuth().useAccount(wanted);
         const service = await context.service();
         const [account, teams] = await Promise.all([service.account(), service.teams()]);
-        return accountSummary(service.baseUrl, account, teams, context.serviceAuth(service.baseUrl).stored()?.user ?? null);
+        const summary = accountSummary(serviceLabel(service.baseUrl), account, teams, context.serviceAuth(service.baseUrl).stored()?.user ?? null);
+        const { id, name, accountRole: role, portalUrl } = account.company;
+        return { ...summary, account: { id, name, role, account_page_url: portalUrl } };
       }),
   );
 
   server.registerTool(
     "secstant_estimate_create",
     {
+      title: "Estimate scan cost",
       description:
-        "Price a scan of a GitHub repository through the Secstant service without starting the scan. The price comes from the sizes of the repository's source files and takes about 60 seconds. With deep_estimate true, or with base or base_last_scan, the service builds the repository, which is more exact and takes about 20 minutes or more. Returns estimate_id, wait_id (estimate:<id>) and scan_arguments. Pass wait_id to secstant_wait until status is completed (the result then has the cost, in credits for a credit-billed account and in USD otherwise) and show the cost to the user. Pass scan_arguments to secstant_scan_start only after the user decided to start the scan: the scan must use the estimate's exact commit, base, scope and team. If the user decides not to scan, call secstant_estimate_cancel. The estimate is pending until then and no other estimate or scan starts. secstant_scan_start creates a required estimate by itself, so call this tool only to learn the cost before deciding to scan.",
+        "Price a scan of a GitHub repository through the Secstant service without starting the scan. The price comes from the sizes of the repository's source files and takes about 60 seconds. With deep_estimate true, or with base or base_last_scan, the service builds the repository, which is more exact and takes about 20 minutes or more. Returns estimate_id, wait_id (estimate:<id>) and scan_arguments. Pass wait_id to secstant_wait until status is completed, then follow the `next` of its result. It has the cost, in credits for a credit-billed account and in USD otherwise. The scan must use the estimate's exact commit, base, scope and team, which scan_arguments carry. If the user decides not to scan, call secstant_estimate_cancel. The estimate is pending until then and no other estimate or scan starts. secstant_scan_start creates a required estimate by itself, so call this tool only to learn the cost before deciding to scan.",
       inputSchema: jobInput,
       annotations: { openWorldHint: true },
     },
@@ -385,6 +561,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   server.registerTool(
     "secstant_estimate_get",
     {
+      title: "Show estimate",
       description:
         "Show an estimate: status (processing, completed or failed), estimated cost in credits for a credit-billed account and in USD otherwise, estimated scan time, and when it failed its error with the action to take.",
       inputSchema: { estimate_id: z.string().min(1).describe("Full estimate ID or unique prefix from recent history") },
@@ -394,13 +571,14 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
       session.run(async (context) => {
         const service = await context.service();
         const id = await resolveEstimateId(service, args.estimate_id, extra.signal);
-        return estimateResult(await service.getEstimate(id, { signal: extra.signal }));
+        return estimateResult(await service.getEstimate(id, { signal: extra.signal }), showsDialogs(server, session));
       }),
   );
 
   server.registerTool(
     "secstant_estimate_cancel",
     {
+      title: "Cancel pending estimate",
       description:
         "Clear the pending estimate on this computer so that another estimate or scan can start. Without estimate_id, clears the pending one. The service keeps the estimate. Call it only after the user decided not to start the scan of that estimate.",
       inputSchema: { estimate_id: z.string().optional().describe("Estimate id, or the start of it (default: the pending estimate)") },
@@ -415,10 +593,11 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   server.registerTool(
     "secstant_scan_start",
     {
+      title: "Start a paid scan",
       description:
-        "Scan a GitHub repository for security vulnerabilities through the Secstant service. The scan is charged to the user's account. The tool does not ask the user anything, and the service refuses a scan the account's credits, spend limits or cost limit do not allow. " +
-        "When the service requires an estimate and estimate_id is absent, returns estimate_pending. Wait for the quote, show its cost to the user, and use its scan_arguments only after the user decides to start. " +
-        "When ready to submit, a call without an idempotency_key returns ready_to_start with pinned scan_arguments and a new key. Pass those arguments back to submit. A caller that already has a key can supply it directly. " +
+        "Scan a GitHub repository for security vulnerabilities through the Secstant service. The scan is charged to the user's account. When the client can show dialogs, the tool asks the user to confirm before it submits, and returns not_started when they did not. Otherwise it asks nothing, so get the user's decision in the conversation first. The service refuses a scan the account's credits, spend limits or cost limit do not allow. " +
+        "When the service requires an estimate and estimate_id is absent, or the estimate has not completed, returns estimate_pending. Wait for the quote and follow the `next` of its result. " +
+        "When ready to submit, a call without an idempotency_key returns ready_to_start with pinned scan_arguments and a key, without submitting or charging anything. Follow its `next` to submit them. A caller that already has a key can supply it directly. " +
         "An accepted scan returns scan_id and wait_id. After submission_unknown, reuse the returned scan_arguments. If the response was lost or cancelled, use the original pinned scan_arguments with recover: true.",
       inputSchema: {
         ...jobInput,
@@ -427,10 +606,11 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         account_id: z.string().min(1).optional().describe("Account ID from scan_arguments. Keep it on retries so a change of account is detected."),
         estimate_id: z.string().optional().describe("Full ID or unique prefix of a completed estimate for the same repository, commit, base, scope and team"),
         idempotency_key: z.string().optional().describe("UUID for this scan. Keep it across retries. Omit it to receive one before submission"),
+        dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared and decided in the conversation to start the charged scan"),
       },
       annotations: { openWorldHint: true },
     },
-    (args, { signal }) =>
+    (args, { signal, requestId }) =>
       session.run(async (context) => {
         await requireMinimumVersion(cliVersion());
         const given = validateIdempotencyKey(args.idempotency_key, args.recover, args.account_id);
@@ -452,22 +632,22 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
           if (requirement.required) {
             const created = await submitEstimate(service, job, { deep: args.deep_estimate === true, deepOption: "deep_estimate", signal });
             rememberEstimate(service.baseUrl, created.id, job);
-            return {
-              status: "estimate_pending",
-              reason: `An estimate is required before this scan: ${estimateReasonText(requirement)}.`,
-              estimate_id: created.id,
-              wait_id: jobWaitId({ kind: "estimate", id: created.id }),
-              ...resolvedFields(job),
-              estimated_completion_seconds: created.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS,
-              scan_arguments: scanArguments(job, created.id, given),
-              next: "Call secstant_wait with wait_id until the estimate status is completed, then follow the `next` of its result.",
-            };
+            return estimatePending(job, created, `An estimate is required before this scan: ${estimateReasonText(requirement)}.`, given);
           }
         }
 
+        const remembered = estimateId ? recallEstimate(service.baseUrl, estimateId) : null;
+        const attempt = remembered?.state === "pending" ? remembered.scanAttempt : undefined;
+        const key = given ?? attempt?.key;
+        const submitted = key !== undefined && knownIdempotencyKey(service.baseUrl, key);
+        const { estimate, unfinished } = estimateId
+          ? await estimateForScan(service, estimateId, { submitted, recover: args.recover, signal })
+          : { estimate: null, unfinished: false };
+        if (estimate && unfinished) {
+          return estimatePending(job, estimate, "The estimate of this scan has not completed. This call submitted and charged nothing.", key);
+        }
+
         if (!given) {
-          const estimate = estimateId ? recallEstimate(service.baseUrl, estimateId) : null;
-          const attempt = estimate?.state === "pending" ? estimate.scanAttempt : undefined;
           if (attempt && attempt.accountId !== job.account.company.id) {
             throw new ToolError("account_mismatch", "This scan was submitted under a different account. Switch back before retrying.");
           }
@@ -477,16 +657,29 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
             ...resolvedFields(job),
             scan_arguments: prepared,
             recovery_arguments: { ...prepared, recover: true },
-            next: "Submit the authorized scan with scan_arguments. If that call is cancelled or its response is lost, call secstant_scan_start with recovery_arguments.",
+            next: `This call submitted and charged nothing. ${
+              showsDialogs(server, session)
+                ? `Call secstant_scan_start with scan_arguments. ${DIALOG_DECISION}`
+                : `Unless the user already decided to start this charged scan, ${estimateId ? COST_DECISION : UNPRICED_DECISION} If the user decides to start, call secstant_scan_start with scan_arguments.`
+            } If that call is cancelled or its response is lost, call secstant_scan_start with recovery_arguments.`,
           };
         }
+        const unconfirmed = await unconfirmedScan(
+          server,
+          session,
+          job,
+          { key: given, submitted, estimateId, estimate, recover: args.recover, dialogNotShown: args.dialog_not_shown },
+          { signal, requestId },
+        );
+        if (unconfirmed) return unconfirmed;
         const retry = "use the same account" + (job.token ? " and the same GitHub token in SECSTANT_GITHUB_TOKEN" : "")
           + ", then call secstant_scan_start with the returned scan_arguments to recover the same scan";
         const accepted = await submitScan(service, job, estimateId, given, retry, signal, { ...scanArguments(job, estimateId, given), recover: true });
         if (estimateId) markEstimateUsed(service.baseUrl, estimateId, accepted.id);
-        const estimate = estimateId ? await service.getEstimate(estimateId).catch(() => null) : null;
+        const link = scanLink(service.baseUrl, accepted.id);
         return {
           scan_id: accepted.id,
+          ...link,
           wait_id: jobWaitId({ kind: "scan", id: accepted.id }),
           status: "running",
           replayed: accepted.replayed === true,
@@ -495,7 +688,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
           ...resolvedFields(job),
           team_id: accepted.team_id === undefined ? job.teamId : accepted.team_id,
           estimated_completion_seconds: scanSeconds(accepted, estimate),
-          next: "Call secstant_wait with wait_id until status is completed or failed, then secstant_scan_get for the findings.",
+          next: `Before you call another tool, write to the user that the scan started, that it continues on the Secstant service if this session ends, and that they can ${link.scan_url ? "follow it at scan_url or " : ""}ask for it later by its scan_id. Then call secstant_wait with wait_id until status is completed or failed, then secstant_scan_get for the findings.`,
         };
       }),
   );
@@ -503,6 +696,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   server.registerTool(
     "secstant_scan_list",
     {
+      title: "List scans",
       description: "List the scans of the user's account, newest first: id, status, repository, commit, cost, team and who started it. The service returns no total count.",
       inputSchema: {
         status: z.enum(["pending", "processing", "completed", "failed"]).optional().describe("Only scans with this status"),
@@ -538,32 +732,63 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   server.registerTool(
     "secstant_scan_get",
     {
+      title: "Show scan and findings",
       description:
-        `Show a scan. A completed scan returns its finding counts by severity and its findings ${FINDINGS_PAGE} at a time, most severe first (number, severity, confidence, title, files). offset and limit page through them, severity narrows them, and more_findings says how many are left. Pass \`finding\` to get one finding: description, recommendation and the explanation of each place it is in. With detail "full" it also returns the code snippets and fixes. Findings are numbered by severity, then confidence, within the scan. The service gives them no ids and no line numbers. A failed scan carries its error with the action to take.`,
+        `Show a scan. A completed scan returns its finding counts by severity and its findings ${FINDINGS_PAGE} at a time, most severe first (number, severity, confidence, title, files). offset and limit page through them, severity narrows them, and more_findings says how many are left. Pass \`finding\` to get one finding, or \`findings\` to get several in one call: description, recommendation and the explanation of each place it is in. A reply with several findings stops at a size limit and lists the numbers left in remaining_findings. With detail "full" it also returns the code snippets and fixes. Findings are numbered by severity, then confidence, within the scan. The service gives them no ids and no line numbers. A failed scan carries its error with the action to take.`,
       inputSchema: {
         scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
         severity: z.array(z.string()).optional().describe("Only findings of these severities"),
         limit: z.number().int().min(1).max(MAX_FINDINGS_PAGE).optional().describe(`Number of findings (default ${FINDINGS_PAGE})`),
         offset: z.number().int().min(0).optional().describe("Skip this many findings"),
         finding: z.number().int().min(1).optional().describe("Finding number from the list"),
-        detail: z.enum(["concise", "full"]).optional().describe("With `finding`: concise (default) leaves out code snippets and fixes"),
+        findings: z.array(z.number().int().min(1)).min(1).max(MAX_FINDINGS_PAGE).optional().describe("Several finding numbers from the list. Not together with finding"),
+        detail: z.enum(["concise", "full"]).optional().describe("With `finding` or `findings`: concise (default) leaves out code snippets and fixes"),
       },
       annotations: { readOnlyHint: true },
     },
     (args, extra) =>
       session.run(async (context) => {
+        if (args.finding !== undefined && args.findings) throw new ToolError("invalid_argument", "give finding or findings, not both");
         const service = await context.service();
         const id = await resolveScanId(service, args.scan_id, extra.signal);
         const scan = await service.getScan(id, { signal: extra.signal });
-        if (args.finding === undefined) return scanResult(scan, { severities: args.severity, limit: args.limit, offset: args.offset });
+        if (args.findings) return findingsResult(scan, args.findings, args.detail === "full");
+        if (args.finding === undefined) return scanResult(service.baseUrl, scan, { severities: args.severity, limit: args.limit, offset: args.offset });
         return findingResult(scan, args.finding, args.detail === "full");
+      }),
+  );
+
+  server.registerTool(
+    "secstant_findings_save",
+    {
+      title: "Save findings to a file",
+      description:
+        "Write the findings of a completed scan to a file on this computer, in full with code snippets and fixes, without returning them. Returns the path of the file: tell it to the user. An existing file is kept unless overwrite is true.",
+      inputSchema: {
+        scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
+        path: z.string().optional().describe("Absolute path, or one starting with ~/, ending in .md for Markdown or .json for JSON (default: a Markdown file in the user's Downloads folder, or home folder without one)"),
+        severity: z.array(z.string()).optional().describe("Only findings of these severities"),
+        overwrite: z.boolean().optional().describe("Replace an existing file. Only after the user agreed"),
+      },
+    },
+    (args, extra) =>
+      session.run(async (context) => {
+        const service = await context.service();
+        const id = await resolveScanId(service, args.scan_id, extra.signal);
+        const scan = completedForTools(await service.getScan(id, { signal: extra.signal }));
+        const path = findingsPath(args.path, scan.id);
+        const format = extname(path).toLowerCase() === ".json" ? "json" : "md";
+        extra.signal.throwIfAborted();
+        saveFindings(path, printable(findingsFileText(scan, format, args.severity)), args.overwrite === true);
+        return { scan_id: scan.id, file: path, format, findings: selectFindings(numberedFindings(scan), args.severity).length };
       }),
   );
 
   server.registerTool(
     "secstant_wait",
     {
-      description: `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 1200 seconds, a scan at least 1800.`,
+      title: "Wait for scan or estimate",
+      description: `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.`,
       inputSchema: {
         wait_id: z.string().min(1).describe("scan:<id> or estimate:<id>, with a full ID or a unique prefix from recent history"),
         timeout_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).optional().describe(`Wait limit in seconds (default ${DEFAULT_WAIT_SECONDS})`),
@@ -571,6 +796,6 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
       annotations: { readOnlyHint: true },
     },
     (args, extra) =>
-      session.run(async (context) => waitForJob(await context.service(), parseJobWaitId(args.wait_id), args.timeout_seconds, extra.signal)),
+      session.run(async (context) => waitForJob(await context.service(), parseJobWaitId(args.wait_id), args.timeout_seconds, extra.signal, showsDialogs(server, session))),
   );
 }
