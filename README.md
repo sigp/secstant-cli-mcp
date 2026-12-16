@@ -121,6 +121,12 @@ The scan is charged to the account. If its expected cost exceeds the estimate, t
 Show the most severe findings of that scan.
 ```
 
+### Guidance
+
+Guidance tells the review what the code does not show: documentation, invariants that must hold, and the threat model. The review treats it as true, so a trusted interface lowers the severity of findings reachable only through it.
+In the CLI, give a file with `--guidance-file <path>` on `estimate create` or `scan start`. With MCP, tell the agent about your documentation, invariants or threat model, and it passes them as guidance.
+Guidance is sent with the scan only and does not change the estimate's cost. It is at most 16384 bytes. Give only text you wrote or approved, with no secrets.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md).

@@ -1,6 +1,7 @@
-import { existsSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
+import { errorMessageOf } from "../kernel/http";
 import { cliVersion, type CommandGroup, type CommandInput, type CommandSpec, type OptionSpecs } from "../kernel/framework";
 import { serve } from "../kernel/mcp";
 import { clamp } from "../kernel/motion";
@@ -46,9 +47,10 @@ import {
   selectFindings,
   severityCounts,
 } from "./findings";
-import { repositoryLabel } from "./github";
+import { invalid, repositoryLabel } from "./github";
 import {
   ESTIMATE_TYPICAL_SECONDS,
+  MAX_GUIDANCE_BYTES,
   scanCreatedDate,
   WAIT_OUTAGE_LIMIT_MS,
   cancelPendingEstimate,
@@ -70,8 +72,10 @@ import {
   scanSettled,
   sendRequoteAnswer,
   shortId,
+  storedGuidance,
   submitEstimate,
   submitScan,
+  validateGuidance,
   validateIdempotencyKey,
   waitForEstimate,
   waitForScan,
@@ -120,6 +124,7 @@ const JOB_OPTIONS: OptionSpecs = {
   token: { type: "string", description: "GitHub token for a private repository (default: SECSTANT_GITHUB_TOKEN)", valueName: "token" },
   wait: { type: "boolean", description: "Wait until it ends" },
   "deep-estimate": { type: "boolean", description: "Price the scan by building the repository: more exact, about 20 minutes or more" },
+  "guidance-file": { type: "string", description: "File with guidance for the review: documentation, invariants, threat model (at most 16384 bytes, sent with the scan only)", valueName: "path" },
 };
 
 const PAGING_OPTIONS: OptionSpecs = {
@@ -278,7 +283,83 @@ const statusCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
-export function jobInput(input: CommandInput, remembered: RememberedJob | null = null): JobInput {
+interface Guidance {
+  text: string;
+  path?: string;
+}
+
+function unreadableReason(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | null)?.code;
+  if (code === "ENOENT") return "it does not exist";
+  if (code === "EACCES" || code === "EPERM") return "permission denied";
+  if (code === "EISDIR") return "it is a directory";
+  return code ?? errorMessageOf(error);
+}
+
+function readHead(path: string, limit: number): { bytes: Uint8Array; size: number | null } {
+  const fd = openSync(path, "r");
+  try {
+    const buffer = Buffer.alloc(limit);
+    let length = 0;
+    while (length < limit) {
+      const read = readSync(fd, buffer, length, limit - length, null);
+      if (read === 0) break;
+      length += read;
+    }
+    const stats = fstatSync(fd);
+    return { bytes: buffer.subarray(0, length), size: stats.isFile() ? stats.size : null };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readGuidanceFile(input: CommandInput): Guidance | undefined {
+  const given = input.string("guidance-file");
+  if (given === undefined) return undefined;
+  const path = resolve(given);
+  // Stdin and other device paths can't be read again by a printed command, even when they stat as a redirected file.
+  if (/^\/(dev|proc)\//.test(path)) throw invalid(`cannot read the guidance file ${path}: it is not a regular file`);
+  let stats: Stats;
+  try {
+    stats = statSync(path);
+  } catch (error) {
+    throw invalid(`cannot read the guidance file ${path}: ${unreadableReason(error)}`);
+  }
+  if (stats.isDirectory()) throw invalid(`cannot read the guidance file ${path}: it is a directory`);
+  // Printed commands read the file again later, which a pipe, a terminal or a device can't do, and opening one can block.
+  if (!stats.isFile()) throw invalid(`cannot read the guidance file ${path}: it is not a regular file`);
+  // A few bytes past the limit (room for a BOM) are enough to refuse a huge file without reading it whole.
+  const limit = MAX_GUIDANCE_BYTES + 5;
+  let head: { bytes: Uint8Array; size: number | null };
+  try {
+    head = readHead(path, limit);
+  } catch (error) {
+    throw invalid(`cannot read the guidance file ${path}: ${unreadableReason(error)}`);
+  }
+  if (head.bytes.length === limit) {
+    throw invalid(`the guidance file ${path} is ${head.size ?? `more than ${MAX_GUIDANCE_BYTES}`} bytes and at most ${MAX_GUIDANCE_BYTES} are accepted, shorten it`);
+  }
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(head.bytes);
+  } catch {
+    throw invalid(`cannot read the guidance file ${path}: it is not UTF-8 text`);
+  }
+  const text = validateGuidance(decoded, `the guidance file ${path}`);
+  return text === undefined ? undefined : { text, path };
+}
+
+function cancelCommand(baseUrl: string, id: string): string {
+  return ["secstant", "estimate", "cancel", id, ...serviceArguments(baseUrl)].map(commandArgument).join(" ");
+}
+
+function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidance | undefined {
+  const text = storedGuidance(baseUrl, remembered, cancelCommand(baseUrl, remembered.id));
+  // No path: the retry command must resend this stored text through --estimate alone, not re-read a file that may have changed.
+  return text === undefined ? undefined : { text };
+}
+
+export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: Guidance): JobInput {
   if (input.has("base") && input.flag("base-last-scan")) throw new UsageError("give either --base or --base-last-scan, not both");
   const token = input.string("token") ?? process.env.SECSTANT_GITHUB_TOKEN;
   if (input.positionals[0] === undefined && remembered) {
@@ -293,6 +374,7 @@ export function jobInput(input: CommandInput, remembered: RememberedJob | null =
       scope: remembered.scope,
       team: remembered.teamId ?? undefined,
       token,
+      guidance: guidance?.text,
     };
   }
   return {
@@ -303,6 +385,7 @@ export function jobInput(input: CommandInput, remembered: RememberedJob | null =
     scope: input.list("scope"),
     team: input.string("team"),
     token,
+    guidance: guidance?.text,
   };
 }
 
@@ -320,14 +403,19 @@ function jobLabel(job: ResolvedJob): string {
   return `${repositoryLabel(job.repository)} @ ${job.commitSha.slice(0, 12)}${base}${scope}`;
 }
 
-function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string): string {
-  const repository = typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository);
-  const args = ["secstant", "scan", "start", repository, "--ref", job.commitSha];
-  if (job.baseSha) args.push("--base", job.baseSha);
-  for (const path of job.scope) args.push(`--scope=${path}`);
+function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string, guidanceFile?: string): string {
+  const args = ["secstant", "scan", "start"];
+  // Guidance stored without its file (an estimate made through MCP) reaches the scan only through --estimate alone.
+  const targetFromEstimate = Boolean(job.guidance && !guidanceFile && estimateId);
+  if (!targetFromEstimate) {
+    args.push(typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository), "--ref", job.commitSha);
+    if (job.baseSha) args.push("--base", job.baseSha);
+    for (const path of job.scope) args.push(`--scope=${path}`);
+    if (guidanceFile) args.push("--guidance-file", guidanceFile);
+  }
   const accountId = "account" in job ? job.account.company.id : job.accountId;
   args.push("--account-id", accountId);
-  if (job.teamId) args.push("--team", job.teamId);
+  if (job.teamId && !targetFromEstimate) args.push("--team", job.teamId);
   args.push("--pin-team");
   if (estimateId) args.push("--estimate", estimateId);
   if (idempotencyKey) args.push("--idempotency-key", idempotencyKey, "--recover");
@@ -527,8 +615,9 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
   const quote = pending.remembered;
-  const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key);
-  const cancel = ["secstant", "estimate", "cancel", quote.id, ...serviceArguments(service.baseUrl)].map(commandArgument).join(" ");
+  const cancel = cancelCommand(service.baseUrl, quote.id);
+  storedGuidance(service.baseUrl, quote, cancel);
+  const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key, quote.guidanceFile);
   throw new ToolError("pending_estimate", `estimate ${pending.reference} is pending, start its scan: ${start}, or cancel it: ${cancel}`, null, {
     estimate_id: pending.remembered.id,
     estimate_status: pending.status,
@@ -563,23 +652,25 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       "Prices the scan from the sizes of the repository's source files, in about a minute.",
       "--deep-estimate builds the repository on the service: more exact, about 20 minutes or more. A scan with --base or --base-last-scan always gets a deep estimate.",
       "Prints the `scan start` command for this estimate.",
+      "--guidance-file is not sent with the estimate and does not change its cost. The printed command sends it with the scan.",
       "The estimate is pending until a scan uses it or `estimate cancel` clears it. No other estimate or scan starts while one is pending.",
       "<repository> is owner/name or a github.com URL.",
     ].join("\n"),
     options: JOB_OPTIONS,
     positionals: { min: 1, max: 1 },
     async run(context, input) {
+      const guidance = readGuidanceFile(input);
       await requireMinimumVersion(cliVersion());
       const client = await context.service();
       const { job, service } = await context.busy("Preparing the estimate", async () => {
-        const prepared = await prepareJob(client, jobInput(input));
+        const prepared = await prepareJob(client, jobInput(input, null, guidance));
         await preflight(prepared.service, prepared.job.account.company.id);
         return prepared;
       });
       const accepted = await context.busy("Submitting the estimate", () => submitEstimate(service, job, { deep: input.flag("deep-estimate") }));
-      rememberEstimate(service.baseUrl, accepted.id, job);
+      rememberEstimate(service.baseUrl, accepted.id, job, guidance?.path);
       const seconds = accepted.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS;
-      const next = scanCommand(service.baseUrl, job, accepted.id);
+      const next = scanCommand(service.baseUrl, job, accepted.id, undefined, guidance?.path);
       if (!input.flag("wait")) {
         context.output(
           {
@@ -636,9 +727,10 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       const owner = remembered && !remembered.accountId ? await service.bindAccount().catch(() => null) : null;
       const estimate = withFailureAction(await settledEstimate(context, owner?.client ?? service, id, input.flag("wait")));
       let next: string | null = null;
-      if (estimate.status === "completed" && remembered) {
+      // A cancelled estimate whose guidance was cleared gets no command: it would silently start the scan without it.
+      if (estimate.status === "completed" && remembered && !(remembered.state === "cancelled" && remembered.guidanceCleared)) {
         const accountId = remembered.accountId ?? owner?.account.company.id;
-        if (accountId?.trim()) next = scanCommand(service.baseUrl, { ...remembered, accountId }, id, remembered.scanAttempt?.key);
+        if (accountId?.trim()) next = scanCommand(service.baseUrl, { ...remembered, accountId }, id, remembered.scanAttempt?.key, remembered.guidanceFile);
       }
       context.output({ ...estimate, description: latest?.description ?? null, created_date: latest?.created_date ?? null, scan_command: next }, () =>
         [
@@ -870,7 +962,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     usage: "[repository]",
     details: [
       "Charged to the account's credits. Asks for no confirmation.",
-      "With --estimate alone, the scan uses the repository, commit, base, scope and team of that estimate.",
+      "With --estimate alone, the scan uses the repository, commit, base, scope, team and guidance of that estimate. --guidance-file replaces the guidance.",
       "An estimate must have completed before its scan starts.",
       "While an estimate created on this computer is pending, only its own scan starts. `estimate cancel` clears it.",
       "Without --estimate, an estimate is created first when the service requires one. The command prints its cost, then submits the scan.",
@@ -889,6 +981,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
     },
     positionals: { min: 0, max: 1 },
     async run(context, input) {
+      const fromFile = readGuidanceFile(input);
       await requireMinimumVersion(cliVersion());
       const recover = input.flag("recover");
       const expectedAccountId = input.string("account-id");
@@ -904,12 +997,17 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         );
       }
       const useRememberedTarget = input.positionals[0] === undefined;
+      if (useRememberedTarget && remembered?.state === "cancelled" && remembered.guidanceCleared && !input.has("guidance-file")) {
+        throw invalid(`estimate ${shortId(remembered.id)} was cancelled on this computer and its stored guidance was cleared, give --guidance-file <path> to send guidance, or an empty file to send none`);
+      }
+      // A given file always wins, even a blank one: it means no guidance, not the estimate's.
+      const guidance = input.has("guidance-file") ? fromFile : useRememberedTarget && remembered ? rememberedGuidance(client.baseUrl, remembered) : undefined;
       if (remembered?.accountId && expectedAccountId !== undefined && remembered.accountId !== expectedAccountId) {
         throw new ToolError("account_mismatch", "The specified account differs from the account that created this estimate.");
       }
       const { job, service } = await context.busy("Preparing the scan", async () => {
         const prepared = await prepareJob(client, {
-          ...jobInput(input, remembered),
+          ...jobInput(input, remembered, guidance),
           expectedAccountId: remembered?.accountId ?? expectedAccountId,
           recover,
           pinTeam: input.flag("pin-team") || (useRememberedTarget && remembered !== null),
@@ -939,7 +1037,7 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
         if (requirement.required) {
           const reason = estimateReasonText(requirement);
           const created = await context.busy("Submitting the estimate", () => submitEstimate(service, job, { deep: input.flag("deep-estimate") }));
-          rememberEstimate(service.baseUrl, created.id, job);
+          rememberEstimate(service.baseUrl, created.id, job, guidance?.path);
           estimateId = created.id;
           context.info(
             [
@@ -948,12 +1046,12 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
               "The scan is submitted when the estimate completes.",
             ].join("\n"),
           );
-          estimate = await requiredEstimate(context, service, created.id, scanCommand(service.baseUrl, job, created.id, idempotencyKey), resolvedDetails(job));
+          estimate = await requiredEstimate(context, service, created.id, scanCommand(service.baseUrl, job, created.id, idempotencyKey, guidance?.path), resolvedDetails(job));
         }
       }
 
       context.info(`Idempotency key: ${idempotencyKey}`);
-      const retry = scanCommand(service.baseUrl, job, estimateId, idempotencyKey);
+      const retry = scanCommand(service.baseUrl, job, estimateId, idempotencyKey, guidance?.path);
       const recovery = "Use the same account" + (job.token ? " and the same GitHub token in SECSTANT_GITHUB_TOKEN." : ".");
       const accepted = await withInterruptHint(context, `The scan may have been accepted. ${recovery}`, retry, () =>
         context.busy("Submitting the scan", () => submitScan(service, job, estimateId, idempotencyKey, `${recovery} Retry with: ${retry}`)),

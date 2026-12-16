@@ -35,11 +35,13 @@ import {
   scanSeconds,
   sendRequoteAnswer,
   shortId,
+  storedGuidance,
   submitEstimate,
   submitScan,
   validateIdempotencyKey,
   waitForEstimate,
   waitForScan,
+  validateGuidance,
   type JobInput,
   type ResolvedJob,
 } from "./jobs";
@@ -55,6 +57,7 @@ interface JobArguments {
   base?: string;
   base_last_scan?: boolean;
   team?: string;
+  guidance?: string;
 }
 
 const FINDINGS_PAGE = 5;
@@ -80,6 +83,7 @@ export const SERVICE_MCP_INSTRUCTIONS = [
   "Secstant scans GitHub repositories for security vulnerabilities through the Secstant service, under the user's Sigma Prime account. A scan is charged to the account.",
   "The service scans a commit on GitHub, not local files. When the user asks to scan a local checkout, use its GitHub remote, tell the user which branch or commit will be scanned, and warn them if the checkout has changes that are not committed and pushed.",
   "Flow: secstant_account (credits, cost limit, teams) -> secstant_scan_start -> secstant_wait -> secstant_scan_get.",
+  "If the user has documentation, invariants or a threat model for the repository, pass it as guidance.",
   "A scan whose expected cost exceeds its estimate is paused by the service with status awaiting_approval and a `requote` holding the original and the revised estimate. secstant_wait and secstant_scan_get return it. Accepting resumes the scan and charges it up to the revised estimate. Declining stops it without a charge. Follow the `next` of that result to get the user's decision. When `requote.can_answer` is false, the user may not answer it. After an answer, secstant_wait reports what became of it: the scan runs on, has failed with estimate_not_accepted, or is awaiting_approval again because the answer was not applied.",
   "When the service requires an estimate and secstant_scan_start has no estimate_id, it creates the estimate and returns status estimate_pending with wait_id estimate:<id> and scan_arguments. Pass that wait_id to secstant_wait until the estimate is completed, then follow the `next` of its result. scan_arguments carry the estimate_id and the exact commit, base, scope and team of the estimate.",
   "Starting a scan is the user's decision. When the client can show dialogs, secstant_scan_start asks the user to confirm before it submits, and returns status not_started when they did not. secstant_scan_requote asks the same way before it sends an accept, and returns answer not_sent when they did not confirm. Otherwise no tool asks the user, so get their decision in the conversation first. The `next` of a result says which of the two applies.",
@@ -98,6 +102,9 @@ export const SERVICE_MCP_INSTRUCTIONS = [
   "Errors are JSON {status, code, message}. The message says what to do.",
 ].join(" ");
 
+const GUIDANCE_DESCRIPTION =
+  "Context the code does not show: documentation, invariants that must hold, and the threat model (which callers and inputs are trusted, which features are off by default, what is out of scope). The review treats it as true: an interface it marks trusted lowers the severity of findings reachable only through it, and severity rules it gives are applied. Pass only text the user wrote or approved, and no secrets. At most 16384 bytes.";
+
 export const DEFAULT_WAIT_SECONDS = 30;
 export const MAX_WAIT_SECONDS = 3600;
 
@@ -112,6 +119,7 @@ const jobInput = {
     .boolean()
     .optional()
     .describe("Price the scan by building the repository on the service (about 1200 seconds) instead of from file sizes (about 60 seconds). A scan with base or base_last_scan always uses it"),
+  guidance: z.string().optional().describe(GUIDANCE_DESCRIPTION),
 };
 
 class ServiceToolContext extends ServiceContext {
@@ -409,6 +417,7 @@ function jobInputOf(args: JobArguments): JobInput {
     baseLastScan: args.base_last_scan === true,
     team: args.team,
     token: process.env.SECSTANT_GITHUB_TOKEN,
+    guidance: validateGuidance(args.guidance),
   };
 }
 
@@ -428,6 +437,7 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
   const { remembered } = pending;
+  const guidance = storedGuidance(service.baseUrl, remembered, `call secstant_estimate_cancel with estimate_id ${remembered.id}`);
   throw new ToolError(
     "pending_estimate",
     `estimate ${pending.reference} is pending, start its scan: call secstant_scan_start with the scan_arguments of this error, or cancel it: call secstant_estimate_cancel with the estimate_id of this error`,
@@ -445,6 +455,7 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
         ...(remembered.baseSha ? { base: remembered.baseSha } : {}),
         ...(remembered.scope.length > 0 ? { scope: remembered.scope } : {}),
         ...(remembered.teamId ? { team: remembered.teamId } : {}),
+        ...(guidance ? { guidance } : {}),
         estimate_id: remembered.id,
       },
     },
@@ -459,6 +470,7 @@ function scanArguments(job: ResolvedJob, estimateId: string | undefined, idempot
     ...(job.baseSha ? { base: job.baseSha } : {}),
     ...(job.scope.length > 0 ? { scope: job.scope } : {}),
     ...(job.teamId ? { team: job.teamId } : {}),
+    ...(job.guidance ? { guidance: job.guidance } : {}),
     pin_team: true,
     ...(estimateId ? { estimate_id: estimateId } : {}),
     idempotency_key: idempotencyKey,
@@ -621,8 +633,9 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
     },
     (args, { signal }) =>
       session.run(async (context) => {
+        const input = jobInputOf(args);
         await requireMinimumVersion(cliVersion());
-        const { job, service } = await prepareJob(await context.service(), jobInputOf(args), signal);
+        const { job, service } = await prepareJob(await context.service(), input, signal);
         await preflight(service, job.account.company.id);
         const accepted = await submitEstimate(service, job, { deep: args.deep_estimate === true, deepOption: "deep_estimate", signal });
         rememberEstimate(service.baseUrl, accepted.id, job);
@@ -692,12 +705,13 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
     },
     (args, { signal, requestId }) =>
       session.run(async (context) => {
+        const input = jobInputOf(args);
         await requireMinimumVersion(cliVersion());
         const given = validateIdempotencyKey(args.idempotency_key, args.recover, args.account_id);
         // Earlier versions pinned the account, key and commit but omitted pin_team.
         const legacyPrepared = args.account_id !== undefined && given !== undefined && isObjectId(args.ref ?? "");
         const { job, service } = await prepareJob(await context.service(), {
-          ...jobInputOf(args),
+          ...input,
           expectedAccountId: args.account_id,
           recover: args.recover,
           pinTeam: args.pin_team ?? legacyPrepared,
