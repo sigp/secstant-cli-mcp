@@ -33,7 +33,7 @@ import {
   type ServiceClient,
 } from "./api";
 import { serviceLabel, type ServiceAuth } from "./auth";
-import { ServiceContext, serviceReference } from "./context";
+import { ServiceContext, serviceArguments } from "./context";
 import {
   countsText,
   completedScan,
@@ -135,9 +135,8 @@ async function showAccount(context: ServiceContext): Promise<void> {
   const service = await context.service();
   const [account, teams] = await Promise.all([service.account(), service.teams()]);
   const signedIn = context.serviceAuth(service.baseUrl).stored()?.user ?? null;
-  context.output(accountSummary(service.baseUrl, account, teams, signedIn), () =>
-    accountText(serviceLabel(service.baseUrl), account, teams, signedIn),
-  );
+  const label = serviceLabel(service.baseUrl);
+  context.output(accountSummary(label, account, teams, signedIn), () => accountText(label, account, teams, signedIn));
 }
 
 const authCommands: CommandSpec<ServiceContext>[] = [
@@ -149,7 +148,7 @@ const authCommands: CommandSpec<ServiceContext>[] = [
       "With several Secstant accounts, the command asks which one. --account or SECSTANT_ACCOUNT names it.",
     ].join("\n"),
     options: {
-      "client-id": { type: "string", description: "WorkOS client ID of the Secstant sign-in", valueName: "id" },
+      "client-id": { type: "string", description: "WorkOS client ID of the Secstant sign-in", valueName: "id", hidden: true },
       account: { type: "string", description: "Secstant account to sign in to, when you have several", valueName: "name" },
       "no-browser": { type: "boolean", description: "Print the sign-in address without opening a browser" },
     },
@@ -173,7 +172,7 @@ const authCommands: CommandSpec<ServiceContext>[] = [
         context.warn("the tokens of this sign-in could not be removed from the OS keychain (service name: secstant)");
       }
       context.output(
-        { service: baseUrl, signed_out: result.removed, session_ended: result.sessionEnded, tokens_removed: result.tokensRemoved },
+        { service: serviceLabel(baseUrl), signed_out: result.removed, session_ended: result.sessionEnded, tokens_removed: result.tokensRemoved },
         () => {
           if (!result.removed) return `No stored sign-in for ${serviceLabel(baseUrl)}.`;
           return result.sessionEnded
@@ -197,7 +196,7 @@ function failure(name: string, error: unknown): Check {
   return { name, status: "fail", detail: errorBody(error).message };
 }
 
-async function reachable(baseUrl: string, label: string, userAgent: string): Promise<Check> {
+async function reachable(baseUrl: string, userAgent: string): Promise<Check> {
   const url = `${baseUrl}/health`;
   try {
     const response = await fetch(url, {
@@ -206,7 +205,7 @@ async function reachable(baseUrl: string, label: string, userAgent: string): Pro
     });
     await response.body?.cancel().catch(() => undefined);
     return response.ok
-      ? { name: "service", status: "ok", detail: label }
+      ? { name: "service", status: "ok", detail: serviceLabel(baseUrl) }
       : { name: "service", status: "fail", detail: `${serviceLabel(baseUrl, url)} answered HTTP ${response.status}` };
   } catch (error) {
     return { name: "service", status: "fail", detail: `cannot reach ${serviceLabel(baseUrl, url)}: ${errorBody(error).message}` };
@@ -252,9 +251,9 @@ const statusCommands: CommandSpec<ServiceContext>[] = [
     ].join("\n"),
     positionals: { max: 0 },
     async run(context) {
-      const { baseUrl, name } = context.resolveService();
+      const { baseUrl } = context.resolveService();
       const { auth, client } = context.storedSignInOnly();
-      const checks: Check[] = [await reachable(baseUrl, name ?? baseUrl, context.userAgent)];
+      const checks: Check[] = [await reachable(baseUrl, context.userAgent)];
       const signIn = auth.stored();
       if (signIn) {
         const tokens = signIn.tokens === "keychain" ? "the OS keychain" : "credentials.json";
@@ -266,7 +265,7 @@ const statusCommands: CommandSpec<ServiceContext>[] = [
         checks.push({ name: "sign-in", status: "fail", detail: `not signed in, ${SIGN_IN_HINT}` });
       }
       const failed = checks.filter((check) => check.status === "fail");
-      context.output({ service: baseUrl, service_name: name, ok: failed.length === 0, checks }, () =>
+      context.output({ service: serviceLabel(baseUrl), ok: failed.length === 0, checks }, () =>
         renderTable(checks, [
           { header: "check", value: (check) => check.name },
           { header: "status", value: (check) => check.status },
@@ -332,7 +331,7 @@ function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { acco
   args.push("--pin-team");
   if (estimateId) args.push("--estimate", estimateId);
   if (idempotencyKey) args.push("--idempotency-key", idempotencyKey, "--recover");
-  args.push("--service", serviceReference(baseUrl));
+  args.push(...serviceArguments(baseUrl));
   return args.map(commandArgument).join(" ");
 }
 
@@ -478,7 +477,7 @@ async function withInterruptHint<T>(context: ServiceContext, message: string, co
 }
 
 function jobReadCommand(baseUrl: string, action: "scan show" | "estimate show" | "scan findings" | "scan accept" | "scan decline", ...args: string[]): string {
-  return [`secstant ${action}`, ...args.map(commandArgument), "--service", commandArgument(serviceReference(baseUrl))].join(" ");
+  return [`secstant ${action}`, ...[...args, ...serviceArguments(baseUrl)].map(commandArgument)].join(" ");
 }
 
 function interruptibleWait<T>(context: ServiceContext, baseUrl: string, kind: "scan" | "estimate", id: string, read: () => Promise<T>): Promise<T> {
@@ -527,10 +526,9 @@ async function preflight(service: ServiceClient, accountId: string, options: { e
   if (options.idempotencyKey && knownIdempotencyKey(service.baseUrl, options.idempotencyKey)) return;
   const pending = await findPendingEstimate(service, options.estimateId);
   if (!pending) return;
-  const serviceArgs = ["--service", serviceReference(service.baseUrl)];
   const quote = pending.remembered;
   const start = scanCommand(service.baseUrl, { ...quote, accountId: quote.scanAttempt?.accountId ?? quote.accountId ?? accountId }, quote.id, quote.scanAttempt?.key);
-  const cancel = ["secstant", "estimate", "cancel", quote.id, ...serviceArgs].map(commandArgument).join(" ");
+  const cancel = ["secstant", "estimate", "cancel", quote.id, ...serviceArguments(service.baseUrl)].map(commandArgument).join(" ");
   throw new ToolError("pending_estimate", `estimate ${pending.reference} is pending, start its scan: ${start}, or cancel it: ${cancel}`, null, {
     estimate_id: pending.remembered.id,
     estimate_status: pending.status,
@@ -1209,7 +1207,7 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
       const signedOut: { service: string; session_ended: boolean; tokens_removed: boolean }[] = [];
       for (const baseUrl of services) {
         const result = await context.serviceAuth(baseUrl).signOut();
-        signedOut.push({ service: baseUrl, session_ended: result.sessionEnded, tokens_removed: result.tokensRemoved });
+        signedOut.push({ service: serviceLabel(baseUrl), session_ended: result.sessionEnded, tokens_removed: result.tokensRemoved });
       }
       const claudeCode = removeFromClaudeCode(launch);
       const directory = configDir();
@@ -1222,7 +1220,7 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
           [
             ...signedOut.map(
               (entry) =>
-                `Signed out of ${serviceLabel(entry.service)}.${entry.session_ended ? "" : " The session could not be ended and may stay active until it expires."}${entry.tokens_removed ? "" : " Its tokens could not be removed from the OS keychain (service name: secstant)."}`,
+                `Signed out of ${entry.service}.${entry.session_ended ? "" : " The session could not be ended and may stay active until it expires."}${entry.tokens_removed ? "" : " Its tokens could not be removed from the OS keychain (service name: secstant)."}`,
             ),
             ...(claudeCode === "absent" ? [] : [REMOVAL_TEXT[claudeCode]]),
             ...(hadDirectory ? [`Removed ${directory}`] : []),
@@ -1258,7 +1256,7 @@ export const customerGroup: CommandGroup<ServiceContext> = {
   prefix: [],
   summary: "Secstant CLI: scan GitHub repositories for security vulnerabilities",
   options: {
-    service: { type: "string", description: "Secstant service name or base URL (overrides SECSTANT_SERVICE)", valueName: "name|url" },
+    service: { type: "string", description: "Secstant service name or base URL (overrides SECSTANT_SERVICE)", valueName: "name|url", hidden: true },
   },
   context: (input) => new ServiceContext(input),
   commands: [...authCommands, ...statusCommands, ...estimateCommands, ...scanCommands, ...mcpCommands, mcpUninstallCommand, updateCommand, ...uninstallCommands],

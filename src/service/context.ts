@@ -38,8 +38,8 @@ function namedService(baseUrl: string): NamedService | null {
   return SERVICES.find((service) => normalizeBaseUrl(service.baseUrl) === baseUrl) ?? null;
 }
 
-export function serviceReference(baseUrl: string): string {
-  return namedService(baseUrl)?.name ?? baseUrl;
+export function serviceArguments(baseUrl: string): string[] {
+  return namedService(baseUrl)?.name === DEFAULT_SERVICE_NAME ? [] : ["--service", baseUrl];
 }
 
 function configuredWebUrl(): string | null {

@@ -9,6 +9,7 @@ interface OptionSpec {
   short?: string;
   description: string;
   valueName?: string;
+  hidden?: boolean;
 }
 
 export type OptionSpecs = Record<string, OptionSpec>;
@@ -234,7 +235,7 @@ function resolveCommand(groups: readonly CommandGroup[], argv: readonly string[]
 }
 
 function optionLines(specs: OptionSpecs): string[] {
-  const entries = Object.entries(specs);
+  const entries = Object.entries(specs).filter(([, spec]) => !spec.hidden);
   const labels = entries.map(([name, spec]) => {
     const short = spec.short ? `-${spec.short}, ` : "    ";
     const value = spec.type === "string" ? ` <${spec.valueName ?? "value"}>` : "";

@@ -12,7 +12,7 @@ import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
 import { PRODUCTION_SERVICE_URL, ServiceAuth } from "../src/service/auth";
-import { ServiceContext, scanUrl } from "../src/service/context";
+import { ServiceContext, scanUrl, serviceArguments } from "../src/service/context";
 import { knownIdempotencyKey, recallScan, rememberScan, type ResolvedJob } from "../src/service/jobs";
 import { DEFAULT_WAIT_SECONDS, registerServiceTools, ServiceSession } from "../src/service/mcp";
 
@@ -551,6 +551,7 @@ test("scans link to their web page only when the address of the web app is known
     completedWith("code");
     expect((await call("wait", { wait_id: "scan:" + scanId })).scan_url).toBe(page + scanId);
     expect((await call("scan_get", { scan_id: scanId })).scan_url).toBe(page + scanId);
+    expect(serviceArguments(PRODUCTION_SERVICE_URL)).toEqual([]);
     expect(scanUrl(PRODUCTION_SERVICE_URL, scanId)).toBe("https://secstant.sigmaprime.io/scans/" + scanId);
   } finally {
     if (previous === undefined) delete process.env.SECSTANT_WEB_URL;
