@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ToolError } from "../kernel/errors";
 import type { PocJobRequest, PocSource, PocTriage, Severity } from "./api";
 import { FINDING_KEY } from "./poc-sources";
+import { workExists, workRead, workWrite } from "./work-files";
 
 export const COMMIT_SHA = /^[0-9a-f]{40}$/;
+export const POC_JOB_ID = /^poc_[A-Za-z0-9-]+$/;
 
 export const SEVERITIES: readonly Severity[] = ["critical", "high", "medium", "low", "informational"];
 export const RATINGS = ["high", "medium", "low", "informational"] as const;
@@ -84,10 +85,11 @@ export interface TriageFile {
 }
 
 export function readTriage(path: string): TriageFile {
-  if (!existsSync(path)) throw new ToolError("triage_not_found", `${path} does not exist`);
+  if (!workExists(dirname(path), path)) throw new ToolError("triage_not_found", `${path} does not exist`);
+  const raw = workRead(dirname(path), path);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
+    parsed = JSON.parse(raw);
   } catch (error) {
     throw new ToolError("triage_unreadable", `${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -134,10 +136,7 @@ export function writeTriage(path: string, triage: TriageFile): void {
     const problems = conflicts.map((conflict) => conflict.text);
     throw new ToolError(conflicts.some((conflict) => conflict.pending) ? "submit_pending" : "batch_started", `the triage file was not changed:\n- ${problems.join("\n- ")}`, null, { problems });
   }
-  mkdirSync(dirname(path), { recursive: true });
-  const partial = `${path}.${process.pid}.tmp`;
-  writeFileSync(partial, `${JSON.stringify(triage, null, 2)}\n`);
-  renameSync(partial, path);
+  workWrite(dirname(path), path, `${JSON.stringify(triage, null, 2)}\n`);
 }
 
 function sentRequest(request: unknown, codebase: string): boolean {
@@ -228,6 +227,7 @@ function shapeProblems(value: unknown): string[] {
   if (Array.isArray(value.jobs)) {
     value.jobs.forEach((job, index) => {
       if (!isObject(job) || typeof job.codebase !== "string" || typeof job.idempotency_key !== "string") problems.push(`jobs[${index}] has no codebase and idempotency_key`);
+      else if (job.poc_job_id !== null && !(typeof job.poc_job_id === "string" && POC_JOB_ID.test(job.poc_job_id))) problems.push(`jobs[${index}].poc_job_id is neither null nor a PoC job ID`);
       else if (job.request === undefined) problems.push(`jobs[${index}] has no request`);
       else if (!sentRequest(job.request, job.codebase)) problems.push(`jobs[${index}].request is not a PoC job request for ${job.codebase} with at least one finding`);
     });

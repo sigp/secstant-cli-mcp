@@ -139,7 +139,7 @@ class ServiceToolContext extends ServiceContext {
 
 export class ServiceSession extends McpSessionBase<ServiceToolContext> {
   readonly input: CommandInput;
-  readonly unconfirmedKeys = new Set<string>();
+  readonly unconfirmedKeys = new Map<string, "declined" | "closed" | "timeout">();
   readonly staffGate: StaffGate;
   dialogsWork = true;
   answerMs = USER_ANSWER_MS;
@@ -551,13 +551,18 @@ async function unconfirmedScan(
 ): Promise<Record<string, unknown> | null> {
   const { key, estimateId, estimate } = request;
   if (request.submitted || !showsDialogs(server, session)) return null;
+  const prepared = { ...scanArguments(job, estimateId, key), ...(request.recover ? { recover: true } : {}) };
   if (request.dialogNotShown && session.unconfirmedKeys.has(key)) {
-    session.dialogsWork = false;
-    return null;
+    if (session.unconfirmedKeys.get(key) !== "declined") return null;
+    return {
+      status: "not_started",
+      reason: "The user declined this scan in the confirmation dialog, so dialog_not_shown cannot start it. This call submitted and charged nothing.",
+      scan_arguments: prepared,
+      next: "Tell the user that the scan was not started and not charged. If they now want the scan, call secstant_scan_start with scan_arguments and without dialog_not_shown to show the dialog again.",
+    };
   }
   const answer = await askUser(server, scanQuestion(job, estimateId, estimate), { ...call, timeoutMs: session.answerMs });
   if (answer === "accepted") return null;
-  const prepared = { ...scanArguments(job, estimateId, key), ...(request.recover ? { recover: true } : {}) };
   if (answer === "unavailable") {
     session.dialogsWork = false;
     return {
@@ -567,7 +572,7 @@ async function unconfirmedScan(
       next: `In the conversation, ${estimateId ? COST_DECISION : UNPRICED_DECISION} Only after the user decided to start, call secstant_scan_start with scan_arguments.`,
     };
   }
-  session.unconfirmedKeys.add(key);
+  session.unconfirmedKeys.set(key, answer);
   const outcome = answer === "declined" ? "The user declined the scan." : unansweredText(session, answer);
   const question = answer !== "declined"
     ? "ask only whether to show the confirmation again"
@@ -598,8 +603,11 @@ async function unconfirmedAccept(
 ): Promise<{ reason: string; next: string } | null> {
   if (!showsDialogs(server, session)) return null;
   if (dialogNotShown && session.unconfirmedKeys.has(scan.id)) {
-    session.dialogsWork = false;
-    return null;
+    if (session.unconfirmedKeys.get(scan.id) !== "declined") return null;
+    return {
+      reason: "The user declined this accept in the confirmation dialog, so dialog_not_shown cannot send it. No answer was sent.",
+      next: "Tell the user that no answer was sent and that the scan is still paused. If they now want to accept, call secstant_scan_requote again without dialog_not_shown to show the dialog again.",
+    };
   }
   const question = printable([
     `Accept the revised estimate of the paid scan of ${repositoriesText(scan) || shortId(scan.id)}?`,
@@ -612,7 +620,7 @@ async function unconfirmedAccept(
     session.dialogsWork = false;
     return { reason: "This client could not show the confirmation dialog. No answer was sent.", next: heldNext(scan, view, false) };
   }
-  session.unconfirmedKeys.add(scan.id);
+  session.unconfirmedKeys.set(scan.id, answer);
   return {
     reason: `${answer === "declined" ? "The user did not confirm the accept." : unansweredText(session, answer)} No answer was sent.`,
     next: [

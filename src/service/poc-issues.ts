@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { ToolError } from "../kernel/errors";
 import { SecstantApiError } from "../kernel/http";
@@ -7,8 +7,9 @@ import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type Service
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
 import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
-import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
+import { readTriage, requestConflicts, staticProblems, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
+import { workExists, workList, workMkdir, workRead, workRemove, workWrite } from "./work-files";
 
 export const COMMENT_LIMIT = 65_536;
 export const DRAFTS_DIR = "drafts";
@@ -152,11 +153,12 @@ function text(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-function writeAtomic(path: string, content: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const partial = `${path}.${process.pid}.tmp`;
-  writeFileSync(partial, content);
-  renameSync(partial, path);
+function draftRoot(directory: string): string {
+  return dirname(dirname(directory));
+}
+
+function writeManifest(directory: string, manifest: DraftManifest): void {
+  workWrite(draftRoot(directory), join(directory, MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 export function markerLine(findingKey: string, testPatchSha: string): string {
@@ -294,6 +296,9 @@ async function loadResults(triage: TriageFile, workDir: string, service: Service
     if (job.target.commit_sha !== codebase.commit_sha) {
       throw new ToolError("job_commit_mismatch", `job ${job.id} ran on ${job.target.commit_sha}, the triage file pins ${entry.codebase} at ${codebase.commit_sha}`);
     }
+    if (typeof job.target.repository !== "string" || job.target.repository.toLowerCase() !== codebase.repository.toLowerCase()) {
+      throw new ToolError("job_repository_mismatch", `job ${job.id} names the repository ${JSON.stringify(job.target.repository)}, the triage file has ${entry.codebase} as ${codebase.repository}`);
+    }
     const finished = POC_JOB_STATUSES_DONE.has(job.status);
     for (const finding of job.findings) {
       if (!FINDING_KEY.test(finding.finding_key)) throw new ToolError("invalid_response", `job ${job.id} returned the finding key ${JSON.stringify(finding.finding_key)}`);
@@ -329,8 +334,7 @@ async function loadResults(triage: TriageFile, workDir: string, service: Service
         continue;
       }
       const directory = join(workDir, "pocs", finding.finding_key);
-      mkdirSync(directory, { recursive: true });
-      for (const [name, content] of files) writeFileSync(join(directory, name), content);
+      for (const [name, content] of files) workWrite(workDir, join(directory, name), content);
       confirmed.set(finding.finding_key, { job, result, poc, issue, files });
     }
   }
@@ -607,29 +611,87 @@ function existsInCodebases(context: FormatContext, path: string): boolean {
   });
 }
 
+interface MarkdownLine {
+  n: number;
+  raw: string;
+  kind: "text" | "fence_open" | "fence_close" | "fenced";
+  visible: string;
+  comments: string[];
+  info: string;
+}
+
+function markdownLines(lines: readonly string[]): { lines: MarkdownLine[]; openFence: boolean } {
+  const out: MarkdownLine[] = [];
+  let fence: { char: string; length: number } | null = null;
+  let inComment = false;
+  lines.forEach((raw, index) => {
+    const n = index + 1;
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(raw);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) {
+        fence = null;
+        out.push({ n, raw, kind: "fence_close", visible: "", comments: [], info: "" });
+      } else {
+        out.push({ n, raw, kind: "fenced", visible: "", comments: [], info: "" });
+      }
+      return;
+    }
+    let visible = "";
+    const comments: string[] = [];
+    let rest = raw;
+    let comment = "";
+    while (rest.length > 0) {
+      if (inComment) {
+        const end = rest.indexOf("-->");
+        if (end < 0) {
+          comment += rest;
+          rest = "";
+        } else {
+          comments.push(`${comment}${rest.slice(0, end + 3)}`);
+          comment = "";
+          rest = rest.slice(end + 3);
+          inComment = false;
+        }
+      } else {
+        const start = rest.indexOf("<!--");
+        if (start < 0) {
+          visible += rest;
+          rest = "";
+        } else {
+          visible += rest.slice(0, start);
+          comment = "<!--";
+          rest = rest.slice(start + 4);
+          inComment = true;
+        }
+      }
+    }
+    if (comment) comments.push(comment);
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(visible);
+    if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
+      fence = { char: open[1][0], length: open[1].length };
+      out.push({ n, raw, kind: "fence_open", visible, comments, info: open[2].trim() });
+      return;
+    }
+    out.push({ n, raw, kind: "text", visible, comments, info: "" });
+  });
+  return { lines: out, openFence: fence !== null };
+}
+
 function descriptionParagraphs(lines: readonly string[]): string[] {
   const paragraphs: string[] = [];
   let current: string[] = [];
-  let inFence = false;
-  let inComment = false;
   const flush = () => {
     if (current.length > 0) paragraphs.push(current.join(" "));
     current = [];
   };
-  for (const line of lines) {
-    if (/^```/.test(line)) {
-      inFence = !inFence;
+  for (const line of markdownLines(lines).lines) {
+    if (line.kind !== "text") {
       flush();
       continue;
     }
-    if (inFence) continue;
-    if (line.includes("<!--")) inComment = true;
-    if (inComment) {
-      if (line.includes("-->")) inComment = false;
-      continue;
-    }
-    if (line.trim() === "") flush();
-    else current.push(line.trim());
+    if (line.visible.trim() === "") {
+      if (line.comments.length === 0) flush();
+    } else current.push(line.visible.trim());
   }
   flush();
   return paragraphs;
@@ -680,58 +742,47 @@ export function newIssueProblems(body: string, labels: readonly string[], rating
   const titles: { line: number; path: string }[] = [];
   const fenced: { line: number; text: string; title: string | null }[] = [];
   let current: string | null = null;
-  let inFence = false;
-  let inComment = false;
   let fenceTitle: string | null = null;
-  lines.forEach((line, index) => {
-    const n = index + 1;
-    const fence = /^```(.*)$/.exec(line);
-    if (fence) {
-      if (!inFence) {
-        const info = fence[1].replace(/^`+/, "").trim();
-        const language = (info.split(/\s+/)[0] ?? "").toLowerCase();
-        const title = /title="([^"]+)"/.exec(info)?.[1] ?? null;
-        if (!inComment) {
-          if (COMMAND_FENCES.has(language)) problems.push(`line ${n}: a ${language} fence, the body takes source fences only`);
-          if (title === null) problems.push(`line ${n}: a code fence with no title="path::symbol"`);
-          else titles.push({ line: n, path: title.split("::", 1)[0].trim() });
-        }
-        fenceTitle = title;
-        inFence = true;
-      } else {
-        inFence = false;
-        fenceTitle = null;
-      }
+  const scanned = markdownLines(lines);
+  for (const entry of scanned.lines) {
+    const { n, raw: line } = entry;
+    if (entry.kind === "fence_open") {
+      const language = (entry.info.split(/\s+/)[0] ?? "").toLowerCase();
+      const title = /title="([^"]+)"/.exec(entry.info)?.[1] ?? null;
+      if (COMMAND_FENCES.has(language)) problems.push(`line ${n}: a ${language} fence, the body takes source fences only`);
+      if (title === null) problems.push(`line ${n}: a code fence with no title="path::symbol"`);
+      else titles.push({ line: n, path: title.split("::", 1)[0].trim() });
+      fenceTitle = title;
       if (current !== null) sections.get(current)!.push(line);
-      return;
+      continue;
     }
-    if (inFence) {
-      if (!inComment) fenced.push({ line: n, text: line, title: fenceTitle });
+    if (entry.kind === "fence_close") {
+      fenceTitle = null;
       if (current !== null) sections.get(current)!.push(line);
-      return;
+      continue;
     }
-    if (line.includes("<!--")) inComment = true;
-    if (!inComment) {
-      if (/^#{1,6} /.test(line)) {
-        const heading = line.trim();
-        if (!ALLOWED_HEADINGS.some((name) => heading === `## ${name}`)) problems.push(`line ${n}: the heading "${heading}" is not one of ${ALLOWED_HEADINGS.map((item) => `## ${item}`).join(", ")}`);
-        current = heading;
-        if (!sections.has(current)) sections.set(current, []);
-      } else {
-        if (current === null && line.trim() !== "") problems.push(`line ${n}: text before the first heading`);
-        if (current !== null) sections.get(current)!.push(line);
-        for (const match of line.matchAll(LINE_REF)) problems.push(`line ${n}: the line reference ${match[0]}, quote the code instead`);
-        for (const match of line.matchAll(INTERNAL_PATH)) {
-          if (!existsInCodebases(context, match[0])) problems.push(`line ${n}: ${match[0]} refers to the review's own material`);
-        }
-        for (const match of line.matchAll(INTERNAL_ID)) problems.push(`line ${n}: ${match[0]} is an internal id`);
-      }
-    } else if (current !== null) {
-      sections.get(current)!.push(line);
+    if (entry.kind === "fenced") {
+      fenced.push({ line: n, text: line, title: fenceTitle });
+      if (current !== null) sections.get(current)!.push(line);
+      continue;
     }
-    if (line.includes("-->")) inComment = false;
-  });
-  if (inFence) problems.push("a code fence is not closed");
+    const visible = entry.visible;
+    if (/^#{1,6} /.test(visible)) {
+      const heading = visible.trim();
+      if (!ALLOWED_HEADINGS.some((name) => heading === `## ${name}`)) problems.push(`line ${n}: the heading "${heading}" is not one of ${ALLOWED_HEADINGS.map((item) => `## ${item}`).join(", ")}`);
+      current = heading;
+      if (!sections.has(current)) sections.set(current, []);
+      continue;
+    }
+    if (current === null && visible.trim() !== "") problems.push(`line ${n}: text before the first heading`);
+    if (current !== null) sections.get(current)!.push(line);
+    for (const match of visible.matchAll(LINE_REF)) problems.push(`line ${n}: the line reference ${match[0]}, quote the code instead`);
+    for (const match of visible.matchAll(INTERNAL_PATH)) {
+      if (!existsInCodebases(context, match[0])) problems.push(`line ${n}: ${match[0]} refers to the review's own material`);
+    }
+    for (const match of visible.matchAll(INTERNAL_ID)) problems.push(`line ${n}: ${match[0]} is an internal id`);
+  }
+  if (scanned.openFence) problems.push("a code fence is not closed");
 
   const assets = new Set<string>();
   for (const line of sections.get("## Assets") ?? []) {
@@ -791,7 +842,46 @@ export function newIssueProblems(body: string, labels: readonly string[], rating
   return problems;
 }
 
-export function commentProblems(comments: readonly string[], marker: string): string[] {
+const WRITE_UP_HEADINGS = new Set(["Verdict", "Summary", "Severity", "Trigger", "Impact", "Requirements", "Affected version", "Root cause", "Proof of concept", "Suggested fix"].map((name) => `## ${name}`));
+const WRITE_UP_HTML = /^(?:<details>|<\/details>|<summary>(?:test|fix)\.patch<\/summary>)$/;
+
+function withoutCodeSpans(text: string): string {
+  return text.replace(/(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, (span) => " ".repeat(span.length));
+}
+
+function writeUpTextProblems(comment: string, index: number, marker: string, repositories: readonly string[]): string[] {
+  const problems: string[] = [];
+  const allowed = repositories.map((repository) => `https://github.com/${repository.toLowerCase()}/`);
+  const own = (url: string) => allowed.some((prefix) => url.toLowerCase().startsWith(prefix));
+  for (const line of markdownLines(comment.replace(/\r\n?/g, "\n").split("\n")).lines) {
+    if (line.kind !== "text") continue;
+    const where = `comment ${index + 1} line ${line.n}`;
+    for (const span of line.comments) {
+      if (!(index === 0 && line.n === 1 && span === marker)) problems.push(`${where}: an HTML comment, which GitHub hides when it shows the comment`);
+    }
+    const visible = withoutCodeSpans(line.visible);
+    const trimmed = visible.trim();
+    if (/^ {0,3}#{1,6}(?:\s|$)/.test(visible) && !WRITE_UP_HEADINGS.has(trimmed)) problems.push(`${where}: the heading "${trimmed}" is not a heading of the write-up`);
+    if (/^ {0,3}(?:=+|-{2,})\s*$/.test(visible) && trimmed !== "") problems.push(`${where}: a line that turns the text above it into a heading`);
+    if (!WRITE_UP_HTML.test(trimmed) && /<\/?[A-Za-z][^>]*>/.test(visible)) problems.push(`${where}: raw HTML`);
+    for (const match of visible.matchAll(/(?<![\w.@/`-])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9_.-]+)?/g)) {
+      problems.push(`${where}: the mention ${match[0]}, which notifies that account`);
+    }
+    for (const match of visible.matchAll(/!\[[^\]]*\]\s*[([]/g)) problems.push(`${where}: an image ${match[0]}`);
+    for (const match of visible.matchAll(/(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]*)/g)) {
+      if (!own(match[1])) problems.push(`${where}: a link to ${match[1] || "an empty address"}`);
+    }
+    if (/^ {0,3}\[[^\]]+\]:\s*\S/.test(visible)) problems.push(`${where}: a link reference definition`);
+    for (const match of visible.matchAll(/<?\b(?:https?:\/\/|www\.)[^\s<>)\]]+/gi)) {
+      const url = match[0].replace(/^</, "");
+      const inLink = visible.slice(0, match.index).endsWith("(") || visible.slice(0, match.index).endsWith("(<");
+      if (!inLink && !own(url)) problems.push(`${where}: a link to ${url}`);
+    }
+  }
+  return problems;
+}
+
+export function commentProblems(comments: readonly string[], marker: string, repositories: readonly string[] = []): string[] {
   const problems: string[] = [];
   if (comments.length === 0) problems.push("the draft has no comment");
   else if (firstLine(comments[0]) !== marker || comments[0].split("\n")[0] !== marker) problems.push(`the first line of the first comment is not ${marker}`);
@@ -799,6 +889,7 @@ export function commentProblems(comments: readonly string[], marker: string): st
     if (comment.trim() === "") problems.push(`comment ${index + 1} is empty`);
     if (comment.length > COMMENT_LIMIT) problems.push(`comment ${index + 1} has ${comment.length} characters, over GitHub's limit of ${COMMENT_LIMIT}`);
     if (index > 0 && comment.includes("<!-- secstant-poc ")) problems.push(`comment ${index + 1} carries a marker line, only the first comment does`);
+    problems.push(...writeUpTextProblems(comment, index, marker, repositories));
   });
   return problems;
 }
@@ -826,9 +917,10 @@ export function draftHash(content: DraftContent): string {
 
 function readManifest(directory: string): DraftManifest {
   const path = join(directory, MANIFEST);
+  const raw = workRead(draftRoot(directory), path);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
+    parsed = JSON.parse(raw);
   } catch (error) {
     throw new ToolError("draft_unreadable", `${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -862,18 +954,19 @@ function readContent(directory: string): DraftContent {
   const manifest = readManifest(directory);
   const read = (file: string) => {
     const path = join(directory, file);
-    if (!existsSync(path)) throw new ToolError("draft_unreadable", `${path} is missing`);
-    return readFileSync(path, "utf-8");
+    if (!workExists(draftRoot(directory), path)) throw new ToolError("draft_unreadable", `${path} is missing`);
+    return workRead(draftRoot(directory), path);
   };
   return { manifest, body: manifest.kind === "new_issue" ? read(BODY_FILE) : null, comments: manifest.comment_files.map(read) };
 }
 
 function writeContent(directory: string, content: DraftContent): void {
-  rmSync(directory, { recursive: true, force: true });
-  mkdirSync(directory, { recursive: true });
-  if (content.body !== null) writeFileSync(join(directory, BODY_FILE), content.body);
-  content.comments.forEach((comment, index) => writeFileSync(join(directory, `comment-${index + 1}.md`), comment));
-  writeAtomic(join(directory, MANIFEST), `${JSON.stringify(content.manifest, null, 2)}\n`);
+  const root = draftRoot(directory);
+  workRemove(root, directory);
+  workMkdir(root, directory);
+  if (content.body !== null) workWrite(root, join(directory, BODY_FILE), content.body);
+  content.comments.forEach((comment, index) => workWrite(root, join(directory, `comment-${index + 1}.md`), comment));
+  writeManifest(directory, content.manifest);
 }
 
 export interface PostedPart {
@@ -903,10 +996,11 @@ export interface PostedFile {
 
 export function readPosted(workDir: string): PostedFile {
   const path = join(workDir, POSTED_FILE);
-  if (!existsSync(path)) return { version: 1, posts: [] };
+  if (!workExists(workDir, path)) return { version: 1, posts: [] };
+  const raw = workRead(workDir, path);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, "utf-8"));
+    parsed = JSON.parse(raw);
   } catch (error) {
     throw new ToolError("posted_unreadable", `${path} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -915,7 +1009,7 @@ export function readPosted(workDir: string): PostedFile {
 }
 
 function writePosted(workDir: string, posted: PostedFile): void {
-  writeAtomic(join(workDir, POSTED_FILE), `${JSON.stringify(posted, null, 2)}\n`);
+  workWrite(workDir, join(workDir, POSTED_FILE), `${JSON.stringify(posted, null, 2)}\n`);
 }
 
 function postedEntry(posted: PostedFile, findingKey: string, hash: string): PostedEntry | undefined {
@@ -1083,7 +1177,7 @@ function render(planned: Planned, triage: TriageFile, checkout: Checkout, templa
 function checkContent(content: DraftContent, rating: Rating, context: FormatContext, repositoryLabels: ReadonlySet<string> | null): string[] {
   const { manifest } = content;
   if (manifest.too_large.length > 0) return [];
-  const problems = commentProblems(content.comments, manifest.marker);
+  const problems = commentProblems(content.comments, manifest.marker, context.codebases.map((codebase) => codebase.repository));
   if (manifest.kind === "new_issue") {
     problems.push(...labelProblems(manifest.labels ?? [], repositoryLabels, rating));
     problems.push(...newIssueProblems(content.body ?? "", manifest.labels ?? [], rating, context));
@@ -1275,7 +1369,7 @@ export async function draftIssues(triagePath: string, deps: PocIssueDeps, option
       continue;
     }
     let content: DraftContent;
-    const existing = existsSync(join(directory, MANIFEST)) ? readContent(directory) : null;
+    const existing = workExists(workDir, join(directory, MANIFEST)) ? readContent(directory) : null;
     const keptEdits =
       existing !== null && existing.manifest.kind === entry.kind && existing.manifest.issue === entry.issue && draftHash(existing) !== existing.manifest.rendered_sha256;
     const rendered = render(entry, triage, checkout, template, workDir);
@@ -1290,7 +1384,7 @@ export async function draftIssues(triagePath: string, deps: PocIssueDeps, option
     findingProblems.push(...(await overlapProblems(entry, content, prepared)));
     findingProblems.push(...checkContent(content, ratingOf(entry.finding), context, repositoryLabels));
     content.manifest.problems = findingProblems;
-    writeAtomic(join(directory, MANIFEST), `${JSON.stringify(content.manifest, null, 2)}\n`);
+    writeManifest(directory, content.manifest);
     if (findingProblems.length > 0) {
       blocked.push({ finding_key: entry.findingKey, problems: findingProblems, directory });
       continue;
@@ -1300,38 +1394,36 @@ export async function draftIssues(triagePath: string, deps: PocIssueDeps, option
   }
   for (const [findingKey, list] of problems) blocked.push({ finding_key: findingKey, problems: list, directory: null });
   const keys = new Set(planned.map((entry) => entry.findingKey));
-  if (existsSync(draftsRoot)) {
-    for (const name of readdirSync(draftsRoot)) {
-      if (keys.has(name) || !FINDING_KEY.test(name)) continue;
-      const directory = join(draftsRoot, name);
-      let stale: DraftContent | null = null;
-      try {
-        stale = readContent(directory);
-      } catch {
-        stale = null;
-      }
-      if (stale && draftHash(stale) === stale.manifest.rendered_sha256) {
-        rmSync(directory, { recursive: true, force: true });
-        continue;
-      }
-      const reason = `${directory} holds an edited or unreadable draft for a finding that gets no draft now, delete it once its edits are no longer needed`;
-      if (stale) {
-        stale.manifest.problems = [reason];
-        writeAtomic(join(directory, MANIFEST), `${JSON.stringify(stale.manifest, null, 2)}\n`);
-      }
-      const known = blocked.find((entry) => entry.finding_key === name);
-      if (known) known.problems.push(reason);
-      else blocked.push({ finding_key: name, problems: [reason], directory });
+  for (const name of workList(workDir, draftsRoot)) {
+    if (keys.has(name) || !FINDING_KEY.test(name)) continue;
+    const directory = join(draftsRoot, name);
+    let stale: DraftContent | null = null;
+    try {
+      stale = readContent(directory);
+    } catch {
+      stale = null;
     }
+    if (stale && draftHash(stale) === stale.manifest.rendered_sha256) {
+      workRemove(workDir, directory);
+      continue;
+    }
+    const reason = `${directory} holds an edited or unreadable draft for a finding that gets no draft now, delete it once its edits are no longer needed`;
+    if (stale) {
+      stale.manifest.problems = [reason];
+      writeManifest(directory, stale.manifest);
+    }
+    const known = blocked.find((entry) => entry.finding_key === name);
+    if (known) known.problems.push(reason);
+    else blocked.push({ finding_key: name, problems: [reason], directory });
   }
   return { triage_path: triagePath, work_dir: workDir, drafts, problems: blocked, results: loaded.results, rating_changes: ratingChanges(triage) };
 }
 
 export function listDrafts(triagePath: string): { directory: string; content: DraftContent; sha256: string }[] {
-  const root = join(dirname(triagePath), DRAFTS_DIR);
-  if (!existsSync(root)) return [];
-  return readdirSync(root)
-    .filter((name) => FINDING_KEY.test(name) && existsSync(join(root, name, MANIFEST)))
+  const workDir = dirname(triagePath);
+  const root = join(workDir, DRAFTS_DIR);
+  return workList(workDir, root)
+    .filter((name) => FINDING_KEY.test(name) && workExists(workDir, join(root, name, MANIFEST)))
     .sort()
     .map((name) => {
       const directory = join(root, name);
@@ -1428,6 +1520,10 @@ export interface Approval {
 export async function postDrafts(triagePath: string, approvals: readonly Approval[], deps: PocIssueDeps): Promise<PostReport> {
   if (approvals.length === 0) throw new ToolError("nothing_approved", "no draft is approved, nothing was posted");
   if (!reviewToken()) throw new ToolError("review_token_missing", "set SECSTANT_REVIEW_GITHUB_TOKEN to a token that can write issues and comments in the review repository");
+  const unconfirmed = staticProblems(readTriage(triagePath)).filter((problem) => problem.includes("confirmed by the user") || problem.startsWith("the user has not"));
+  if (unconfirmed.length > 0) {
+    throw new ToolError("triage_unconfirmed", `the triage file lacks confirmations the user gives before PoCs start, nothing was posted:\n- ${unconfirmed.join("\n- ")}`, null, { problems: unconfirmed });
+  }
   const prepared = await prepare(triagePath, deps, null);
   const { triage, workDir, checkout } = prepared;
   const repository = triage.review_repo.repository;

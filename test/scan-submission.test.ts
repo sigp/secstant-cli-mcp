@@ -497,9 +497,22 @@ for (const [name, answer] of [
     expect(attempts).toEqual([]);
     expect(await call("scan_start", { ...scan_arguments, dialog_not_shown: true })).toMatchObject({ status: "running" });
     expect(dialogs).toHaveLength(2);
-    expect((await call("scan_start", target)).next).toContain("tell the user");
+    expect(session.dialogsWork).toBe(true);
+    expect((await call("scan_start", target)).next).toContain("That call shows the user a confirmation dialog");
   });
 }
+
+test("a declined dialog cannot be replaced by dialog_not_shown, and dialogs stay on", async () => {
+  const { session, dialogs } = await withDialogs(() => ({ action: "decline" }));
+  const { scan_arguments } = await call("scan_start", target);
+  expect(await call("scan_start", scan_arguments)).toMatchObject({ status: "not_started" });
+  const forced = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
+  expect(forced).toMatchObject({ status: "not_started", scan_arguments });
+  expect(forced.reason).toContain("The user declined this scan in the confirmation dialog");
+  expect(dialogs).toHaveLength(1);
+  expect(attempts).toEqual([]);
+  expect(session.dialogsWork).toBe(true);
+});
 
 test("a client that fails to show the dialog falls back to the conversation", async () => {
   const { dialogs } = await withDialogs(() => { throw new McpError(ErrorCode.MethodNotFound, "no dialogs"); });

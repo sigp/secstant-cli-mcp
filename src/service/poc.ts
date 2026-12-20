@@ -1,7 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ToolError, annotated } from "../kernel/errors";
+import { workExists, workLock, workMkdir, workRead, workWrite } from "./work-files";
 import { parseRepository, readAdvertisement } from "./github";
 import { SecstantApiError } from "../kernel/http";
 import {
@@ -48,6 +49,7 @@ import {
   wellFormedLabelRating,
   ratingProblems,
   readTriage,
+  POC_JOB_ID,
   requestConflicts,
   severityRank,
   staticProblems,
@@ -60,6 +62,7 @@ import {
 } from "./poc-triage";
 import {
   THREAT_MODEL_DOCUMENTS,
+  git,
   isIgnored,
   listAt,
   readAt,
@@ -95,6 +98,12 @@ function batchId(): string {
 }
 
 export function findTriagePath(start: string, explicit: string | undefined): string {
+  const path = latestTriagePath(start, explicit);
+  refuseTracked(path);
+  return path;
+}
+
+function latestTriagePath(start: string, explicit: string | undefined): string {
   if (explicit) return resolve(explicit);
   const checkout = readCheckout(start);
   const root = join(checkout.top, WORK_ROOT);
@@ -176,6 +185,50 @@ export async function inspectCodebases(checkoutPath: string, deps: Pick<PocDeps,
   return { checkout, codebases: codebaseCandidates(submodules, issueKeys(issues)), issues };
 }
 
+const TESTING_CONFIGURATION_LIMIT = 256 * 1024;
+
+function testingConfiguration(given: string): { name: string; text: string; source: string } {
+  const path = resolve(given);
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    throw new ToolError("invalid_argument", `the testing configuration ${path} does not exist`);
+  }
+  if (stat.isSymbolicLink()) throw new ToolError("invalid_argument", `the testing configuration ${path} is a symbolic link, give the file it points to`);
+  if (!stat.isFile()) throw new ToolError("invalid_argument", `the testing configuration ${path} is not a regular file`);
+  if (!path.endsWith(".md")) throw new ToolError("invalid_argument", `the testing configuration ${path} is not a .md file`);
+  if (stat.size > TESTING_CONFIGURATION_LIMIT) throw new ToolError("invalid_argument", `the testing configuration ${path} has ${stat.size} bytes, more than ${TESTING_CONFIGURATION_LIMIT}`);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let bytes: Buffer;
+  try {
+    bytes = readFileSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  if (bytes.length > TESTING_CONFIGURATION_LIMIT) throw new ToolError("invalid_argument", `the testing configuration ${path} has more than ${TESTING_CONFIGURATION_LIMIT} bytes`);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new ToolError("invalid_argument", `the testing configuration ${path} is not valid UTF-8`);
+  }
+  return { name: "testing-configuration.md", text, source: realpathSync(path) };
+}
+
+function prepareWorkDir(checkout: Checkout, workDir: string): void {
+  const root = join(checkout.top, WORK_ROOT);
+  const rel = relative(root, workDir);
+  if (!rel.startsWith("..") && !isAbsolute(rel)) {
+    workMkdir(checkout.top, root);
+    if (!workExists(root, join(root, ".gitignore"))) workWrite(root, join(root, ".gitignore"), "*\n");
+    workMkdir(root, workDir);
+    return;
+  }
+  mkdirSync(workDir, { recursive: true, mode: 0o700 });
+  if (lstatSync(workDir).isSymbolicLink()) throw new ToolError("symlink_refused", `${workDir} is a symbolic link, the work directory takes no links`);
+}
+
 export async function writeContext(options: ContextOptions, deps: PocDeps): Promise<ContextReport> {
   const { checkout, codebases } = await inspectCodebases(options.checkout, deps);
   const wanted = options.codebases.length > 0 ? options.codebases : codebases.filter((entry) => entry.preselected).map((entry) => entry.key);
@@ -200,8 +253,10 @@ export async function writeContext(options: ContextOptions, deps: PocDeps): Prom
 
   const workDir = options.dir ? resolve(options.dir) : join(checkout.top, WORK_ROOT, batchId());
   const triagePath = join(workDir, TRIAGE_FILE);
-  const previous = existsSync(triagePath) ? readTriage(triagePath) : null;
-  if (previous && previous.jobs.length > 0) {
+  prepareWorkDir(checkout, workDir);
+  const existing = workExists(workDir, triagePath) ? readTriage(triagePath) : null;
+  const previous = existing && existing.review_repo.repository.toLowerCase() === checkout.repository.toLowerCase() ? existing : null;
+  if (existing && existing.jobs.length > 0) {
     throw new ToolError("batch_started", `the batch in ${workDir} has started or is submitting jobs, run poc context without --dir to start a new batch`);
   }
 
@@ -254,20 +309,20 @@ export async function writeContext(options: ContextOptions, deps: PocDeps): Prom
   const documents: { name: string; text: string; source: string }[] = [];
   const missing: string[] = [];
   for (const name of THREAT_MODEL_DOCUMENTS) {
+    const text = readAt(checkout, checkout.commitSha, `docs/${name}`);
     if (name === "testing-configuration.md" && options.testingConfiguration) {
-      const path = resolve(options.testingConfiguration);
-      if (!existsSync(path) || !statSync(path).isFile()) throw new ToolError("invalid_argument", `cannot read the testing configuration ${path}`);
-      documents.push({ name, text: readFileSync(path, "utf-8"), source: path });
+      if (text !== null) {
+        throw new ToolError("invalid_argument", `the review repository has docs/${name}, which is the testing configuration, so leave the testing configuration option out`);
+      }
+      documents.push(testingConfiguration(options.testingConfiguration));
       continue;
     }
-    const text = readAt(checkout, checkout.commitSha, `docs/${name}`);
     if (text === null) missing.push(name);
     else documents.push({ name, text, source: `docs/${name}` });
   }
   if (options.withScanGuidance && scan?.guidance) documents.push({ name: SCAN_GUIDANCE, text: scan.guidance, source: `scan ${scan.scan_id}` });
 
-  mkdirSync(join(workDir, THREAT_MODEL_DIR), { recursive: true });
-  for (const document of documents) writeFileSync(join(workDir, THREAT_MODEL_DIR, document.name), document.text);
+  for (const document of documents) workWrite(workDir, join(workDir, THREAT_MODEL_DIR, document.name), document.text);
 
   const triage: TriageFile = {
     version: 1,
@@ -432,6 +487,31 @@ function inJob(triage: TriageFile, finding: TriageFinding): boolean {
 
 function held(triage: TriageFile, codebase: string | null): boolean {
   return codebase !== null && heldCodebases(triage).has(codebase);
+}
+
+function started(triage: TriageFile, codebase: string | null): boolean {
+  return codebase !== null && triage.jobs.some((job) => job.codebase === codebase && job.poc_job_id !== null);
+}
+
+const LOCK_FILE = "start.lock";
+
+export function lockBatch(triagePath: string, holder: string): () => void {
+  const workDir = dirname(triagePath);
+  return workLock(workDir, join(workDir, LOCK_FILE), holder);
+}
+
+export function refuseTracked(triagePath: string): void {
+  const directory = dirname(triagePath);
+  if (!existsSync(directory)) return;
+  if (git(directory, ["ls-files", "--error-unmatch", "--", basename(triagePath)]).ok) {
+    throw new ToolError("triage_tracked", `${triagePath} is tracked by git. A batch belongs to the user who made it, run secstant poc context to make your own`);
+  }
+}
+
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_, entry) =>
+    entry && typeof entry === "object" && !Array.isArray(entry) ? Object.fromEntries(Object.entries(entry as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) : entry,
+  );
 }
 
 export function allStarted(gathered: Gathered): boolean {
@@ -634,7 +714,8 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
 
   for (const candidate of candidates) {
     const finding = recorded.get(candidate.finding_key);
-    if (candidate.excluded || held(triage, finding?.codebase ?? candidate.codebase)) continue;
+    const codebase = finding?.codebase ?? candidate.codebase;
+    if (candidate.excluded || started(triage, codebase) || (held(triage, codebase) && !finding?.selected)) continue;
     if (!finding) {
       blocking.push(`${candidate.finding_key}: not triaged`);
       continue;
@@ -697,10 +778,11 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
     }
   }
   for (const finding of triage.findings) {
-    if (finding.selected && !byKey.has(finding.finding_key) && !held(triage, finding.codebase)) {
+    if (finding.selected && !byKey.has(finding.finding_key) && !started(triage, finding.codebase)) {
       blocking.push(`${finding.finding_key}: selected but not a candidate of the inputs, the issue may be closed or filtered out`);
     }
   }
+  blocking.push(...requestConflicts(triage).map((conflict) => conflict.text));
   return { blocking, selection };
 }
 
@@ -716,11 +798,12 @@ export function coveredFindings(gathered: Gathered): Candidate[] {
 }
 
 function threatModelDocuments(triagePath: string, triage: TriageFile): { name: string; text: string }[] {
+  const workDir = dirname(triagePath);
   return triage.threat_model.documents.map((document) => {
     if (!/^[A-Za-z0-9._-]+$/.test(document.name)) throw new ToolError("triage_invalid", `threat-model document name ${document.name} is not a plain file name`);
-    const path = join(dirname(triagePath), THREAT_MODEL_DIR, document.name);
-    if (!existsSync(path)) throw new ToolError("threat_model_missing", `${path} is missing, run: secstant poc context`);
-    const text = readFileSync(path, "utf-8");
+    const path = join(workDir, THREAT_MODEL_DIR, document.name);
+    if (!workExists(workDir, path)) throw new ToolError("threat_model_missing", `${path} is missing, run: secstant poc context`);
+    const text = workRead(workDir, path);
     if (sha256(text) !== document.sha256) {
       throw new ToolError("threat_model_changed", `${path} changed after the user confirmed the threat model, run secstant poc context again`);
     }
@@ -775,37 +858,40 @@ export async function planJobs(
   const batch = basename(dirname(triagePath));
   const planned: PlannedJob[] = [];
   for (const job of triage.jobs) {
-    if (!job.poc_job_id && !groups.has(job.codebase)) groups.set(job.codebase, []);
+    if (!job.poc_job_id && !groups.has(job.codebase)) {
+      throw new ToolError("request_changed", `the PoC job request of ${job.codebase} is pending but no finding of ${job.codebase} is selected, check secstant poc list for a job it may have started and run secstant poc start --abandon ${job.codebase}`);
+    }
   }
   for (const [key, findings] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
     const token = job?.poc_job_id ? null : await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
-    if (job && !job.poc_job_id) {
-      planned.push({ codebase: key, idempotency_key: job.idempotency_key, poc_job_id: null, request: { ...job.request, target: { ...job.request.target, access: { token } } } });
-      continue;
-    }
-    planned.push({
-      codebase: key,
-      idempotency_key: job?.idempotency_key ?? newIdempotencyKey(),
-      poc_job_id: job?.poc_job_id ?? null,
-      request: {
-        format: "rust-patch-v1",
-        target: {
-          label: key,
-          repository: { clone_url: codebase.clone_url },
-          commit_sha: codebase.commit_sha,
-          access: { token },
-        },
-        threat_model: {
-          source: { repository: triage.review_repo.repository, commit_sha: triage.review_repo.commit_sha },
-          documents,
-        },
-        triage: { origin: "client", min_severity: options.minSeverity },
-        findings,
-        description: options.description ?? `PoC batch ${batch} for ${key}`,
+    const request: PocJobRequest = {
+      format: "rust-patch-v1",
+      target: {
+        label: key,
+        repository: { clone_url: codebase.clone_url },
+        commit_sha: codebase.commit_sha,
+        access: { token },
       },
-    });
+      threat_model: {
+        source: { repository: triage.review_repo.repository, commit_sha: triage.review_repo.commit_sha },
+        documents,
+      },
+      triage: { origin: "client", min_severity: options.minSeverity },
+      findings,
+      description: options.description ?? `PoC batch ${batch} for ${key}`,
+    };
+    if (job && !job.poc_job_id) {
+      const fresh = { ...request, target: { ...request.target, access: { token: null } } };
+      if (canonical(fresh) !== canonical(job.request)) {
+        throw new ToolError(
+          "request_changed",
+          `the pending PoC job request of ${job.codebase} no longer matches the triage file and its inputs, nothing was sent. Restore them to match the stored request, or check secstant poc list for a job it may have started and run secstant poc start --abandon ${job.codebase}`,
+        );
+      }
+    }
+    planned.push({ codebase: key, idempotency_key: job?.idempotency_key ?? newIdempotencyKey(), poc_job_id: job?.poc_job_id ?? null, request });
   }
   return planned;
 }
@@ -817,25 +903,7 @@ export interface SubmittedJob {
   instances: number | null;
   replayed: boolean;
   submitted: boolean;
-}
-
-export async function resendPending(triagePath: string, options: { targetToken: string | null; fetch: typeof fetch }, service: () => Promise<ServiceClient>): Promise<SubmittedJob[]> {
-  const triage = readTriage(triagePath);
-  const conflicts = requestConflicts(triage).filter((conflict) => conflict.pending);
-  if (conflicts.length > 0) {
-    throw new ToolError("submit_pending", `nothing was sent, the triage file no longer matches a pending PoC job request:\n- ${conflicts.map((conflict) => conflict.text).join("\n- ")}`, null, {
-      problems: conflicts.map((conflict) => conflict.text),
-    });
-  }
-  const planned: PlannedJob[] = [];
-  for (const job of triage.jobs) {
-    if (job.poc_job_id) continue;
-    const codebase = triage.codebases.find((entry) => entry.key === job.codebase);
-    if (!codebase) throw new ToolError("triage_invalid", `the job entry of ${job.codebase} names no codebase of the triage file`);
-    const token = await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
-    planned.push({ codebase: job.codebase, idempotency_key: job.idempotency_key, poc_job_id: null, request: { ...job.request, target: { ...job.request.target, access: { token } } } });
-  }
-  return planned.length > 0 ? submitJobs(triagePath, planned, await service()) : [];
+  resent: boolean;
 }
 
 export async function submitJobs(triagePath: string, planned: readonly PlannedJob[], service: ServiceClient): Promise<SubmittedJob[]> {
@@ -844,7 +912,7 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
   const results: SubmittedJob[] = [];
   for (const job of planned) {
     if (job.poc_job_id) {
-      results.push({ codebase: job.codebase, poc_job_id: job.poc_job_id, finding_count: job.request.findings.length, instances: null, replayed: false, submitted: false });
+      results.push({ codebase: job.codebase, poc_job_id: job.poc_job_id, finding_count: job.request.findings.length, instances: null, replayed: false, submitted: false, resent: false });
       continue;
     }
     if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
@@ -879,6 +947,9 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
       if (notes.length === 0) throw error;
       throw annotated(error, notes.join(". "), fields);
     }
+    if (!POC_JOB_ID.test(accepted.id)) {
+      throw new ToolError("invalid_response", `the service answered the request of ${job.codebase} with the PoC job ID ${JSON.stringify(accepted.id)}, which is not a PoC job ID. The request stays pending under the idempotency key ${job.idempotency_key}`);
+    }
     const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
     entry.poc_job_id = accepted.id;
     writeTriage(triagePath, triage);
@@ -889,6 +960,7 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
       instances: accepted.instances,
       replayed: accepted.replayed,
       submitted: true,
+      resent: resent.has(job.codebase),
     });
   }
   return results;
@@ -992,8 +1064,7 @@ export async function fetchJobFiles(service: ServiceClient, jobId: string, workD
       }
       return file;
     });
-    mkdirSync(directory, { recursive: true });
-    for (const file of verified) writeFileSync(join(directory, file.name), file.text);
+    for (const file of verified) workWrite(workDir, join(directory, file.name), file.text);
     findings.push({ finding_key: entry.finding_key, status: result.status, directory, files: verified.map((file) => file.name), skipped: null });
   }
   return { job, findings };

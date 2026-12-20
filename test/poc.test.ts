@@ -4,13 +4,13 @@ import { customerGroup } from "../src/service/commands";
 import { settleDecisions } from "../src/service/poc-commands";
 import { spawnSync } from "node:child_process";
 import { ServiceContext } from "../src/service/context";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { readSignIn, writeCredentials } from "../src/service/credentials";
-import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, gather, includeCovered, planJobs, resendPending, resolveDisagreement, seedFindings, submitJobs, triageProblems, writeContext, type PocDeps } from "../src/service/poc";
+import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, gather, includeCovered, planJobs, resolveDisagreement, seedFindings, submitJobs, triageProblems, writeContext, type PocDeps } from "../src/service/poc";
 import { githubRepositoryOf } from "../src/service/review-repo";
 import { issueReferences, mapIssue, parseIssueBody, scanCandidate } from "../src/service/poc-sources";
 import { fetchJobFiles } from "../src/service/poc";
@@ -42,7 +42,7 @@ afterAll(() => {
 const REFUSALS: Record<number, string> = { 400: "invalid_request", 404: "not_found", 409: "idempotency_conflict", 413: "payload_too_large", 503: "portal_unavailable" };
 
 function harness(github: GithubOptions = {}, refuse: number | null = null) {
-  const control: { refuse: number | null; refuseCodebase: string | null } = { refuse, refuseCodebase: null };
+  const control: { refuse: number | null; refuseCodebase: string | null; jobId: string | null } = { refuse, refuseCodebase: null, jobId: null };
   const posted: { body: PocJobRequest; key: string | null }[] = [];
   let next = 1;
   const stub = githubAndService(
@@ -53,7 +53,7 @@ function harness(github: GithubOptions = {}, refuse: number | null = null) {
         const body = JSON.parse(String(init.body)) as PocJobRequest;
         posted.push({ body, key });
         if (control.refuse !== null && (control.refuseCodebase === null || control.refuseCodebase === body.target.label)) return Response.json({ error: { code: REFUSALS[control.refuse], message: "refused" } }, { status: control.refuse });
-        return Response.json({ id: `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 1, replayed: false }, { status: 202 });
+        return Response.json({ id: control.jobId ?? `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 1, replayed: false }, { status: 202 });
       }
       if (url.pathname === "/portal/v1/staff/poc-jobs/poc_old") {
         return Response.json({
@@ -698,7 +698,7 @@ describe("poc start", () => {
     tools.control.refuseCodebase = "beta";
     let fields: Record<string, unknown> = {};
     try {
-      await resendPending(triagePath, { targetToken: TARGET_TOKEN, fetch: tools.deps.fetch }, async () => tools.client);
+      await submitJobs(triagePath, await planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: tools.deps.fetch }), tools.client);
     } catch (error) {
       expect((error as Error).message).toContain("already started: alpha as poc_1");
       fields = (error as { fields: Record<string, unknown> }).fields;
@@ -969,61 +969,56 @@ describe("poc commands", () => {
     );
   });
 
-  test("a resend that starts a job is reported on every later exit", async () => {
+  test("a pending request is not resent while a triage gate fails, and goes out with its key once the gates pass", async () => {
     await withStubs(
       async ({ posted, control }) => {
-        const triagePath = await triaged("commands-resent-then-gate", ["issue-1"]);
+        const triagePath = await triaged("commands-pending-then-gate", ["issue-1"]);
         await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         const triage = readTriage(triagePath);
         Object.assign(triage.findings.find((finding) => finding.finding_key === "issue-9")!, { selected: true, validity: null });
         writeTriage(triagePath, triage);
         control.refuse = null;
-        infos.length = 0;
-        let message = "";
-        try {
-          await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
-        } catch (error) {
-          message = (error as Error).message;
-          expect((error as { fields: Record<string, unknown> }).fields.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
-        }
-        expect(message).toContain("issue-9: validity is not one of");
-        expect(message).not.toContain("nothing was started");
-        expect(message).toContain("the PoC job request of alpha was resent and started as poc_1");
-        expect(infos).toContain("The PoC job request of alpha was resent and started as poc_1.");
-        expect(posted).toHaveLength(2);
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("issue-9: validity is not one of");
+        expect(posted).toHaveLength(1);
+        const fixed = readTriage(triagePath);
+        rate(fixed.findings.find((finding) => finding.finding_key === "issue-9")!);
+        writeTriage(triagePath, fixed);
+        const started = await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha", "alpha", "beta"]);
+        expect(posted[1].key).toBe(posted[0].key);
+        expect(posted[1].body).toEqual(posted[0].body);
+        expect(started.printed.jobs.map((job: { codebase: string; resent: boolean }) => [job.codebase, job.resent])).toEqual([["alpha", true], ["beta", false]]);
       },
       {},
       503,
     );
   });
 
-  test("a label difference or a service error after a resend names the resent job", async () => {
+  test("a label difference holds a pending request, and a service error after its resend names the started job", async () => {
     await withStubs(
       async ({ posted, control }) => {
-        const triagePath = await triaged("commands-resent-then-labels", ["issue-1", "issue-9"]);
+        const triagePath = await triaged("commands-pending-then-labels", ["issue-1", "issue-9"]);
         await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
-        const triage = readTriage(triagePath);
-        Object.assign(triage.findings.find((finding) => finding.finding_key === "issue-9")!, { validity: "invalid", rating_source: "triage" });
-        writeTriage(triagePath, triage);
+        const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
+        Object.assign(raw.findings.find((finding: TriageFinding) => finding.finding_key === "issue-9"), { validity: "invalid", rating_source: "triage" });
+        writeFileSync(triagePath, JSON.stringify(raw));
         control.refuse = null;
-        let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
+        let failure: { message: string; code: string } | null = null;
         try {
           await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
         } catch (error) {
           failure = error as typeof failure;
         }
         expect(failure!.code).toBe("label_disagreement");
-        expect(failure!.message).toStartWith("no other job was started, the triage differs from the labels for issue-9");
-        expect(failure!.message).toContain("the PoC job request of alpha was resent and started as poc_1");
-        expect(failure!.fields.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
-        expect(posted).toHaveLength(2);
+        expect(failure!.message).toStartWith("nothing was started, the triage differs from the labels for issue-9");
+        expect(posted).toHaveLength(1);
       },
       {},
       503,
     );
     await withStubs(
       async ({ control }) => {
-        const triagePath = await triaged("commands-resent-then-refused", ["issue-1", "issue-9"]);
+        const triagePath = await triaged("commands-pending-then-refused", ["issue-1", "issue-9"]);
         await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         control.refuseCodebase = "beta";
         let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
@@ -1033,8 +1028,8 @@ describe("poc commands", () => {
           failure = error as typeof failure;
         }
         expect(failure!.code).toBe("portal_unavailable");
-        expect(failure!.message).toContain("the PoC job request of alpha was resent and started as poc_1");
-        expect(failure!.fields.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
+        expect(failure!.message).toContain("already started: alpha as poc_1");
+        expect(failure!.fields.started).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
       },
       {},
       503,
@@ -1056,8 +1051,8 @@ describe("poc commands", () => {
         } catch (error) {
           failure = error as typeof failure;
         }
-        expect(failure!.code).toBe("submit_pending");
-        expect(failure!.message).toContain("nothing was sent");
+        expect(failure!.code).toBe("triage_incomplete");
+        expect(failure!.message).toContain("nothing was started");
         expect(failure!.message).toContain("issue-1: the PoC job request of alpha is not confirmed yet. Restore these findings to match the stored request");
         expect(failure!.message).toContain("check secstant poc list for a job it may have started and run poc start --abandon alpha");
         expect(posted).toHaveLength(1);
@@ -1213,7 +1208,7 @@ describe("poc commands", () => {
     );
   });
 
-  test("a pending submit is resent before the triage gates, and a new issue in its codebase is seeded unselected", async () => {
+  test("a pending submit goes out once the triage gates pass, and a new issue in its codebase is seeded unselected", async () => {
     let opened = false;
     await withStubs(
       async ({ posted, control }) => {
@@ -1300,5 +1295,201 @@ describe("poc commands", () => {
     writeFileSync(path, JSON.stringify(triage));
     expect(() => readTriage(path)).toThrow("issue-1: open_questions is not a list");
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("work files and start gates", () => {
+  let own: ReviewCheckout;
+
+  beforeAll(() => {
+    own = reviewCheckout();
+  });
+
+  afterAll(() => {
+    rmSync(own.root, { recursive: true, force: true });
+  });
+
+  async function startCommand(values: Record<string, string | boolean>) {
+    const input = new CommandInput([], { json: true, ...values });
+    const context = new ServiceContext(input);
+    spyOn(context, "info").mockImplementation(() => undefined);
+    const printed: unknown[] = [];
+    spyOn(context, "printJson").mockImplementation((value) => void printed.push(value));
+    await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc start")!.run(context, input);
+    return printed[0] as Record<string, unknown>;
+  }
+
+  async function stubbed<T>(tools: ReturnType<typeof harness>, run: () => Promise<T>): Promise<T> {
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(tools.deps.fetch, { preconnect: fetch.preconnect }));
+    const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(tools.client);
+    try {
+      return await run();
+    } finally {
+      service.mockRestore();
+      network.mockRestore();
+    }
+  }
+
+  async function ready(dir: string, selected: string[], top = fixture.top): Promise<{ triagePath: string; tools: ReturnType<typeof harness> }> {
+    const tools = harness();
+    const report = await writeContext({ checkout: top, codebases: [], withScanGuidance: false, dir, confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps);
+    const gathered = await gather(report.triage_path, tools.deps, { includeCovered: false });
+    seedFindings(gathered);
+    for (const finding of gathered.triage.findings) {
+      if (finding.existing_poc.length > 0) continue;
+      rate(finding);
+      finding.selected = selected.includes(finding.finding_key);
+      finding.open_questions = [];
+    }
+    writeTriage(report.triage_path, gathered.triage);
+    return { triagePath: report.triage_path, tools };
+  }
+
+  test("poc start refuses a batch whose triage file is tracked by git, and sends nothing", async () => {
+    const { triagePath, tools } = await ready(join(own.top, "secstant-poc", "zzzz-tracked"), ["issue-1"], own.top);
+    const planned = await planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: null, fetch: tools.deps.fetch });
+    const triage = readTriage(triagePath);
+    triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: planned[0].idempotency_key, request: { ...planned[0].request, target: { ...planned[0].request.target, access: { token: null } } } }];
+    writeTriage(triagePath, triage);
+    const git = (args: string[]) => spawnSync("git", ["-C", own.top, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf-8" });
+    expect(git(["add", "-f", "secstant-poc/zzzz-tracked/triage.json"]).status).toBe(0);
+    expect(git(["commit", "-q", "-m", "tracked batch"]).status).toBe(0);
+    const cwd = process.cwd();
+    process.chdir(own.top);
+    try {
+      await stubbed(tools, async () => {
+        await expect(startCommand({ yes: true })).rejects.toThrow("is tracked by git");
+        await expect(startCommand({ triage: triagePath, yes: true })).rejects.toThrow("is tracked by git");
+      });
+    } finally {
+      process.chdir(cwd);
+    }
+    expect(tools.posted).toEqual([]);
+    expect(readTriage(triagePath).jobs[0].poc_job_id).toBeNull();
+  });
+
+  test("a batch made without --dir gets a work root that git ignores, and private modes", async () => {
+    const tools = harness();
+    const report = await writeContext({ checkout: own.top, codebases: [], withScanGuidance: false, confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps);
+    const root = join(realpathSync(own.top), "secstant-poc");
+    expect(readFileSync(join(root, ".gitignore"), "utf-8")).toBe("*\n");
+    expect(report.work_dir_ignored).toBe(true);
+    const mode = (path: string) => statSync(path).mode & 0o777;
+    expect(mode(root)).toBe(0o700);
+    expect(mode(report.work_dir)).toBe(0o700);
+    expect(mode(report.triage_path)).toBe(0o600);
+    expect(mode(join(report.work_dir, "threat-model"))).toBe(0o700);
+    expect(mode(join(report.work_dir, "threat-model", "impact.md"))).toBe(0o600);
+  });
+
+  test("fetchJobFiles refuses a pocs/<key> link and writes nothing through it", async () => {
+    const work = mkdtempSync(join(tmpdir(), "poc-work-"));
+    const elsewhere = mkdtempSync(join(tmpdir(), "poc-elsewhere-"));
+    writeFileSync(join(elsewhere, "config"), "kept\n");
+    mkdirSync(join(work, "pocs"));
+    symlinkSync(elsewhere, join(work, "pocs", "issue-1"));
+    const text = "PACKAGE=target_state\nTEST_TARGET=lib\n";
+    const stub = {
+      getPocJob: async () => ({ id: "poc_1", status: "completed", findings: [{ finding_key: "issue-1", status: "confirmed", files: ["config"] }] }),
+      getPocFinding: async () => ({ status: "confirmed", files: [{ name: "config", text, sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) }] }),
+    } as unknown as ServiceClient;
+    try {
+      await expect(fetchJobFiles(stub, "poc_1", work)).rejects.toThrow("is a symbolic link");
+      expect(readFileSync(join(elsewhere, "config"), "utf-8")).toBe("kept\n");
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  test("a triage file that is a link is refused on read and on write", async () => {
+    const { triagePath } = await ready(join(fixture.root, "linked-triage"), ["issue-1"]);
+    const elsewhere = join(fixture.root, "linked-triage-target.json");
+    writeFileSync(elsewhere, readFileSync(triagePath));
+    rmSync(triagePath);
+    symlinkSync(elsewhere, triagePath);
+    expect(() => readTriage(triagePath)).toThrow("is a symbolic link");
+    const triage = JSON.parse(readFileSync(elsewhere, "utf-8")) as TriageFile;
+    expect(() => writeTriage(triagePath, triage)).toThrow("is a symbolic link");
+  });
+
+  test("poc context on a directory of another review repository drops its findings", async () => {
+    const { triagePath, tools } = await ready(join(fixture.root, "other-review"), ["issue-1"]);
+    expect(readTriage(triagePath).findings.length).toBeGreaterThan(0);
+    const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
+    raw.review_repo.repository = "example/other";
+    writeFileSync(triagePath, JSON.stringify(raw));
+    await writeContext({ checkout: fixture.top, codebases: [], withScanGuidance: false, dir: join(fixture.root, "other-review"), confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps);
+    expect(readTriage(triagePath).findings).toEqual([]);
+  });
+
+  test("a job id that is not a PoC job ID is refused and the request stays pending", async () => {
+    const { triagePath, tools } = await ready(join(fixture.root, "bad-job-id"), ["issue-1"]);
+    tools.control.jobId = "../../outside";
+    await stubbed(tools, async () => {
+      await expect(startCommand({ triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("which is not a PoC job ID");
+    });
+    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", null]]);
+    const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
+    raw.jobs[0].poc_job_id = "../../outside";
+    writeFileSync(triagePath, JSON.stringify(raw));
+    expect(() => readTriage(triagePath)).toThrow("jobs[0].poc_job_id is neither null nor a PoC job ID");
+  });
+
+  test("poc start holds a lock on the batch, and replaces a lock whose process is gone", async () => {
+    const { triagePath, tools } = await ready(join(fixture.root, "locked"), ["issue-1"]);
+    const lock = join(triagePath, "..", "start.lock");
+    writeFileSync(lock, `${process.pid}\n`);
+    await stubbed(tools, async () => {
+      await expect(startCommand({ triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow(`already running on this batch in process ${process.pid}`);
+      expect(tools.posted).toEqual([]);
+      const gone = spawnSync("true").pid;
+      writeFileSync(lock, `${gone}\n`);
+      await startCommand({ triage: triagePath, yes: true, token: TARGET_TOKEN });
+    });
+    expect(tools.posted).toHaveLength(1);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  test("a testing configuration must be a regular .md file of valid UTF-8 within 256 KiB, and shows its real path", async () => {
+    const tools = harness();
+    const files = mkdtempSync(join(tmpdir(), "poc-testing-"));
+    const context = (path: string, name: string) =>
+      writeContext({ checkout: fixture.top, codebases: [], withScanGuidance: false, dir: join(fixture.root, `testing-${name}`), testingConfiguration: path, confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps);
+    try {
+      const secret = join(files, "credentials");
+      writeFileSync(secret, "SECRET\n");
+      const link = join(files, "link.md");
+      symlinkSync(secret, link);
+      await expect(context(link, "link")).rejects.toThrow("is a symbolic link");
+      expect(existsSync(join(fixture.root, "testing-link", "threat-model", "testing-configuration.md"))).toBe(false);
+      await expect(context(secret, "plain")).rejects.toThrow("is not a .md file");
+      writeFileSync(join(files, "big.md"), "a".repeat(256 * 1024 + 1));
+      await expect(context(join(files, "big.md"), "big")).rejects.toThrow("more than 262144");
+      writeFileSync(join(files, "binary.md"), Buffer.from([0x23, 0x20, 0xff, 0xfe]));
+      await expect(context(join(files, "binary.md"), "binary")).rejects.toThrow("is not valid UTF-8");
+      mkdirSync(join(files, "real"));
+      writeFileSync(join(files, "real", "testing.md"), "# Testing\n");
+      symlinkSync(join(files, "real"), join(files, "via"));
+      const report = await context(join(files, "via", "testing.md"), "via");
+      expect(report.documents.find((document) => document.name === "testing-configuration.md")!.source).toBe(realpathSync(join(files, "real", "testing.md")));
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+    }
+  });
+
+  test("a testing configuration is refused when the review repository has its own", async () => {
+    const tools = harness();
+    mkdirSync(join(own.top, "docs"), { recursive: true });
+    writeFileSync(join(own.top, "docs", "testing-configuration.md"), "# Testing\n");
+    const git = (args: string[]) => spawnSync("git", ["-C", own.top, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf-8" });
+    expect(git(["add", "docs/testing-configuration.md"]).status).toBe(0);
+    expect(git(["commit", "-q", "-m", "testing configuration"]).status).toBe(0);
+    const given = join(own.root, "given.md");
+    writeFileSync(given, "# Given\n");
+    await expect(
+      writeContext({ checkout: own.top, codebases: [], withScanGuidance: false, dir: join(own.root, "with-testing"), testingConfiguration: given, confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps),
+    ).rejects.toThrow("leave the testing configuration option out");
   });
 });

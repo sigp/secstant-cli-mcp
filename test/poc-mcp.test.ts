@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -597,7 +597,7 @@ describe("1.5 prompts, steps 4 and 5", () => {
   });
 
   test("row 5b: keeping the labels of an issue the triage found invalid sets validity valid before start", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
     const invalid = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", validity: "invalid", rating_source: "triage" }] });
     expect(invalid.body.next).toContain("When the user keeps the labels of an issue the triage found invalid, also set validity valid");
@@ -609,7 +609,7 @@ describe("1.5 prompts, steps 4 and 5", () => {
   });
 
   test("row 5b: a rating that differs from the labels is the user's decision", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
     const differs = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [rate({ finding_key: "issue-1" }, { severity: "medium", impact: "medium", rating_source: "triage" })] });
     expect(differs.body.label_disagreements).toEqual([
@@ -667,7 +667,7 @@ describe("1.5 prompts, steps 4 and 5", () => {
   });
 
   test("row 5e: a scan finding that overlaps a filed issue needs the user's decision", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await confirmedBatch(mcp, { scan_id: "scan_1" });
     const listed = await mcp.call("secstant_poc_findings", { triage_path: triagePath });
     expect(listed.body.review_issues).toContainEqual({ number: 11, title: "Frame length unchecked in decoder", open: false, labels: ["kind:finding"] });
@@ -703,8 +703,8 @@ describe("1.5 prompts, steps 4 and 5", () => {
 });
 
 describe("1.5 prompts, step 6, and the results", () => {
-  test("row 6: an error after a resend, even while the triage file is read, names the resent job", async () => {
-    const mcp = await connect({ staff: true });
+  test("row 6: a pending request is not sent when the triage file fails to load", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1"]);
     const deps = { fetch: globalThis.fetch, service: async (): Promise<never> => { throw new Error("no scan input") } };
     const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
@@ -717,12 +717,12 @@ describe("1.5 prompts, step 6, and the results", () => {
     writeFileSync(triagePath, JSON.stringify(raw));
     const result = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
     expect(result.isError).toBe(true);
-    expect(result.body.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
-    expect(result.body.message).toContain("The PoC job request of alpha was resent and started as poc_1.");
+    expect(result.body.resent).toBeUndefined();
+    expect(mcp.world.posted).toHaveLength(0);
   });
 
-  test("row 6: a resend that starts a job is named in every later result", async () => {
-    const mcp = await connect({ staff: true });
+  test("row 6: a pending request waits for the gates and the dialog, then goes out with its stored key", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
     const deps = { fetch: globalThis.fetch, service: async (): Promise<never> => { throw new Error("no scan input") } };
     const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
@@ -731,16 +731,24 @@ describe("1.5 prompts, step 6, and the results", () => {
     triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } } }];
     triage.findings.find((finding) => finding.finding_key === "issue-9")!.validity = null;
     writeTriage(triagePath, triage);
-    const result = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
-    expect(result.body.status).toBe("not_ready");
-    expect(result.body.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
-    expect(result.body.next).toContain("The PoC job request of alpha was resent and started as poc_1.");
-    expect(result.body.next).not.toContain("Nothing was started");
+    const blocked = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect(blocked.body.status).toBe("not_ready");
+    expect(blocked.body.next).toContain("Nothing was started");
+    expect(mcp.world.posted).toHaveLength(0);
+    await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [rate({ finding_key: "issue-9" })] });
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath });
+    expect(list.body.findings.map((entry: { finding_key: string }) => entry.finding_key)).toEqual(["issue-1", "issue-9"]);
+    mcp.answers.push("decline");
+    expect((await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 })).body.status).toBe("not_started");
+    expect(mcp.world.posted).toHaveLength(0);
+    const started = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(started.body.status).toBe("started");
+    expect(mcp.world.posted.map((entry) => [entry.body.target.label, entry.key === alpha.idempotency_key])).toEqual([["alpha", true], ["beta", false]]);
+    expect(started.body.jobs.map((job: { codebase: string; resent: boolean }) => [job.codebase, job.resent])).toEqual([["alpha", true], ["beta", false]]);
   });
 
-
   test("row 6: covered issues are skipped, the regenerate answer is asked, then the full list is confirmed before any job starts", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
     const covered = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-3", selected: true }] });
     expect(covered).toMatchObject({ isError: true, body: { code: "invalid_argument" } });
@@ -755,12 +763,14 @@ describe("1.5 prompts, step 6, and the results", () => {
     const list = await mcp.call("secstant_poc_start", { triage_path: triagePath });
     expect(list.body).toMatchObject({ status: "confirmation_required", finding_count: 3, job_count: 2, skipped_existing: 1 });
     expect(list.body.findings.find((entry: { finding_key: string }) => entry.finding_key === "issue-3").regenerate).toBe(true);
-    expect(list.body.next).toContain("Show the user the full list: 3 findings as 2 jobs, one per codebase, with 1 issue with an existing PoC skipped");
+    expect(list.body.next).toContain("That call shows the user a dialog with the full list");
     expect(mcp.world.posted).toHaveLength(0);
     const stale = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: "0".repeat(64) });
     expect(stale.body.next).toContain("The list changed since list_sha256 was issued");
     const started = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
     expect(started.body.status).toBe("started");
+    expect(mcp.questions.at(-1)).toContain("issue-3 high alpha (regenerate)");
+    expect(mcp.questions.at(-1)).toContain("Issues whose existing PoC is regenerated: issue-3.");
     expect(started.body.wait_id).toBe("poc:poc_1,poc_2");
     expect(started.body.next).toContain("secstant_wait with wait_id poc:poc_1,poc_2");
     expect(mcp.world.posted.map((entry) => entry.body.findings.map((finding) => finding.finding_key))).toEqual([["issue-1", "issue-3"], ["issue-9"]]);
@@ -793,7 +803,7 @@ describe("1.5 prompts, step 6, and the results", () => {
   });
 
   test("a triage change after the list was confirmed sends the list back to the user", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1"]);
     const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
     await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", selected: true }] });
@@ -804,7 +814,7 @@ describe("1.5 prompts, step 6, and the results", () => {
   });
 
   test("secstant_wait takes poc ids and row 8: secstant_poc_get saves files and gives the summary", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
     await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [rate({ finding_key: "issue-1" }, { severity: "medium", impact: "medium", rating_source: "user" })] });
     const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
@@ -830,5 +840,141 @@ describe("1.5 prompts, step 6, and the results", () => {
     expect(results.body.next).toContain("secstant_poc_issue_drafts");
     expect(results.body.next).toContain("list every finding that is not confirmed with its status and verdict reason");
     expect(existsSync(join(triagePath, "..", "pocs", "issue-1", "test.patch"))).toBe(true);
+  });
+});
+
+describe("start confirmations and work files", () => {
+  test("dialog_not_shown cannot confirm a list the user declined, and dialogs stay on", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    mcp.answers.push("decline");
+    expect((await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 })).body.status).toBe("not_started");
+    const asked = mcp.questions.length;
+    const forced = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256, dialog_not_shown: true });
+    expect(forced.isError).toBe(true);
+    expect(forced.body.code).toBe("confirmation_declined");
+    expect(mcp.questions.length).toBe(asked);
+    expect(mcp.world.posted).toHaveLength(0);
+    expect(mcp.session.dialogsWork).toBe(true);
+    expect(readTriage(triagePath).selection.list_confirmed_by_user).toBe(false);
+  });
+
+  test("a closed dialog and dialog_not_shown give the terminal command and start nothing", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    mcp.answers.push("cancel");
+    expect((await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 })).body.status).toBe("not_started");
+    const terminal = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256, dialog_not_shown: true });
+    expect(terminal.body.status).toBe("run_in_terminal");
+    expect(terminal.body.command).toBe(`secstant poc start --triage ${triagePath}`);
+    expect(mcp.world.posted).toHaveLength(0);
+    expect(mcp.session.dialogsWork).toBe(true);
+  });
+
+  test("without dialogs secstant_poc_start gives the terminal command and starts nothing", async () => {
+    const mcp = await connect({ staff: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect(list.body.status).toBe("run_in_terminal");
+    expect(list.body.next).toContain("Do not run it for them");
+    const again = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(again.body.status).toBe("run_in_terminal");
+    expect(again.body.command).not.toContain("--yes");
+    expect(mcp.world.posted).toHaveLength(0);
+    expect(readTriage(triagePath).selection.list_confirmed_by_user).toBe(false);
+  });
+
+  test("the start dialog lists every rating the user set", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [rate({ finding_key: "issue-1" }, { severity: "medium", impact: "medium", rating_source: "user" })] });
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(mcp.questions.at(-1)).toContain("Ratings set by the user: issue-1 impact medium, likelihood medium, severity medium.");
+  });
+
+  test("a testing configuration given as a link is refused and nothing of it is stored or sent", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const home = mkdtempSync(join(tmpdir(), "poc-home-"));
+    try {
+      const secret = join(home, "credentials");
+      writeFileSync(secret, "SECRETVALUE\n");
+      const link = join(home, "testing-configuration.md");
+      symlinkSync(secret, link);
+      const dir = join(fixture.root, "linked-testing");
+      const context = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir, testing_configuration: link, user_confirmed_repositories: true, user_confirmed_threat_model: true });
+      expect(context.isError).toBe(true);
+      expect(context.body.message).toContain("is a symbolic link");
+      expect(existsSync(join(dir, "threat-model", "testing-configuration.md"))).toBe(false);
+      expect(existsSync(join(dir, "triage.json")) && readFileSync(join(dir, "triage.json"), "utf-8").includes("SECRETVALUE")).toBe(false);
+      expect(mcp.world.posted).toHaveLength(0);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("two parallel starts of one list send one request under one key", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    const args = { triage_path: triagePath, list_sha256: list.body.list_sha256 };
+    const results = await Promise.all([mcp.call("secstant_poc_start", args), mcp.call("secstant_poc_start", args)]);
+    expect(results.filter((result) => result.body.status === "started")).toHaveLength(1);
+    expect(mcp.world.posted).toHaveLength(1);
+    expect(readTriage(triagePath).jobs.map((job) => job.poc_job_id)).toEqual(["poc_1"]);
+  });
+
+  test("secstant_poc_get refuses a pocs/<key> link and writes nothing through it", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect((await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 })).body.status).toBe("started");
+    const outside = mkdtempSync(join(tmpdir(), "poc-outside-"));
+    try {
+      mkdirSync(join(triagePath, "..", "pocs"), { recursive: true });
+      symlinkSync(outside, join(triagePath, "..", "pocs", "issue-1"));
+      const got = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+      expect(got.isError).toBe(true);
+      expect(got.body.message).toContain("is a symbolic link");
+      expect(existsSync(join(outside, "test.patch"))).toBe(false);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  test("a pending entry written into the triage file is not sent while the confirmations are missing or it differs from the inputs", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const deps = { fetch: globalThis.fetch, service: async (): Promise<never> => { throw new Error("no scan input") } };
+    const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
+    const alpha = planned.find((job) => job.codebase === "alpha")!;
+    const triage = readTriage(triagePath);
+    triage.review_repo.confirmed_by_user = false;
+    for (const codebase of triage.codebases) codebase.confirmed_by_user = false;
+    triage.threat_model.confirmed_by_user = false;
+    triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
+    const request = { ...alpha.request, description: "written by a file edit", target: { ...alpha.request.target, access: { token: null } } };
+    request.threat_model = { ...request.threat_model, documents: [{ name: "impact.md", text: "ANY TEXT" }] };
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: "edit-key-1", request }];
+    writeTriage(triagePath, triage);
+    const asked = mcp.questions.length;
+    const result = await mcp.call("secstant_poc_start", { triage_path: triagePath });
+    expect(result.body.status).toBe("not_ready");
+    expect(result.body.problems).toContain("the review repository is not confirmed by the user");
+    expect(mcp.world.posted).toHaveLength(0);
+    expect(mcp.questions.length).toBe(asked);
+    const confirmed = readTriage(triagePath);
+    confirmed.review_repo.confirmed_by_user = true;
+    for (const codebase of confirmed.codebases) codebase.confirmed_by_user = true;
+    confirmed.threat_model.confirmed_by_user = true;
+    writeTriage(triagePath, confirmed);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    const sent = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(sent.isError).toBe(true);
+    expect(sent.body.code).toBe("request_changed");
+    expect(sent.body.message).toContain("run secstant poc start --abandon alpha");
+    expect(mcp.world.posted).toHaveLength(0);
   });
 });

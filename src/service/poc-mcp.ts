@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { ToolError, annotated } from "../kernel/errors";
+import { ToolError } from "../kernel/errors";
 import type { CommandInput } from "../kernel/framework";
 import { delay } from "../kernel/http";
 import { askUser, canAskUser } from "../kernel/mcp";
@@ -26,7 +26,8 @@ import {
   allStarted,
   planJobs,
   refreshExisting,
-  resendPending,
+  lockBatch,
+  refuseTracked,
   seedFindings,
   selectedFindings,
   submitJobs,
@@ -38,6 +39,7 @@ import {
   type Gathered,
   type PocDeps,
 } from "./poc";
+import { quoted } from "./mcp-install";
 import { FINDING_KEY, readIssues } from "./poc-sources";
 import {
   CODEBASE_SOURCES,
@@ -414,30 +416,37 @@ function triageReport(triagePath: string, triage: TriageFile, recorded: number) 
 
 function selectionList(gathered: Gathered) {
   const commits = new Map(gathered.triage.codebases.map((codebase) => [codebase.key, codebase.commit_sha]));
-  const held = heldCodebases(gathered.triage);
+  const started = new Set(gathered.triage.jobs.filter((job) => job.poc_job_id !== null).map((job) => job.codebase));
   return selectedFindings(gathered)
-    .filter(({ finding }) => !held.has(finding.codebase!))
+    .filter(({ finding }) => !started.has(finding.codebase!))
     .map(({ finding, candidate }) => ({
       finding_key: finding.finding_key,
       codebase: finding.codebase!,
       commit_sha: commits.get(finding.codebase!)!,
       severity: finding.severity!,
       regenerate: finding.regenerate,
+      rating: finding.rating_source === "user" ? { impact: finding.impact, likelihood: finding.likelihood, severity: finding.severity } : null,
       title: candidate.title,
     }))
     .sort((a, b) => a.finding_key.localeCompare(b.finding_key));
 }
 
 function listHash(list: ReturnType<typeof selectionList>, minSeverity: Severity): string {
-  return sha256(JSON.stringify({ min_severity: minSeverity, findings: list.map(({ finding_key, codebase, commit_sha, severity, regenerate }) => [finding_key, codebase, commit_sha, severity, regenerate]) }));
+  return sha256(JSON.stringify({ min_severity: minSeverity, findings: list.map(({ finding_key, codebase, commit_sha, severity, regenerate, rating }) => [finding_key, codebase, commit_sha, severity, regenerate, rating]) }));
 }
 
 function startQuestion(list: ReturnType<typeof selectionList>, skipped: number): string {
+  const regenerated = list.filter((entry) => entry.regenerate);
+  const rated = list.filter((entry) => entry.rating !== null);
   const jobs = new Set(list.map((entry) => entry.codebase)).size;
   return printable(
     [
       `Generate PoCs for ${plural(list.length, "finding")} as ${plural(jobs, "job")}, one per codebase? ${plural(skipped, "issue")} with an existing PoC ${skipped === 1 ? "is" : "are"} skipped.`,
       ...list.map((entry) => `${entry.finding_key} ${entry.severity} ${entry.codebase}${entry.regenerate ? " (regenerate)" : ""}: ${entry.title}`),
+      `Issues whose existing PoC is regenerated: ${regenerated.map((entry) => entry.finding_key).join(", ") || "none"}.`,
+      rated.length > 0
+        ? `Ratings set by the user: ${rated.map((entry) => `${entry.finding_key} impact ${entry.rating!.impact}, likelihood ${entry.rating!.likelihood}, severity ${entry.rating!.severity}`).join("; ")}.`
+        : "Ratings set by the user: none.",
     ].join("\n"),
   );
 }
@@ -719,33 +728,26 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
         title: "Start PoC jobs for a triaged batch",
         description:
           "Staff only. Starts the PoC jobs of a triaged batch, one job per codebase. Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no code reference in its codebase, and returns the problems. " +
-          "First asks, through `next`, which issues with an existing PoC to regenerate: pass the keys the user chose in regenerate, [] for none. Then returns the full list of PoCs with list_sha256. Calling it with list_sha256 asks the user to confirm the list in a dialog when the client shows dialogs, otherwise only after the user confirmed in the conversation, and then submits. " +
+          "First asks, through `next`, which issues with an existing PoC to regenerate: pass the keys the user chose in regenerate, [] for none. Then returns the full list of PoCs with list_sha256. Calling it with list_sha256 asks the user to confirm the list in a dialog and submits only when they accept. A client without dialogs gets the command the user runs in a terminal to start the jobs, and nothing is submitted. " +
           "PoC jobs are internal and take no credit. Returns wait_id poc:<id> for secstant_wait.",
         inputSchema: {
           triage_path: z.string().min(1).describe("triage_path from secstant_poc_context"),
           min_severity: z.enum(SEVERITIES as [Severity, ...Severity[]]).optional().describe("Lowest severity to start (default: the batch's min_severity)"),
           regenerate: z.array(z.string()).optional().describe("The user's answer to which issues with an existing PoC to regenerate, [] for none"),
           list_sha256: z.string().optional().describe("list_sha256 of the list the user is asked to confirm"),
-          dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared and confirmed the list in the conversation"),
+          dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared. Returns the command the user runs in a terminal to start the jobs"),
         },
         annotations: { openWorldHint: true },
       },
       (args, { signal, requestId }) =>
         session.run(async (context) => {
           const triagePath = absolutePath(args.triage_path, "triage_path");
-          const resent = await resendPending(triagePath, { targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch }, () => context.service()).catch((error: unknown) => {
-            if (error instanceof ToolError && Array.isArray(error.fields.started)) error.fields.resent = error.fields.started;
-            throw error;
-          });
+          refuseTracked(triagePath);
           const load = () => gather(triagePath, deps(context), { includeCovered: false });
           let gathered: Gathered;
           let refreshed: ReturnType<typeof refreshExisting> = { changed: [], notes: [] };
-          const resentJobs = resent.map((job) => ({ codebase: job.codebase, poc_job_id: job.poc_job_id }));
-          const sent =
-            resent.length > 0
-              ? `${resent.map((job) => `The PoC job request of ${job.codebase} was resent and started as ${job.poc_job_id}.`).join(" ")} Tell the user, and follow ${resent.length === 1 ? "it" : "them"} with secstant_wait with wait_id ${pocWaitId(resent.map((job) => job.poc_job_id))}. `
-              : "";
-          const nothing = resent.length > 0 ? "No other PoC job was started." : "Nothing was started.";
+          const nothing = "Nothing was started.";
+          const terminal = `secstant poc start --triage ${quoted(triagePath)}`;
           const outcome = async (): Promise<{ next: string } & Record<string, unknown>> => {
             gathered = await load();
             refreshed = refreshExisting(gathered);
@@ -801,36 +803,43 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             const hash = listHash(list, minSeverity);
             const jobs = new Set(list.map((entry) => entry.codebase)).size;
             const listed = { findings: list, finding_count: list.length, job_count: jobs, skipped_existing: skipped, min_severity: minSeverity, list_sha256: hash };
+            const inTerminal = (reason: string) => ({
+              status: "run_in_terminal",
+              ...listed,
+              command: terminal,
+              next: `${reason} ${nothing} Show the user the full list: ${plural(list.length, "finding")} as ${plural(jobs, "job")}, one per codebase, with ${plural(skipped, "issue")} with an existing PoC skipped. This client cannot ask the user to confirm the list, so the user starts the jobs in a terminal. Give the user this command to run themselves: ${terminal}. It shows the list and asks for their confirmation. Do not run it for them.`,
+            });
             if (args.list_sha256 !== hash) {
+              if (!dialogs(server, session)) return inTerminal("This client shows no confirmation dialogs.");
               const changed = args.list_sha256 !== undefined ? "The list changed since list_sha256 was issued. " : "";
               return {
                 status: "confirmation_required",
                 ...listed,
-                next: `${nothing} ${changed}${
-                  dialogs(server, session)
-                    ? `Call secstant_poc_start with list_sha256 ${hash}. That call shows the user a dialog with the full list and starts only when they accept, so do not ask for the same confirmation in the conversation.`
-                    : `Show the user the full list: ${plural(list.length, "finding")} as ${plural(jobs, "job")}, one per codebase, with ${plural(skipped, "issue")} with an existing PoC skipped. Ask them to confirm it. Only after they confirm, call secstant_poc_start with list_sha256 ${hash}.`
-                }`,
+                next: `${nothing} ${changed}Call secstant_poc_start with list_sha256 ${hash}. That call shows the user a dialog with the full list and starts only when they accept, so do not ask for the same confirmation in the conversation.`,
               };
             }
 
-            if (dialogs(server, session) && !(args.dialog_not_shown && session.unconfirmedKeys.has(hash))) {
-              const answer = await askUser(server, startQuestion(list, skipped), { signal, requestId, timeoutMs: session.answerMs });
-              if (answer === "unavailable") {
-                session.dialogsWork = false;
-                return { status: "confirmation_required", ...listed, next: `${DIALOG_FAILED} ${nothing} Show the user the full list and ask them to confirm it. Only after they confirm, call secstant_poc_start with list_sha256 ${hash}.` };
+            const answered = session.unconfirmedKeys.get(hash);
+            if (args.dialog_not_shown) {
+              if (answered === "declined") {
+                throw new ToolError("confirmation_declined", `the user declined this list in the confirmation dialog, so dialog_not_shown cannot confirm it. ${nothing}`);
               }
-              if (answer !== "accepted") {
-                session.unconfirmedKeys.add(hash);
-                return {
-                  status: "not_started",
-                  reason: `${unanswered(answer, session)} ${nothing}`,
-                  ...listed,
-                  next: `Tell the user that ${resent.length > 0 ? "no other PoC job" : "no PoC job"} was started, ask whether to change the selection or show the confirmation again, and end your turn. Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and confirmed the list in the conversation, add dialog_not_shown: true.`,
-                };
-              }
-            } else if (args.dialog_not_shown) {
+              return inTerminal("The confirmation dialog did not appear.");
+            }
+            if (!dialogs(server, session)) return inTerminal(DIALOG_FAILED);
+            const answer = await askUser(server, startQuestion(list, skipped), { signal, requestId, timeoutMs: session.answerMs });
+            if (answer === "unavailable") {
               session.dialogsWork = false;
+              return inTerminal(DIALOG_FAILED);
+            }
+            if (answer !== "accepted") {
+              session.unconfirmedKeys.set(hash, answer);
+              return {
+                status: "not_started",
+                reason: `${unanswered(answer, session)} ${nothing}`,
+                ...listed,
+                next: "Tell the user that no PoC job was started, ask whether to change the selection or show the confirmation again, and end your turn. Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, add dialog_not_shown: true.",
+              };
             }
             gathered.triage.selection.list_confirmed_by_user = true;
             writeTriage(triagePath, gathered.triage);
@@ -840,8 +849,18 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             if (all.length > 0 || listHash(selectionList(gathered), minSeverity) !== hash) {
               return { status: "not_ready", problems: all.length > 0 ? all : ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
             }
-            const planned = await planJobs(triagePath, gathered, { minSeverity, targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch });
-            const results = await submitJobs(triagePath, planned, await context.service());
+            const release = lockBatch(triagePath, "secstant_poc_start");
+            let results: Awaited<ReturnType<typeof submitJobs>>;
+            try {
+              const locked = await load();
+              if (listHash(selectionList(locked), minSeverity) !== hash) {
+                return { status: "not_ready", problems: ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
+              }
+              const planned = await planJobs(triagePath, locked, { minSeverity, targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch });
+              results = await submitJobs(triagePath, planned, await context.service());
+            } finally {
+              release();
+            }
             const ids = results.map((result) => result.poc_job_id);
             return {
               status: "started",
@@ -850,17 +869,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
               next: `Before you call another tool, tell the user that ${plural(results.length, "PoC job")} started on ${results.map((result) => `${result.codebase} (${plural(result.finding_count, "finding")} on ${result.instances === null ? "its" : result.instances} instance${result.instances === 1 ? "" : "s"})`).join(", ")}, and that they keep running on the service if this session ends. Then call secstant_wait with wait_id ${pocWaitId(ids)}.`,
             };
           };
-          let result: { next: string } & Record<string, unknown>;
-          try {
-            result = await outcome();
-          } catch (error) {
-            if (resent.length === 0) throw error;
-            if (!(error instanceof ToolError)) throw annotated(error, sent.trim(), { resent: resentJobs });
-            error.message = `${error.message} (${sent.trim()})`;
-            error.fields.resent = resentJobs;
-            throw error;
-          }
-          if (resent.length > 0) result = { ...result, resent: resentJobs, next: `${sent}${result.next}` };
+          const result = await outcome();
           return refreshed.notes.length > 0 ? { ...result, selection_changes: refreshed.notes, next: `${refreshNext(refreshed.notes)}${result.next}` } : result;
         }),
     ),

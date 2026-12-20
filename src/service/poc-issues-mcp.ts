@@ -4,7 +4,9 @@ import { z } from "zod";
 import { ToolError } from "../kernel/errors";
 import { askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
+import { quoted } from "./mcp-install";
 import { draftIssues, listDrafts, postDrafts, type Approval } from "./poc-issues";
+import { readTriage } from "./poc-triage";
 import type { ServiceSession } from "./mcp";
 
 function triagePathOf(value: string): string {
@@ -15,15 +17,17 @@ function triagePathOf(value: string): string {
 export function approvalQuestion(triagePath: string, approvals: readonly Approval[]): string {
   const drafts = new Map(listDrafts(triagePath).map((entry) => [entry.content.manifest.finding_key, entry]));
   const line = (approval: Approval) => {
-    const manifest = drafts.get(approval.finding_key)?.content.manifest;
-    if (!manifest) return `  ${approval.finding_key}: no draft`;
+    const draft = drafts.get(approval.finding_key);
+    if (!draft) return `  ${approval.finding_key}: no draft`;
+    const manifest = draft.content.manifest;
+    const edited = draft.sha256 !== manifest.rendered_sha256 ? ", edited after rendering" : "";
     return manifest.kind === "comment"
-      ? `  ${approval.finding_key}: comment on #${manifest.issue}, sha256 ${approval.sha256.slice(0, 12)}`
-      : `  ${approval.finding_key}: new issue "${manifest.title}" [${(manifest.labels ?? []).join(", ")}], sha256 ${approval.sha256.slice(0, 12)}`;
+      ? `  ${approval.finding_key}: comment on #${manifest.issue}, sha256 ${approval.sha256.slice(0, 12)}${edited}`
+      : `  ${approval.finding_key}: new issue "${manifest.title}" [${(manifest.labels ?? []).join(", ")}], sha256 ${approval.sha256.slice(0, 12)}${edited}`;
   };
   const comments = approvals.filter((approval) => drafts.get(approval.finding_key)?.content.manifest.kind !== "new_issue");
   const issues = approvals.filter((approval) => drafts.get(approval.finding_key)?.content.manifest.kind === "new_issue");
-  const repository = drafts.values().next().value?.content.manifest.repository ?? "the review repository";
+  const repository = readTriage(triagePath).review_repo.repository;
   return printable(
     [
       `Post ${approvals.length} draft${approvals.length === 1 ? "" : "s"} to ${repository}?`,
@@ -73,7 +77,7 @@ export function registerPocIssueTools(server: McpServer, session: ServiceSession
     {
       title: "Post approved PoC issue drafts",
       description:
-        "Post drafts the user approved to the review repository with SECSTANT_REVIEW_GITHUB_TOKEN, which never leaves this computer. Each approval names a draft by finding_key and the sha256 secstant_poc_issue_drafts returned. A draft whose files changed since then is refused and nothing is posted. When the client can show dialogs, the tool asks the user to confirm first. Otherwise call it only after the user approved these exact drafts in the conversation. Before each comment it reads the issue and skips a comment already there. Results go to issues-posted.json in the work directory.",
+        "Post drafts the user approved to the review repository with SECSTANT_REVIEW_GITHUB_TOKEN, which never leaves this computer. Each approval names a draft by finding_key and the sha256 secstant_poc_issue_drafts returned. A draft whose files changed since then is refused and nothing is posted. The tool asks the user to confirm in a dialog first. A client without dialogs gets the command the user runs in a terminal to post, and nothing is posted. Before each comment it reads the issue and skips a comment already there. Results go to issues-posted.json in the work directory.",
       inputSchema: {
         triage_path: z.string().min(1).describe("Absolute path of the batch's triage.json"),
         approved: z
@@ -86,10 +90,21 @@ export function registerPocIssueTools(server: McpServer, session: ServiceSession
     (args, extra) =>
       session.run(async (context) => {
         const triagePath = triagePathOf(args.triage_path);
-        if (session.dialogsWork && canAskUser(server)) {
+        const command = ["secstant poc issues post --triage", quoted(triagePath), ...args.approved.map((approval) => `--approve ${quoted(`${approval.finding_key}=${approval.sha256}`)}`)].join(" ");
+        const inTerminal = (reason: string) => ({
+          posted: false,
+          reason: `${reason} Nothing was posted.`,
+          command,
+          next: `This client cannot ask the user to approve the drafts, so the user posts them from a terminal. Give the user this command to run themselves: ${command}. Do not run it for them.`,
+        });
+        if (!(session.dialogsWork && canAskUser(server))) return inTerminal("This client cannot show the approval dialog.");
+        {
           const answer = await askUser(server, approvalQuestion(triagePath, args.approved), { signal: extra.signal, requestId: extra.requestId, timeoutMs: session.answerMs });
+          if (answer === "unavailable") {
+            session.dialogsWork = false;
+            return inTerminal("This client could not show the approval dialog.");
+          }
           if (answer !== "accepted") {
-            if (answer === "unavailable") session.dialogsWork = false;
             return {
               posted: false,
               reason: answer === "declined" ? "The user did not approve the drafts. Nothing was posted." : "The confirmation was not answered. Nothing was posted.",

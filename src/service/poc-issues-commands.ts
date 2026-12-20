@@ -5,6 +5,7 @@ import { renderTable } from "../kernel/output";
 import type { ServiceContext } from "./context";
 import { findTriagePath } from "./poc";
 import { draftIssues, listDrafts, postDrafts, type Approval, type DraftReport, type PocIssueDeps } from "./poc-issues";
+import { readTriage } from "./poc-triage";
 
 const TRIAGE_OPTION: OptionSpecs = {
   triage: { type: "string", description: "Triage file (default: the latest batch in the checkout)", valueName: "file" },
@@ -82,6 +83,10 @@ function parseApprovals(values: readonly string[]): Approval[] {
   });
 }
 
+function edited(entry: { sha256: string; content: { manifest: { rendered_sha256: string } } }): string {
+  return entry.sha256 !== entry.content.manifest.rendered_sha256 ? "  (edited after rendering)" : "";
+}
+
 export const pocIssueCommands: CommandSpec<ServiceContext>[] = [
   {
     path: ["poc", "issues", "draft"],
@@ -131,11 +136,11 @@ export const pocIssueCommands: CommandSpec<ServiceContext>[] = [
           if (!interactive(context)) throw new ToolError("confirmation_required", "run in a terminal to approve the drafts, or pass --yes or --approve <finding key>=<sha256>");
           context.print(
             [
-              ...(comments.length > 0 ? [`Comments on existing issues (${comments.length}):`, ...comments.map((entry) => `  ${entry.content.manifest.finding_key}  #${entry.content.manifest.issue}  ${entry.sha256}  ${entry.directory}`)] : []),
-              ...(issues.length > 0 ? [`New issues (${issues.length}):`, ...issues.map((entry) => `  ${entry.content.manifest.finding_key}  "${entry.content.manifest.title}"  [${(entry.content.manifest.labels ?? []).join(", ")}]  ${entry.sha256}  ${entry.directory}`)] : []),
+              ...(comments.length > 0 ? [`Comments on existing issues (${comments.length}):`, ...comments.map((entry) => `  ${entry.content.manifest.finding_key}  #${entry.content.manifest.issue}  ${entry.sha256}  ${entry.directory}${edited(entry)}`)] : []),
+              ...(issues.length > 0 ? [`New issues (${issues.length}):`, ...issues.map((entry) => `  ${entry.content.manifest.finding_key}  "${entry.content.manifest.title}"  [${(entry.content.manifest.labels ?? []).join(", ")}]  ${entry.sha256}  ${entry.directory}${edited(entry)}`)] : []),
             ].join("\n"),
           );
-          if (!(await confirm(context, `Post these ${drafts.length} drafts to ${drafts[0].content.manifest.repository}?`))) {
+          if (!(await confirm(context, `Post these ${drafts.length} drafts to ${readTriage(triagePath).review_repo.repository}?`))) {
             context.output({ triage_path: triagePath, posted: false }, () => "Nothing was posted.");
             return 1;
           }

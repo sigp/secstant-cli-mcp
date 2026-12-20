@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
-import { ToolError, UsageError, annotated, errorText } from "../kernel/errors";
+import { ToolError, UsageError, errorText } from "../kernel/errors";
 import type { CommandInput, CommandSpec, OptionSpecs } from "../kernel/framework";
 import { SecstantApiError, SecstantConnectionError, delay } from "../kernel/http";
 import { formatDuration, formatTimestamp, renderKeyValues, renderTable } from "../kernel/output";
@@ -16,8 +16,7 @@ import {
   allStarted,
   pinCommits,
   refreshExisting,
-  resendPending,
-  type SubmittedJob,
+  lockBatch,
   resolveDisagreement,
   type DisagreementChoice,
   fetchJobFiles,
@@ -72,6 +71,64 @@ async function abandonRequest(context: ServiceContext, triagePath: string, codeb
   }
   removePending(triagePath, codebase, entry.idempotency_key);
   context.output({ triage_path: triagePath, abandoned: codebase, idempotency_key: entry.idempotency_key }, () => `Removed the pending request of ${codebase}. poc start sends a new request for it under a new idempotency key.`);
+}
+
+async function startBatch(context: ServiceContext, input: CommandInput, triagePath: string): Promise<void> {
+  const includeCovered = input.flag("include-covered");
+  pinCommits(triagePath, commitOptions(input));
+  const load = () => context.busy("Checking the triage file", () => gather(triagePath, deps(context), { includeCovered }));
+  let gathered = await load();
+  const refreshed = refreshExisting(gathered);
+  for (const note of refreshed.notes) context.info(note);
+  if (refreshed.changed.length > 0) {
+    writeTriage(triagePath, gathered.triage);
+    gathered = await load();
+  }
+  if (allStarted(gathered)) {
+    throw new ToolError("batch_started", `the batch has started its jobs: ${gathered.triage.jobs.map((job) => `${job.codebase} ${job.poc_job_id}`).join(", ")}`);
+  }
+  const minSeverity = minimumSeverity(input.string("min-severity"), gathered.triage);
+  if (input.flag("include-covered") && includeCoveredFindings(gathered, minSeverity).length > 0) {
+    writeTriage(triagePath, gathered.triage);
+    gathered = await load();
+  }
+  if (await settleDecisions(gathered, { yes: input.flag("yes"), ask: interactive(context) ? (question) => ask(context, question) : null, print: (text) => context.print(text) })) {
+    writeTriage(triagePath, gathered.triage);
+    gathered = await load();
+  }
+  let problems = triageProblems(gathered, { minSeverity });
+  if (problems.blocking.length > 0) {
+    throw new ToolError("triage_incomplete", `the triage file is not ready, nothing was started:\n- ${problems.blocking.join("\n- ")}`, null, { problems: problems.blocking });
+  }
+  if (input.flag("yes")) {
+    gathered.triage.selection = { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true };
+  } else if (interactive(context)) {
+    await selectionDialog(context, gathered);
+  } else {
+    throw new ToolError("confirmation_required", "nothing was started, start asks the user to confirm the list: run it in a terminal or pass --yes to confirm the current selection");
+  }
+  writeTriage(triagePath, gathered.triage);
+  gathered = await load();
+  problems = triageProblems(gathered, { minSeverity });
+  const remaining = [...problems.blocking, ...problems.selection];
+  if (remaining.length > 0) throw new ToolError("triage_incomplete", `nothing was started:\n- ${remaining.join("\n- ")}`, null, { problems: remaining });
+  const planned = await context.busy("Checking access to the targets", () => planJobs(triagePath, gathered, { minSeverity, targetToken: targetToken(input), fetch }));
+  if (planned.length === 0) throw new ToolError("nothing_selected", "no finding is selected, nothing was started");
+  const service = await context.service();
+  const results = await context.busy("Submitting the PoC jobs", () => submitJobs(triagePath, planned, service));
+  context.output({ triage_path: triagePath, jobs: results, selection_changes: refreshed.notes }, () =>
+    [
+      renderTable(results, [
+        { header: "codebase", value: (row) => row.codebase },
+        { header: "poc job", value: (row) => row.poc_job_id },
+        { header: "findings", value: (row) => row.finding_count },
+        { header: "instances", value: (row) => row.instances },
+        { header: "note", value: (row) => (!row.submitted ? "started earlier" : row.replayed ? "already existed" : row.resent ? "sent again" : "") },
+      ]),
+      "",
+      ...results.map((row) => `Follow it with: secstant poc show ${row.poc_job_id} --wait`),
+    ].join("\n"),
+  );
 }
 
 function interactive(context: ServiceContext): boolean {
@@ -131,9 +188,9 @@ function commitOptions(input: CommandInput): Record<string, string> {
 
 export async function settleDecisions(
   gathered: Gathered,
-  options: { yes: boolean; ask: ((question: string) => Promise<string>) | null; print: (text: string) => void; nothing?: string },
+  options: { yes: boolean; ask: ((question: string) => Promise<string>) | null; print: (text: string) => void },
 ): Promise<boolean> {
-  const nothing = options.nothing ?? "nothing was started";
+  const nothing = "nothing was started";
   let changed = false;
   const majority = majorityFindings(gathered);
   if (majority.length > 0 && (options.yes || options.ask)) {
@@ -396,85 +453,12 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     async run(context, input) {
       const triagePath = findTriagePath(process.cwd(), input.string("triage"));
       const abandon = input.string("abandon");
-      if (abandon !== undefined) return abandonRequest(context, triagePath, abandon, input.flag("yes"));
-      const includeCovered = input.flag("include-covered");
-      pinCommits(triagePath, commitOptions(input));
-      const resent = await context
-        .busy("Resending the PoC job requests whose answer was lost", () => resendPending(triagePath, { targetToken: targetToken(input), fetch }, () => context.service()))
-        .catch((error: unknown) => {
-          if (error instanceof ToolError && Array.isArray(error.fields.started)) {
-            for (const job of error.fields.started as { codebase: string; poc_job_id: string }[]) context.info(`The PoC job request of ${job.codebase} was resent and started as ${job.poc_job_id}.`);
-            error.fields.resent = error.fields.started;
-          }
-          throw error;
-        });
-      const resentJobs = resent.map((job) => ({ codebase: job.codebase, poc_job_id: job.poc_job_id }));
-      const resentText = resent.map((job) => `the PoC job request of ${job.codebase} was resent and started as ${job.poc_job_id}`);
-      for (const text of resentText) context.info(`${text.charAt(0).toUpperCase()}${text.slice(1)}.`);
-      const nothing = resent.length > 0 ? "no other job was started" : "nothing was started";
+      const release = lockBatch(triagePath, "poc start");
       try {
-        const load = () => context.busy("Checking the triage file", () => gather(triagePath, deps(context), { includeCovered }));
-        let gathered = await load();
-        const refreshed = refreshExisting(gathered);
-        for (const note of refreshed.notes) context.info(note);
-        if (refreshed.changed.length > 0) {
-          writeTriage(triagePath, gathered.triage);
-          gathered = await load();
-        }
-        const show = (results: SubmittedJob[]) =>
-          context.output({ triage_path: triagePath, jobs: results, resent: resentJobs, selection_changes: refreshed.notes }, () =>
-            [
-              renderTable(results, [
-                { header: "codebase", value: (row) => row.codebase },
-                { header: "poc job", value: (row) => row.poc_job_id },
-                { header: "findings", value: (row) => row.finding_count },
-                { header: "instances", value: (row) => row.instances },
-                { header: "note", value: (row) => (!row.submitted ? "started earlier" : row.replayed ? "already existed" : "") },
-              ]),
-              "",
-              ...results.map((row) => `Follow it with: secstant poc show ${row.poc_job_id} --wait`),
-            ].join("\n"),
-          );
-        if (allStarted(gathered)) {
-          if (resent.length > 0) return show(resent);
-          throw new ToolError("batch_started", `the batch has started its jobs: ${gathered.triage.jobs.map((job) => `${job.codebase} ${job.poc_job_id}`).join(", ")}`);
-        }
-        const minSeverity = minimumSeverity(input.string("min-severity"), gathered.triage);
-        if (includeCovered && includeCoveredFindings(gathered, minSeverity).length > 0) {
-          writeTriage(triagePath, gathered.triage);
-          gathered = await load();
-        }
-        if (await settleDecisions(gathered, { yes: input.flag("yes"), ask: interactive(context) ? (question) => ask(context, question) : null, print: (text) => context.print(text), nothing })) {
-          writeTriage(triagePath, gathered.triage);
-          gathered = await load();
-        }
-        let problems = triageProblems(gathered, { minSeverity });
-        if (problems.blocking.length > 0) {
-          throw new ToolError("triage_incomplete", `the triage file is not ready, ${nothing}:\n- ${problems.blocking.join("\n- ")}`, null, { problems: problems.blocking });
-        }
-        if (input.flag("yes")) {
-          gathered.triage.selection = { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true };
-        } else if (interactive(context)) {
-          await selectionDialog(context, gathered);
-        } else {
-          throw new ToolError("confirmation_required", `${nothing}, start asks the user to confirm the list: run it in a terminal or pass --yes to confirm the current selection`);
-        }
-        writeTriage(triagePath, gathered.triage);
-        gathered = await load();
-        problems = triageProblems(gathered, { minSeverity });
-        const remaining = [...problems.blocking, ...problems.selection];
-        if (remaining.length > 0) throw new ToolError("triage_incomplete", `${nothing}:\n- ${remaining.join("\n- ")}`, null, { problems: remaining });
-        const planned = await context.busy("Checking access to the targets", () => planJobs(triagePath, gathered, { minSeverity, targetToken: targetToken(input), fetch }));
-        if (planned.length === 0) throw new ToolError("nothing_selected", `no finding is selected, ${nothing}`);
-        const service = await context.service();
-        const results = await context.busy("Submitting the PoC jobs", () => submitJobs(triagePath, planned, service));
-        show(results);
-      } catch (error) {
-        if (resent.length === 0) throw error;
-        if (!(error instanceof ToolError)) throw annotated(error, resentText.join(", "), { resent: resentJobs });
-        error.message = `${error.message} (${resentText.join(", ")})`;
-        error.fields.resent = resentJobs;
-        throw error;
+        if (abandon !== undefined) return await abandonRequest(context, triagePath, abandon, input.flag("yes"));
+        await startBatch(context, input, triagePath);
+      } finally {
+        release();
       }
     },
   },
@@ -590,7 +574,13 @@ async function selectionDialog(context: ServiceContext, gathered: Gathered): Pro
   context.print(
     [
       `PoCs to generate (${selected.length}):`,
-      ...selected.map((finding) => `  ${finding.finding_key}  ${finding.codebase ?? "?"}  ${finding.severity ?? "?"}  ${gathered.candidates.find((candidate) => candidate.finding_key === finding.finding_key)?.title ?? ""}`),
+      ...selected.map((finding) => {
+        const notes = [
+          ...(finding.regenerate ? ["regenerate"] : []),
+          ...(finding.rating_source === "user" ? [`rating set by the user: impact ${finding.impact}, likelihood ${finding.likelihood}, severity ${finding.severity}`] : []),
+        ];
+        return `  ${finding.finding_key}  ${finding.codebase ?? "?"}  ${finding.severity ?? "?"}  ${gathered.candidates.find((candidate) => candidate.finding_key === finding.finding_key)?.title ?? ""}${notes.length > 0 ? `  (${notes.join("; ")})` : ""}`;
+      }),
     ].join("\n"),
   );
   gathered.triage.selection.list_confirmed_by_user = await confirm(context, "Generate these PoCs?");
