@@ -65,7 +65,7 @@ export interface TriageJob {
   codebase: string;
   poc_job_id: string | null;
   idempotency_key: string;
-  request?: PocJobRequest;
+  request: PocJobRequest;
 }
 
 export interface TriageFile {
@@ -103,7 +103,6 @@ export function heldCodebases(triage: Pick<TriageFile, "jobs">): Set<string> {
 export function requestConflicts(triage: TriageFile): { pending: boolean; text: string }[] {
   const conflicts: { pending: boolean; text: string }[] = [];
   for (const job of triage.jobs) {
-    if (!job.request) continue;
     const sent = new Map(job.request.findings.map((finding) => [finding.finding_key, finding]));
     const selected = triage.findings.filter((finding) => finding.selected && finding.codebase === job.codebase);
     const commit = triage.codebases.find((codebase) => codebase.key === job.codebase)?.commit_sha;
@@ -211,8 +210,8 @@ function shapeProblems(value: unknown): string[] {
   if (Array.isArray(value.jobs)) {
     value.jobs.forEach((job, index) => {
       if (!isObject(job) || typeof job.codebase !== "string" || typeof job.idempotency_key !== "string") problems.push(`jobs[${index}] has no codebase and idempotency_key`);
-      else if (job.request !== undefined && !(isObject(job.request) && Array.isArray(job.request.findings) && isObject(job.request.target))) problems.push(`jobs[${index}].request is not a PoC job request`);
-      else if ((job.poc_job_id === null || job.poc_job_id === undefined) && job.request === undefined) problems.push(`jobs[${index}] has no poc_job_id and no request`);
+      else if (job.request === undefined) problems.push(`jobs[${index}] has no request`);
+      else if (!(isObject(job.request) && Array.isArray(job.request.findings) && isObject(job.request.target))) problems.push(`jobs[${index}].request is not a PoC job request`);
     });
   }
   return problems;

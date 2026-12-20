@@ -774,13 +774,13 @@ export async function planJobs(
   const batch = basename(dirname(triagePath));
   const planned: PlannedJob[] = [];
   for (const job of triage.jobs) {
-    if (!job.poc_job_id && job.request && !groups.has(job.codebase)) groups.set(job.codebase, []);
+    if (!job.poc_job_id && !groups.has(job.codebase)) groups.set(job.codebase, []);
   }
   for (const [key, findings] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
     const token = job?.poc_job_id ? null : await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
-    if (job && !job.poc_job_id && job.request) {
+    if (job && !job.poc_job_id) {
       planned.push({ codebase: key, idempotency_key: job.idempotency_key, poc_job_id: null, request: { ...job.request, target: { ...job.request.target, access: { token } } } });
       continue;
     }
@@ -822,7 +822,7 @@ export async function resendPending(triagePath: string, options: { targetToken: 
   const triage = readTriage(triagePath);
   const planned: PlannedJob[] = [];
   for (const job of triage.jobs) {
-    if (job.poc_job_id || !job.request) continue;
+    if (job.poc_job_id) continue;
     const codebase = triage.codebases.find((entry) => entry.key === job.codebase);
     if (!codebase) throw new ToolError("triage_invalid", `the job entry of ${job.codebase} names no codebase of the triage file`);
     const token = await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
@@ -887,8 +887,8 @@ function repositoryName(request: PocJobRequest): string {
 
 export function pendingRequestNotes(triage: TriageFile): string[] {
   return triage.jobs
-    .filter((job) => !job.poc_job_id && job.request)
-    .map((job) => `${job.codebase}: its PoC job request is pending with ${job.request!.findings.map((finding) => finding.finding_key).join(", ")}, poc start resends it unchanged whatever the inputs say`);
+    .filter((job) => !job.poc_job_id)
+    .map((job) => `${job.codebase}: its PoC job request is pending with ${job.request.findings.map((finding) => finding.finding_key).join(", ")}, poc start resends it unchanged whatever the inputs say`);
 }
 
 export function abandonPending(triagePath: string, codebase: string): { codebase: string; idempotency_key: string; repository: string } {
@@ -896,7 +896,7 @@ export function abandonPending(triagePath: string, codebase: string): { codebase
   const entry = triage.jobs.find((job) => job.codebase === codebase);
   if (!entry) throw new ToolError("unknown_codebase", `${codebase} has no job entry, the entries are ${triage.jobs.map((job) => job.codebase).join(", ") || "none"}`);
   if (entry.poc_job_id) throw new ToolError("batch_started", `${codebase} has PoC job ${entry.poc_job_id}, its entry stays`);
-  return { codebase, idempotency_key: entry.idempotency_key, repository: entry.request ? repositoryName(entry.request) : codebase };
+  return { codebase, idempotency_key: entry.idempotency_key, repository: repositoryName(entry.request) };
 }
 
 export function removePending(triagePath: string, codebase: string, idempotencyKey: string): void {

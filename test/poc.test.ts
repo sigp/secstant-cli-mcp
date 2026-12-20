@@ -1109,13 +1109,15 @@ describe("poc commands", () => {
     );
   });
 
-  test("a job entry with no id and no request is refused", async () => {
+  test("a job entry without its request is refused, with a job id or without one", async () => {
     const dir = mkdtempSync(join(tmpdir(), "secstant-bad-job-"));
     const triagePath = await newBatch(harness().deps, dir);
     const triage = JSON.parse(readFileSync(triagePath, "utf-8"));
-    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: "key-1" }];
-    writeFileSync(triagePath, JSON.stringify(triage));
-    expect(() => readTriage(triagePath)).toThrow("jobs[0] has no poc_job_id and no request");
+    for (const poc_job_id of [null, "poc_1"]) {
+      triage.jobs = [{ codebase: "alpha", poc_job_id, idempotency_key: "key-1" }];
+      writeFileSync(triagePath, JSON.stringify(triage));
+      expect(() => readTriage(triagePath)).toThrow("jobs[0] has no request");
+    }
     rmSync(dir, { recursive: true, force: true });
   });
 

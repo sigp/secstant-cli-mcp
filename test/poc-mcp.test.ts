@@ -15,7 +15,7 @@ import { ServiceAuth } from "../src/service/auth";
 import { registerServiceTools, ServiceSession } from "../src/service/mcp";
 import { POC_MCP_INSTRUCTIONS } from "../src/service/poc-mcp";
 import { gather, planJobs } from "../src/service/poc";
-import { readTriage, writeTriage, type TriageFinding } from "../src/service/poc-triage";
+import { readTriage, triageOf, writeTriage, type TriageFinding } from "../src/service/poc-triage";
 import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 
 const SERVICE = "https://service.invalid";
@@ -575,7 +575,10 @@ describe("1.5 prompts, steps 4 and 5", () => {
       .map((finding) => ({ ...rate(finding), ...(finding.source.kind === "scan_finding" ? { label_rating: null } : {}), selected: ["issue-1", "issue-9"].includes(finding.finding_key), open_questions: [] as string[] }));
     await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: entries });
     const triage = readTriage(triagePath);
-    triage.jobs = [{ codebase: "alpha", poc_job_id: "poc_held", idempotency_key: "key-held" }];
+    const sent = triage.findings.filter((finding) => finding.selected && finding.codebase === "alpha");
+    const commit = triage.codebases.find((codebase) => codebase.key === "alpha")!.commit_sha;
+    const request = { target: { commit_sha: commit }, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
+    triage.jobs = [{ codebase: "alpha", poc_job_id: "poc_held", idempotency_key: "key-held", request }];
     writeTriage(triagePath, triage);
     const rated = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-1", impact: "medium" }] });
     expect(rated).toMatchObject({ isError: true, body: { code: "batch_started" } });

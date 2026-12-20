@@ -12,7 +12,7 @@ import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceSession } from "../src/service/mcp";
 import { approvalQuestion, registerPocIssueTools } from "../src/service/poc-issues-mcp";
-import { ServiceClient } from "../src/service/api";
+import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
 import { ServiceContext } from "../src/service/context";
 import {
@@ -27,7 +27,7 @@ import {
   reproduceCommand,
   type DraftReport,
 } from "../src/service/poc-issues";
-import { readTriage, writeTriage, type TriageFile, type TriageFinding } from "../src/service/poc-triage";
+import { readTriage, triageOf, writeTriage, type TriageFile, type TriageFinding } from "../src/service/poc-triage";
 import { readCheckout } from "../src/service/review-repo";
 import { ALPHA_LIB, REVIEW, REVIEW_TOKEN, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 
@@ -178,6 +178,11 @@ interface Batch {
   workDir: string;
 }
 
+function sentRequest(findings: readonly TriageFinding[], codebase: string, commit: string): PocJobRequest {
+  const sent = findings.filter((finding) => finding.selected && finding.codebase === codebase);
+  return { target: { commit_sha: commit }, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
+}
+
 function batch(findings: TriageFinding[]): Batch {
   const workDir = mkdtempSync(join(tmpdir(), "secstant-poc-issues-"));
   const triage: TriageFile = {
@@ -192,7 +197,7 @@ function batch(findings: TriageFinding[]): Batch {
     threat_model: { documents: [{ name: "trust-boundaries.md", sha256: "0".repeat(64) }], includes_scan_guidance: false, confirmed_by_user: true },
     selection: { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true },
     findings,
-    jobs: [{ codebase: "alpha", poc_job_id: "poc_1", idempotency_key: "key-1" }],
+    jobs: [{ codebase: "alpha", poc_job_id: "poc_1", idempotency_key: "key-1", request: sentRequest(findings, "alpha", fixture.commits.alpha) }],
   };
   const triagePath = join(workDir, "triage.json");
   writeTriage(triagePath, triage);
@@ -618,11 +623,11 @@ describe("posting", () => {
     };
 
     const dropped = await drafted([scanFinding()], served);
-    edit(dropped.triagePath, (finding) => Object.assign(finding, { overlaps: [{ issue: 9, decision: "drop" }], selected: false }));
+    edit(dropped.triagePath, (finding) => Object.assign(finding, { overlaps: [{ issue: 9, decision: "drop" }] }));
     await refused(dropped, draftOf(dropped.report, "scan-7").sha256!, "scan-7: the finding gets no draft now");
 
     const relabelled = await drafted([scanFinding()], served);
-    edit(relabelled.triagePath, (finding) => Object.assign(finding, { issue_labels: ["state:new", "stage:draft", "impact:low", "likelihood:low"], impact: "low", likelihood: "low", severity: "low" }));
+    edit(relabelled.triagePath, (finding) => Object.assign(finding, { issue_labels: ["state:new", "stage:draft", "impact:low", "likelihood:low"] }));
     await refused(relabelled, draftOf(relabelled.report, "scan-7").sha256!, "scan-7: the draft has the labels state:new, stage:draft, impact:high, likelihood:med, the triage file has state:new, stage:draft, impact:low, likelihood:low");
 
     const state = fake();
@@ -634,37 +639,28 @@ describe("posting", () => {
     await refused(overlapped, listDrafts(overlapped.triagePath)[0].sha256, 'issue #12 "Earlier report" overlaps it on src/lib.rs');
   });
 
-  test("a comment draft whose rating differs from the triage file is refused", async () => {
-    const { triagePath, deps, state, report } = await drafted([rated({})], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
-    const triage = readTriage(triagePath);
-    Object.assign(triage.findings[0], { impact: "medium", severity: "medium" });
-    writeTriage(triagePath, triage);
-    await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: draftOf(report, "issue-1").sha256! }], deps)).rejects.toThrow("issue-1: the draft rates impact high and likelihood medium, the triage file rates impact medium and likelihood medium");
-    expect(posts(state)).toEqual([]);
-  });
-
-  test("an edited draft is refused once the triage file changes its severity or requirements", async () => {
-    for (const change of [{ severity: "critical" }, { requirements: ["A non-default flag"] }]) {
+  test("a triage change to a finding in a sent request refuses a redraft and a post, even after a draft was edited", async () => {
+    const changes: Partial<TriageFinding>[] = [{ impact: "medium", severity: "medium" }, { severity: "critical" }, { requirements: ["A non-default flag"] }, { selected: false }];
+    for (const change of changes) {
       const { triagePath, deps, state, report } = await drafted([rated({})], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
       const file = draftOf(report, "issue-1").files[0];
       writeFileSync(file, `${readFileSync(file, "utf-8")}\nEdited by the researcher.\n`);
-      const triage = readTriage(triagePath);
+      const triage = JSON.parse(readFileSync(triagePath, "utf-8"));
       Object.assign(triage.findings[0], change);
-      writeTriage(triagePath, triage);
-      await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: listDrafts(triagePath)[0].sha256 }], deps)).rejects.toThrow(`issue-1: the draft has the ${Object.keys(change)[0]}`);
+      writeFileSync(triagePath, JSON.stringify(triage));
+      const conflict = "issue-1: the request of alpha is in PoC job poc_1 and cannot change";
+      await expect(draftIssues(triagePath, deps)).rejects.toThrow(conflict);
+      await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: listDrafts(triagePath)[0].sha256 }], deps)).rejects.toThrow(conflict);
       expect(posts(state)).toEqual([]);
     }
   });
 
-  test("a redraft is refused when the triage file no longer matches a sent request", async () => {
+  test("a job entry without its request is refused", () => {
     const value = tracked(batch([rated({})]));
     const triage = JSON.parse(readFileSync(value.triagePath, "utf-8"));
-    const finding = triage.findings[0];
-    const triageOf = { validity: finding.validity, impact: finding.impact, likelihood: finding.likelihood, severity: finding.severity, rating_source: finding.rating_source, entry_point: finding.entry_point, trust_boundary: finding.trust_boundary, trust_boundary_source: finding.trust_boundary_source, user_answer: finding.user_answer, rationale: finding.rationale, impact_rationale: finding.impact_rationale, likelihood_rationale: finding.likelihood_rationale, requirements: finding.requirements };
-    triage.jobs[0].request = { target: { commit_sha: fixture.commits.alpha }, findings: [{ finding_key: "issue-1", triage: triageOf }] };
-    finding.impact = "medium";
+    delete triage.jobs[0].request;
     writeFileSync(value.triagePath, JSON.stringify(triage));
-    await expect(draftIssues(value.triagePath, harness([{ key: "issue-1", status: "confirmed", kind: "issue" }]).deps)).rejects.toThrow("issue-1: the request of alpha is in PoC job poc_1 and cannot change");
+    expect(() => readTriage(value.triagePath)).toThrow("jobs[0] has no request");
   });
 
   test("the post dialog shows no control characters from a draft", async () => {
