@@ -892,9 +892,24 @@ describe("format checks", () => {
     }
   });
 
-  test("an informational issue needs no rating paragraphs", () => {
+  test("only a rating informational on all three axes needs no rating paragraphs", () => {
     const body = good.replace("This issue has a high impact. It panics.\n\nThis issue has a low likelihood. It needs a peer.\n\n", "");
-    expect(newIssueProblems(body, ["informational"], rating, context())).toEqual([]);
+    const informational = { impact: "informational", likelihood: "informational", severity: "informational" };
+    expect(newIssueProblems(body, ["informational"], informational, context())).toEqual([]);
+    expect(newIssueProblems(body, ["informational"], rating, context())).toContain("## Description needs an impact paragraph and a likelihood paragraph at its end");
+  });
+
+  test("a misc issue may leave out the rating paragraphs, but any level it states is the rating's own", () => {
+    const bare = good.replace("This issue has a high impact. It panics.\n\nThis issue has a low likelihood. It needs a peer.\n\n", "");
+    expect(newIssueProblems(bare, ["misc", "impact:high", "likelihood:low"], rating, context())).toEqual([]);
+    expect(newIssueProblems(good, ["misc", "impact:high", "likelihood:low"], rating, context())).toEqual([]);
+    const lowered = good.replace("a high impact", "a low impact").replace("a low likelihood", "a High likelihood");
+    expect(newIssueProblems(lowered, ["Misc", "impact:high", "likelihood:low"], rating, context())).toEqual([
+      "## Description states low impact, the rating is high impact",
+      "## Description states high likelihood, the rating is low likelihood",
+    ]);
+    const restated = good.replace("The length is trusted.", "The length is trusted. The impact is medium.");
+    expect(newIssueProblems(restated, ["misc", "impact:high", "likelihood:low"], rating, context())).toEqual(["## Description states medium impact, the rating is high impact"]);
   });
 
   test("a template with another heading is refused, and its comments are kept", () => {

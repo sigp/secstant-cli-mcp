@@ -255,6 +255,10 @@ export function ratingProblems(finding: TriageFinding): string[] {
   if (!oneOf(finding.impact, RATINGS)) problems.push(`${key}: impact is not one of ${RATINGS.join(", ")}`);
   if (!oneOf(finding.likelihood, RATINGS)) problems.push(`${key}: likelihood is not one of ${RATINGS.join(", ")}`);
   if (!oneOf(finding.severity, SEVERITIES)) problems.push(`${key}: severity is not one of ${SEVERITIES.join(", ")}`);
+  const axes = [finding.impact, finding.likelihood, finding.severity];
+  if (axes.includes("informational") && axes.some((value) => value !== "informational")) {
+    problems.push(`${key}: the rating is informational on some axes and not on others, informational applies to all three axes of impact, likelihood and severity`);
+  }
   if (!oneOf(finding.rating_source, RATING_SOURCES)) problems.push(`${key}: rating_source is not one of ${RATING_SOURCES.join(", ")}`);
   if (!text(finding.entry_point)) problems.push(`${key}: entry_point is empty`);
   if (!oneOf(finding.trust_boundary, TRUST_BOUNDARIES)) problems.push(`${key}: trust_boundary is not one of ${TRUST_BOUNDARIES.join(", ")}`);

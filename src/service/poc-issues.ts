@@ -635,6 +635,13 @@ function descriptionParagraphs(lines: readonly string[]): string[] {
   return paragraphs;
 }
 
+const STATED_LEVEL = "(critical|high|medium|med|low|informational)";
+
+function statedLevels(paragraph: string, axis: "impact" | "likelihood"): string[] {
+  const pattern = new RegExp(`\\b${STATED_LEVEL}\\s+${axis}\\b|\\b${axis}\\s+(?:is|of)\\s+(?:an?\\s+)?${STATED_LEVEL}\\b`, "gi");
+  return [...paragraph.matchAll(pattern)].map((match) => levelWord(match[1] ?? match[2]));
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -750,12 +757,17 @@ export function newIssueProblems(body: string, labels: readonly string[], rating
     else if (!known.has(stripped)) problems.push(`line ${line.line}: the fenced line "${stripped}" is not in ${path} at the pinned commit`);
   }
 
-  const informational = labels.some((label) => ["informational", "misc"].includes(label.toLowerCase()));
+  const misc = labels.some((label) => label.toLowerCase() === "misc");
   const description = sections.get("## Description");
   if (!description) problems.push("the body has no ## Description section");
-  else if (!informational && rating) {
+  else if (rating && !(rating.impact === "informational" && rating.likelihood === "informational")) {
     const paragraphs = descriptionParagraphs(description);
-    if (paragraphs.length < 2) {
+    if (misc) {
+      for (const axis of ["impact", "likelihood"] as const) {
+        const wrong = paragraphs.flatMap((paragraph) => statedLevels(paragraph, axis)).filter((level) => level !== levelWord(rating[axis]));
+        if (wrong.length > 0) problems.push(`## Description states ${[...new Set(wrong)].join(" and ")} ${axis}, the rating is ${levelWord(rating[axis])} ${axis}`);
+      }
+    } else if (paragraphs.length < 2) {
       problems.push("## Description needs an impact paragraph and a likelihood paragraph at its end");
     } else {
       const impact = escapeRegExp(levelWord(rating.impact));

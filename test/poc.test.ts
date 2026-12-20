@@ -591,6 +591,19 @@ describe("poc start", () => {
     expect(blocking.some((problem) => problem.startsWith("issue-7:"))).toBe(false);
   });
 
+  test("a rating informational on some axes and not on others blocks start", async () => {
+    const tools = harness();
+    const triagePath = await newBatch(tools.deps, join(fixture.root, "mixed-informational"));
+    const gathered = await gather(triagePath, tools.deps, { includeCovered: false });
+    seedFindings(gathered);
+    ready(gathered.triage, ["issue-1"]);
+    const issue1 = gathered.triage.findings.find((finding) => finding.finding_key === "issue-1")!;
+    rate(issue1, { impact: "low", likelihood: "low", severity: "informational", label_rating: null, rating_source: "triage" });
+    writeTriage(triagePath, gathered.triage);
+    const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "informational" });
+    expect(blocking).toContain("issue-1: the rating is informational on some axes and not on others, informational applies to all three axes of impact, likelihood and severity");
+  });
+
   test("a label_rating that contradicts the issue's rating labels blocks start", async () => {
     const tools = harness({ labels: (issue) => (issue === 1 ? ["impact:high", "likelihood:med"] : issue === 9 ? ["informational"] : ["kind:finding"]) });
     const triagePath = await newBatch(tools.deps, join(fixture.root, "contradicting-labels"));
