@@ -48,6 +48,7 @@ import {
   wellFormedLabelRating,
   ratingProblems,
   readTriage,
+  requestConflicts,
   severityRank,
   staticProblems,
   triageOf,
@@ -820,6 +821,12 @@ export interface SubmittedJob {
 
 export async function resendPending(triagePath: string, options: { targetToken: string | null; fetch: typeof fetch }, service: () => Promise<ServiceClient>): Promise<SubmittedJob[]> {
   const triage = readTriage(triagePath);
+  const conflicts = requestConflicts(triage).filter((conflict) => conflict.pending);
+  if (conflicts.length > 0) {
+    throw new ToolError("submit_pending", `nothing was sent, the triage file no longer matches a pending PoC job request:\n- ${conflicts.map((conflict) => conflict.text).join("\n- ")}`, null, {
+      problems: conflicts.map((conflict) => conflict.text),
+    });
+  }
   const planned: PlannedJob[] = [];
   for (const job of triage.jobs) {
     if (job.poc_job_id) continue;

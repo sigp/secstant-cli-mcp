@@ -439,12 +439,12 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
           if (resent.length > 0) return show(resent);
           throw new ToolError("batch_started", `the batch has started its jobs: ${gathered.triage.jobs.map((job) => `${job.codebase} ${job.poc_job_id}`).join(", ")}`);
         }
-        if (await settleDecisions(gathered, { yes: input.flag("yes"), ask: interactive(context) ? (question) => ask(context, question) : null, print: (text) => context.print(text), nothing })) {
+        const minSeverity = minimumSeverity(input.string("min-severity"), gathered.triage);
+        if (includeCovered && includeCoveredFindings(gathered, minSeverity).length > 0) {
           writeTriage(triagePath, gathered.triage);
           gathered = await load();
         }
-        const minSeverity = minimumSeverity(input.string("min-severity"), gathered.triage);
-        if (includeCovered && includeCoveredFindings(gathered, minSeverity).length > 0) {
+        if (await settleDecisions(gathered, { yes: input.flag("yes"), ask: interactive(context) ? (question) => ask(context, question) : null, print: (text) => context.print(text), nothing })) {
           writeTriage(triagePath, gathered.triage);
           gathered = await load();
         }

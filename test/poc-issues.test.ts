@@ -180,7 +180,8 @@ interface Batch {
 
 function sentRequest(findings: readonly TriageFinding[], codebase: string, commit: string): PocJobRequest {
   const sent = findings.filter((finding) => finding.selected && finding.codebase === codebase);
-  return { target: { commit_sha: commit }, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
+  const target = { label: codebase, repository: { clone_url: `https://github.com/example/${codebase}` }, commit_sha: commit, access: { token: null } };
+  return { format: "rust-patch-v1", target, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
 }
 
 function batch(findings: TriageFinding[]): Batch {

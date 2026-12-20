@@ -100,8 +100,8 @@ export function heldCodebases(triage: Pick<TriageFile, "jobs">): Set<string> {
   return new Set(triage.jobs.map((job) => job.codebase));
 }
 
-export function requestConflicts(triage: TriageFile): { pending: boolean; text: string }[] {
-  const conflicts: { pending: boolean; text: string }[] = [];
+export function requestConflicts(triage: TriageFile): { codebase: string; pending: boolean; text: string }[] {
+  const conflicts: { codebase: string; pending: boolean; text: string }[] = [];
   for (const job of triage.jobs) {
     const sent = new Map(job.request.findings.map((finding) => [finding.finding_key, finding]));
     const selected = triage.findings.filter((finding) => finding.selected && finding.codebase === job.codebase);
@@ -117,8 +117,12 @@ export function requestConflicts(triage: TriageFile): { pending: boolean; text: 
     const listed = [...keys].sort().join(", ");
     conflicts.push(
       job.poc_job_id
-        ? { pending: false, text: `${listed}: the request of ${job.codebase} is in PoC job ${job.poc_job_id} and cannot change` }
-        : { pending: true, text: `${listed}: the PoC job request of ${job.codebase} is not confirmed yet, run poc start to finish the submit, or poc start --abandon ${job.codebase} to give it up` },
+        ? { codebase: job.codebase, pending: false, text: `${listed}: the request of ${job.codebase} is in PoC job ${job.poc_job_id} and cannot change` }
+        : {
+            codebase: job.codebase,
+            pending: true,
+            text: `${listed}: the PoC job request of ${job.codebase} is not confirmed yet. Restore these findings to match the stored request and run poc start to finish the submit, or check secstant poc list for a job it may have started and run poc start --abandon ${job.codebase}`,
+          },
     );
   }
   return conflicts;
@@ -134,6 +138,20 @@ export function writeTriage(path: string, triage: TriageFile): void {
   const partial = `${path}.${process.pid}.tmp`;
   writeFileSync(partial, `${JSON.stringify(triage, null, 2)}\n`);
   renameSync(partial, path);
+}
+
+function sentRequest(request: unknown, codebase: string): boolean {
+  if (!isObject(request) || request.format !== "rust-patch-v1" || !isObject(request.target) || !Array.isArray(request.findings)) return false;
+  const { target, findings } = request;
+  return (
+    target.label === codebase &&
+    isObject(target.repository) &&
+    typeof target.repository.clone_url === "string" &&
+    typeof target.commit_sha === "string" &&
+    COMMIT_SHA.test(target.commit_sha) &&
+    findings.length > 0 &&
+    findings.every((finding) => isObject(finding) && typeof finding.finding_key === "string" && isObject(finding.triage))
+  );
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -211,7 +229,7 @@ function shapeProblems(value: unknown): string[] {
     value.jobs.forEach((job, index) => {
       if (!isObject(job) || typeof job.codebase !== "string" || typeof job.idempotency_key !== "string") problems.push(`jobs[${index}] has no codebase and idempotency_key`);
       else if (job.request === undefined) problems.push(`jobs[${index}] has no request`);
-      else if (!(isObject(job.request) && Array.isArray(job.request.findings) && isObject(job.request.target))) problems.push(`jobs[${index}].request is not a PoC job request`);
+      else if (!sentRequest(job.request, job.codebase)) problems.push(`jobs[${index}].request is not a PoC job request for ${job.codebase} with at least one finding`);
     });
   }
   return problems;

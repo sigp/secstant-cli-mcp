@@ -577,7 +577,8 @@ describe("1.5 prompts, steps 4 and 5", () => {
     const triage = readTriage(triagePath);
     const sent = triage.findings.filter((finding) => finding.selected && finding.codebase === "alpha");
     const commit = triage.codebases.find((codebase) => codebase.key === "alpha")!.commit_sha;
-    const request = { target: { commit_sha: commit }, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
+    const target = { label: "alpha", repository: { clone_url: "https://github.com/example/alpha" }, commit_sha: commit, access: { token: null } };
+    const request = { format: "rust-patch-v1", target, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
     triage.jobs = [{ codebase: "alpha", poc_job_id: "poc_held", idempotency_key: "key-held", request }];
     writeTriage(triagePath, triage);
     const rated = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-1", impact: "medium" }] });
@@ -702,6 +703,24 @@ describe("1.5 prompts, steps 4 and 5", () => {
 });
 
 describe("1.5 prompts, step 6, and the results", () => {
+  test("row 6: an error after a resend, even while the triage file is read, names the resent job", async () => {
+    const mcp = await connect({ staff: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const deps = { fetch: globalThis.fetch, service: async (): Promise<never> => { throw new Error("no scan input") } };
+    const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
+    const alpha = planned.find((job) => job.codebase === "alpha")!;
+    const triage = readTriage(triagePath);
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } } }];
+    writeTriage(triagePath, triage);
+    const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
+    raw.review_repo.repository = "example/other";
+    writeFileSync(triagePath, JSON.stringify(raw));
+    const result = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect(result.isError).toBe(true);
+    expect(result.body.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
+    expect(result.body.message).toContain("The PoC job request of alpha was resent and started as poc_1.");
+  });
+
   test("row 6: a resend that starts a job is named in every later result", async () => {
     const mcp = await connect({ staff: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);

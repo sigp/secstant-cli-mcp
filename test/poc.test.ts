@@ -646,7 +646,7 @@ describe("poc start", () => {
     const issue1 = changed.findings.find((finding) => finding.finding_key === "issue-1")!;
     issue1.impact = "medium";
     changed.findings.find((finding) => finding.finding_key === "issue-2")!.selected = true;
-    expect(() => writeTriage(triagePath, changed)).toThrow("issue-1, issue-2: the PoC job request of alpha is not confirmed yet, run poc start to finish the submit");
+    expect(() => writeTriage(triagePath, changed)).toThrow("issue-1, issue-2: the PoC job request of alpha is not confirmed yet. Restore these findings to match the stored request");
     const unrelated = readTriage(triagePath);
     unrelated.findings.find((finding) => finding.finding_key === "issue-1")!.open_questions = ["asked again"];
     expect(() => writeTriage(triagePath, unrelated)).not.toThrow();
@@ -1028,6 +1028,61 @@ describe("poc commands", () => {
     );
   });
 
+  test("a pending request whose findings changed in the file is not resent, and the error names both ways out", async () => {
+    await withStubs(
+      async ({ posted, control }) => {
+        const triagePath = await triaged("commands-pending-edited", ["issue-1"]);
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
+        Object.assign(raw.findings.find((finding: TriageFinding) => finding.finding_key === "issue-1"), { impact: "medium", rating_source: "user" });
+        writeFileSync(triagePath, JSON.stringify(raw));
+        control.refuse = null;
+        let failure: { message: string; code: string } | null = null;
+        try {
+          await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        } catch (error) {
+          failure = error as typeof failure;
+        }
+        expect(failure!.code).toBe("submit_pending");
+        expect(failure!.message).toContain("nothing was sent");
+        expect(failure!.message).toContain("issue-1: the PoC job request of alpha is not confirmed yet. Restore these findings to match the stored request");
+        expect(failure!.message).toContain("check secstant poc list for a job it may have started and run poc start --abandon alpha");
+        expect(posted).toHaveLength(1);
+        await command("poc start", { triage: triagePath, abandon: "alpha", yes: true });
+        await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        expect(posted).toHaveLength(2);
+        expect(posted[1].key).not.toBe(posted[0].key);
+        expect(posted[1].body.findings[0].triage.impact).toBe("medium");
+      },
+      {},
+      503,
+    );
+  });
+
+  test("--include-covered selects covered findings before the label decisions, so one run reaches their differences", async () => {
+    let marked = true;
+    await withStubs(
+      async () => {
+        const triagePath = await triaged("commands-covered-decisions", ["issue-9"]);
+        const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
+        const covered = raw.findings.find((finding: TriageFinding) => finding.finding_key === "issue-1");
+        rate(covered, { validity: "invalid", rating_source: "triage" });
+        covered.open_questions = [];
+        writeFileSync(triagePath, JSON.stringify(raw));
+        let failure: { message: string; code: string } | null = null;
+        try {
+          await command("poc start", { triage: triagePath, yes: true, "include-covered": true, token: TARGET_TOKEN });
+        } catch (error) {
+          failure = error as typeof failure;
+        }
+        expect(failure!.code).toBe("label_disagreement");
+        expect(failure!.message).toContain("the triage differs from the labels for issue-1");
+        marked = false;
+      },
+      { comments: (issue) => (marked && issue === 1 ? [`<!-- secstant-poc issue-1 ${"b".repeat(64)} -->\n## Verdict`] : []) },
+    );
+  });
+
   test("a commit change on a codebase with a pending request is refused before anything is resent", async () => {
     await withStubs(
       async ({ posted, control }) => {
@@ -1117,6 +1172,9 @@ describe("poc commands", () => {
       triage.jobs = [{ codebase: "alpha", poc_job_id, idempotency_key: "key-1" }];
       writeFileSync(triagePath, JSON.stringify(triage));
       expect(() => readTriage(triagePath)).toThrow("jobs[0] has no request");
+      triage.jobs = [{ codebase: "alpha", poc_job_id, idempotency_key: "key-1", request: { findings: [], target: {} } }];
+      writeFileSync(triagePath, JSON.stringify(triage));
+      expect(() => readTriage(triagePath)).toThrow("jobs[0].request is not a PoC job request for alpha with at least one finding");
     }
     rmSync(dir, { recursive: true, force: true });
   });

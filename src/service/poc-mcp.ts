@@ -738,12 +738,8 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             throw error;
           });
           const load = () => gather(triagePath, deps(context), { includeCovered: false });
-          let gathered = await load();
-          const refreshed = refreshExisting(gathered);
-          if (refreshed.changed.length > 0) {
-            writeTriage(triagePath, gathered.triage);
-            gathered = await load();
-          }
+          let gathered: Gathered;
+          let refreshed: ReturnType<typeof refreshExisting> = { changed: [], notes: [] };
           const resentJobs = resent.map((job) => ({ codebase: job.codebase, poc_job_id: job.poc_job_id }));
           const sent =
             resent.length > 0
@@ -751,6 +747,12 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
               : "";
           const nothing = resent.length > 0 ? "No other PoC job was started." : "Nothing was started.";
           const outcome = async (): Promise<{ next: string } & Record<string, unknown>> => {
+            gathered = await load();
+            refreshed = refreshExisting(gathered);
+            if (refreshed.changed.length > 0) {
+              writeTriage(triagePath, gathered.triage);
+              gathered = await load();
+            }
             const minSeverity = minimumSeverity(args.min_severity, gathered.triage);
             if (allStarted(gathered)) {
               const ids = gathered.triage.jobs.flatMap((job) => (job.poc_job_id ? [job.poc_job_id] : []));
