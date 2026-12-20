@@ -659,9 +659,15 @@ function markdownLines(lines: readonly string[]): { lines: MarkdownLine[]; openF
           rest = "";
         } else {
           visible += rest.slice(0, start);
-          comment = "<!--";
           rest = rest.slice(start + 4);
-          inComment = true;
+          const abrupt = /^-?>/.exec(rest);
+          if (abrupt) {
+            comments.push(`<!--${abrupt[0]}`);
+            rest = rest.slice(abrupt[0].length);
+          } else {
+            comment = "<!--";
+            inComment = true;
+          }
         }
       }
     }

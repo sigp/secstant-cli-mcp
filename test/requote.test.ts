@@ -707,31 +707,39 @@ describe("commands and tools", () => {
     expect(posts(service.requests)).toHaveLength(3);
   });
 
-  test("dialog_not_shown cannot send an accept the user declined in the dialog", async () => {
-    await client.close();
-    await server.close();
-    const peer = { name: "requote-test", version: "1" };
-    const session = new ServiceSession(new CommandInput([], {}));
-    server = new McpServer(peer);
-    registerServiceTools(server, session);
-    client = new Client(peer, { capabilities: { elicitation: {} } });
-    let asked = 0;
-    client.setRequestHandler(ElicitRequestSchema, () => {
-      asked += 1;
-      return { action: "decline" };
+  for (const [name, answer] of [
+    ["declined", () => ({ action: "decline" })],
+    ["closed", () => ({ action: "cancel" })],
+    ["left unanswered", () => new Promise<ElicitResult>(() => {})],
+  ] as [string, () => ElicitResult | Promise<ElicitResult>][]) {
+    test(`after an accept dialog ${name}, dialog_not_shown sends nothing and gives the terminal command`, async () => {
+      await client.close();
+      await server.close();
+      const peer = { name: "requote-test", version: "1" };
+      const session = new ServiceSession(new CommandInput([], {}));
+      session.answerMs = 50;
+      server = new McpServer(peer);
+      registerServiceTools(server, session);
+      client = new Client(peer, { capabilities: { elicitation: {} } });
+      let asked = 0;
+      client.setRequestHandler(ElicitRequestSchema, () => {
+        asked += 1;
+        return answer();
+      });
+      const [local, remote] = InMemoryTransport.createLinkedPair();
+      await server.connect(remote);
+      await client.connect(local);
+      service.scan = [held()];
+      const accept = { scan_id: SCAN_ID, answer: "accept", revised_amount: 5 };
+      expect((await call("scan_requote", accept)).body.answer).toBe("not_sent");
+      const forced = await call("scan_requote", { ...accept, dialog_not_shown: true });
+      expect(forced.body).toMatchObject({ answer: "not_sent", reason: expect.stringContaining("already had an answer") });
+      expect(forced.body.command).toStartWith(`secstant scan accept ${SCAN_ID}`);
+      expect(asked).toBe(1);
+      expect(posts(service.requests)).toEqual([]);
+      expect(session.dialogsWork).toBe(true);
     });
-    const [local, remote] = InMemoryTransport.createLinkedPair();
-    await server.connect(remote);
-    await client.connect(local);
-    service.scan = [held()];
-    const accept = { scan_id: SCAN_ID, answer: "accept", revised_amount: 5 };
-    expect((await call("scan_requote", accept)).body.answer).toBe("not_sent");
-    const forced = await call("scan_requote", { ...accept, dialog_not_shown: true });
-    expect(forced.body).toMatchObject({ answer: "not_sent", reason: expect.stringContaining("The user declined this accept in the confirmation dialog") });
-    expect(asked).toBe(1);
-    expect(posts(service.requests)).toEqual([]);
-    expect(session.dialogsWork).toBe(true);
-  });
+  }
 
   test("the MCP accept compares USD to the cent", async () => {
     service.account = json({ company: company(null) });

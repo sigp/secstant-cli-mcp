@@ -199,7 +199,7 @@ function batch(findings: TriageFinding[]): Batch {
       { key: "beta", path: "code/beta", repository: "example/beta", clone_url: "https://github.com/example/beta", commit_sha: fixture.commits.beta, worktree_commit_sha: null, confirmed_by_user: true },
     ],
     inputs: { issues: { state: "open", numbers: null, labels: [] }, scans: [] },
-    threat_model: { documents: [{ name: "trust-boundaries.md", sha256: "0".repeat(64) }], includes_scan_guidance: false, confirmed_by_user: true },
+    threat_model: { documents: [{ name: "trust-boundaries.md", sha256: "0".repeat(64), source: "docs/trust-boundaries.md" }], includes_scan_guidance: false, confirmed_by_user: true },
     selection: { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true },
     findings,
     jobs: [{ codebase: "alpha", poc_job_id: "poc_1", idempotency_key: "key-1", request: sentRequest(findings, "alpha", fixture.commits.alpha), confirmed_list_sha256: "c".repeat(64) }],
@@ -1039,12 +1039,33 @@ describe("issue tools", () => {
       const result = await tools.call("secstant_poc_issues_post", { triage_path: triagePath, approved: [{ finding_key: "issue-1", sha256 }] });
       expect(result.isError).toBe(false);
       expect(result.body.posted).toBe(false);
-      expect(result.body.command).toBe(`secstant poc issues post --triage ${triagePath} --approve issue-1=${sha256}`);
+      expect(result.body.command).toBe(`secstant poc issues post --triage ${triagePath}`);
       expect(result.body.next).toContain("Do not run it for them");
       expect(posts(state)).toEqual([]);
       const relative = await tools.call("secstant_poc_issue_drafts", { triage_path: "triage.json" });
       expect(relative.body.code).toBe("invalid_argument");
     } finally {
+      await tools.close();
+    }
+  });
+
+  test("the draft and post tools refuse a triage file tracked by git", async () => {
+    const { triagePath } = tracked(batch([rated({})]));
+    const { deps, state } = harness([{ key: "issue-1", status: "confirmed", kind: "issue" }]);
+    const tools = await connected(deps.fetch, await deps.service(), true);
+    const repo = mkdtempSync(join(tmpdir(), "poc-tracked-"));
+    try {
+      writeFileSync(join(repo, "Triage.json"), readFileSync(triagePath));
+      const git = (args: string[]) => spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf-8" });
+      expect(git(["init", "-q"]).status).toBe(0);
+      expect(git(["add", "Triage.json"]).status).toBe(0);
+      expect(git(["commit", "-q", "-m", "batch"]).status).toBe(0);
+      const path = join(repo, "triage.json");
+      expect((await tools.call("secstant_poc_issue_drafts", { triage_path: path })).body.code).toBe("triage_tracked");
+      expect((await tools.call("secstant_poc_issues_post", { triage_path: path, approved: [{ finding_key: "issue-1", sha256: "e".repeat(64) }] })).body.code).toBe("triage_tracked");
+      expect(posts(state)).toEqual([]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
       await tools.close();
     }
   });
@@ -1173,6 +1194,23 @@ describe("service text and post confirmations", () => {
     for (const text of ["the mention @acme/team", "a link to https://evil.example/x", "an image ![p](", "raw HTML"]) expect(marked.some((problem) => problem.includes(text))).toBe(true);
     const unclosed = newIssueProblems(body("~~~rust title=\"alpha/src/lib.rs::f\"\nfn f() {}\n```"), ["impact:high"], rating, context);
     expect(unclosed).toContain("a code fence is not closed");
+  });
+
+  test("an abruptly closed comment hides nothing after it", () => {
+    const context = { checkout: { top: "/nonexistent", repository: "o/r", ref: "main", commitSha: "0".repeat(40) }, codebases: [] } as unknown as Parameters<typeof newIssueProblems>[3];
+    const body = (extra: string, tail = "") =>
+      ["## Assets", "", "alpha/src/lib.rs", "", "## Description", "", "Summary text.", extra, "", "This issue has a high impact. x", "", "This issue has a medium likelihood. y", "", "## Recommendation", "", "Check the length.", tail, ""].join("\n");
+    const rating = { impact: "high", likelihood: "medium" };
+    const bad = "See F-123 at src/lib.rs:120, ask @acme/team at [x](https://evil.example/x)";
+    for (const opener of ["<!-->", "<!--->"]) {
+      for (const problems of [newIssueProblems(body(`${opener}\n${bad}\n\n# Injected heading`), ["impact:high"], rating, context), newIssueProblems(body("More text.", `${opener}\n${bad}\n\n# Injected heading`), ["impact:high"], rating, context)]) {
+        for (const text of ["F-123 is an internal id", "the line reference src/lib.rs:120", "the mention @acme/team", "a link to https://evil.example/x", 'the heading "# Injected heading"']) {
+          expect(problems.some((problem) => problem.includes(text))).toBe(true);
+        }
+      }
+    }
+    const { marker, full } = writeUp(`<!-->\nAsk @acme/security now.`);
+    expect(commentProblems([full], marker, ["example/alpha"]).some((problem) => problem.includes("the mention @acme/security"))).toBe(true);
   });
 
   test("a job whose repository is not the codebase repository is refused", async () => {

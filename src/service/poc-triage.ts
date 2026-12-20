@@ -79,7 +79,7 @@ export interface TriageFile {
     issues: { state: "open"; numbers: number[] | null; labels: string[] };
     scans: { scan_id: string; commit_sha: string; codebase: string }[];
   };
-  threat_model: { documents: { name: string; sha256: string }[]; includes_scan_guidance: boolean; confirmed_by_user: boolean };
+  threat_model: { documents: { name: string; sha256: string; source: string }[]; includes_scan_guidance: boolean; confirmed_by_user: boolean };
   selection: { regenerate_existing_confirmed_by_user: boolean; list_confirmed_by_user: boolean };
   findings: TriageFinding[];
   jobs: TriageJob[];
@@ -204,7 +204,7 @@ function shapeProblems(value: unknown): string[] {
   }
   if (isObject(value.threat_model) && Array.isArray(value.threat_model.documents)) {
     value.threat_model.documents.forEach((document, index) => {
-      if (!isObject(document) || typeof document.name !== "string" || typeof document.sha256 !== "string") problems.push(`threat_model.documents[${index}] has no name and sha256`);
+      if (!isObject(document) || typeof document.name !== "string" || typeof document.sha256 !== "string" || typeof document.source !== "string") problems.push(`threat_model.documents[${index}] has no name, sha256 and source`);
     });
   }
   if (Array.isArray(value.findings)) {

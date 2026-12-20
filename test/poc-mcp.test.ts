@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -428,20 +429,21 @@ describe("staff registration", () => {
 });
 
 describe("1.5 prompts, step 1", () => {
-  test("row 1a: context asks to confirm the review repository, branch and codebases, and records the answer", async () => {
+  test("row 1a without dialogs: context shows the review repository and codebases, records no confirmation, and names the terminal start", async () => {
     const mcp = await connect({ staff: true });
     const dir = join(fixture.root, "row-1a");
     const first = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir });
     expect(first.body.confirmed).toEqual({ review_repo: false, codebases: false, threat_model: false });
-    expect(first.body.next).toContain("Ask the user to confirm the review repository example/review, its branch");
+    expect(first.body.next).toContain("Show the user the review repository example/review, its branch");
     expect(first.body.next).toContain(`alpha (example/alpha @ ${fixture.commits.alpha.slice(0, 12)})`);
     expect(first.body.next).toContain("The other submodules are exporter, workbook");
-    const second = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir, user_confirmed_repositories: true });
-    expect(second.body.confirmed).toMatchObject({ review_repo: true, codebases: true, threat_model: false });
+    expect(first.body.next).toContain(`secstant poc start --triage ${first.body.triage_path} asks them before it starts any job`);
+    const second = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir, user_confirmed_repositories: true, user_confirmed_threat_model: true });
+    expect(second.body.confirmed).toEqual({ review_repo: false, codebases: false, threat_model: false });
     const triage = readTriage(second.body.triage_path);
-    expect(triage.review_repo.confirmed_by_user).toBe(true);
-    expect(triage.codebases.every((codebase) => codebase.confirmed_by_user)).toBe(true);
-    expect(second.body.next).not.toContain("Ask the user to confirm the review repository");
+    expect(triage.review_repo.confirmed_by_user).toBe(false);
+    expect(triage.codebases.some((codebase) => codebase.confirmed_by_user)).toBe(false);
+    expect(triage.threat_model.confirmed_by_user).toBe(false);
   });
 
   test("row 1a with dialogs: only an accepted dialog confirms, whatever the arguments say", async () => {
@@ -518,7 +520,7 @@ describe("1.5 prompts, steps 2 and 3", () => {
   });
 
   test("row 3a: with issues as input the threat-model question is asked for every batch", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const triagePath = await confirmedBatch(mcp);
     expect(readTriage(triagePath).threat_model.confirmed_by_user).toBe(true);
     const fresh = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "row-3a") });
@@ -526,7 +528,7 @@ describe("1.5 prompts, steps 2 and 3", () => {
   });
 
   test("row 3b: a scan with empty guidance gets the same question", async () => {
-    const mcp = await connect({ staff: true });
+    const mcp = await connect({ staff: true, dialogs: true });
     const result = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "row-3b"), scan_id: "scan_1" });
     expect(result.body.scan.guidance_present).toBe(false);
     expect(result.body.next).toContain("Ask the user whether trust-boundaries.md (docs/trust-boundaries.md), impact.md (docs/impact.md) are the threat model");
@@ -913,7 +915,7 @@ describe("start confirmations and work files", () => {
       symlinkSync(join(files, "real"), join(files, "via"));
       const given = join(files, "via", "testing.md");
       const real = realpathSync(join(files, "real", "testing.md"));
-      const quiet = await connect({ staff: true });
+      const quiet = await connect({ staff: true, dialogs: true });
       const asked = await quiet.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "real-path-next"), testing_configuration: given });
       expect(asked.body.next).toContain(`testing-configuration.md (${real})`);
       const shown = await connect({ staff: true, dialogs: true });
@@ -974,6 +976,34 @@ describe("start confirmations and work files", () => {
     expect(mcp.world.posted).toHaveLength(1);
     expect(readTriage(triagePath).jobs.map((job) => job.poc_job_id)).toEqual(["poc_1"]);
     expect(existsSync(join(triagePath, "..", "start.lock"))).toBe(false);
+  });
+
+  test("every PoC tool refuses a triage file tracked by git, whatever the case of its name", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const repo = mkdtempSync(join(tmpdir(), "poc-tracked-"));
+    try {
+      const dir = join(repo, "batch");
+      mkdirSync(dir);
+      writeFileSync(join(dir, "Triage.json"), readFileSync(triagePath));
+      const git = (args: string[]) => spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf-8" });
+      expect(git(["init", "-q"]).status).toBe(0);
+      expect(git(["add", "batch/Triage.json"]).status).toBe(0);
+      expect(git(["commit", "-q", "-m", "batch"]).status).toBe(0);
+      const tracked = join(dir, "triage.json");
+      for (const [tool, args] of [
+        ["secstant_poc_findings", {}],
+        ["secstant_poc_triage", { findings: [{ finding_key: "issue-1", open_questions: [] }] }],
+        ["secstant_poc_start", {}],
+        ["secstant_poc_get", {}],
+      ] as [string, Record<string, unknown>][]) {
+        const result = await mcp.call(tool, { triage_path: tracked, ...args });
+        expect([tool, result.body.code]).toEqual([tool, "triage_tracked"]);
+      }
+      expect(mcp.world.posted).toHaveLength(0);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   test("secstant_poc_get refuses a pocs/<key> link and writes nothing through it", async () => {

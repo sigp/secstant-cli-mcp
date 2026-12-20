@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { CommandInput } from "../src/kernel/framework";
 import { customerGroup } from "../src/service/commands";
-import { settleDecisions } from "../src/service/poc-commands";
+import { settleDecisions, terminal } from "../src/service/poc-commands";
 import { spawnSync } from "node:child_process";
 import { ServiceContext } from "../src/service/context";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -14,6 +14,7 @@ import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, g
 import { githubRepositoryOf } from "../src/service/review-repo";
 import { issueReferences, mapIssue, parseIssueBody, scanCandidate } from "../src/service/poc-sources";
 import { fetchJobFiles } from "../src/service/poc";
+import { workLock } from "../src/service/work-files";
 import { createHash } from "node:crypto";
 import { emptyFinding, readTriage, writeTriage, type TriageFile, type TriageFinding } from "../src/service/poc-triage";
 import { ALPHA_LIB, CLOSED_ISSUES, ISSUES, PRIVATE_REPOSITORIES, REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type GithubOptions, type ReviewCheckout } from "./fixtures/review-checkout";
@@ -1491,5 +1492,157 @@ describe("work files and start gates", () => {
     await expect(
       writeContext({ checkout: own.top, codebases: [], withScanGuidance: false, dir: join(own.root, "with-testing"), testingConfiguration: given, confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps),
     ).rejects.toThrow("leave the testing configuration option out");
+  });
+});
+
+describe("terminal confirmations and the batch lock", () => {
+  async function unconfirmed(dir: string): Promise<{ triagePath: string; tools: ReturnType<typeof harness> }> {
+    const tools = harness();
+    const report = await writeContext({ checkout: fixture.top, codebases: [], withScanGuidance: false, dir, confirm: { reviewRepo: false, codebases: false, threatModel: false } }, tools.deps);
+    const gathered = await gather(report.triage_path, tools.deps, { includeCovered: false });
+    seedFindings(gathered);
+    for (const finding of gathered.triage.findings) {
+      if (finding.existing_poc.length > 0) continue;
+      rate(finding);
+      finding.selected = finding.finding_key === "issue-1";
+      finding.open_questions = [];
+    }
+    writeTriage(report.triage_path, gathered.triage);
+    return { triagePath: report.triage_path, tools };
+  }
+
+  async function start(tools: ReturnType<typeof harness>, values: Record<string, string | boolean>, answers: string[] | null) {
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(tools.deps.fetch, { preconnect: fetch.preconnect }));
+    const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(tools.client);
+    const interactive = spyOn(terminal, "interactive").mockImplementation(() => answers !== null);
+    const questions: string[] = [];
+    const ask = spyOn(terminal, "ask").mockImplementation(async (_context, question) => {
+      questions.push(question);
+      return answers!.shift() ?? "";
+    });
+    const input = new CommandInput([], { ...values, triage: values.triage as string });
+    const context = new ServiceContext(input);
+    const printed: string[] = [];
+    spyOn(context, "print").mockImplementation((text: string) => void printed.push(text));
+    spyOn(context, "info").mockImplementation(() => undefined);
+    spyOn(context, "output").mockImplementation(() => undefined);
+    try {
+      let error: unknown = null;
+      try {
+        await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc start")!.run(context, input);
+      } catch (caught) {
+        error = caught;
+      }
+      return { error: error as { code?: string; message: string } | null, questions, printed };
+    } finally {
+      ask.mockRestore();
+      interactive.mockRestore();
+      service.mockRestore();
+      network.mockRestore();
+    }
+  }
+
+  test("outside a terminal, --yes does not answer the input confirmations and nothing starts", async () => {
+    const { triagePath, tools } = await unconfirmed(join(fixture.root, "terminal-yes"));
+    const run = await start(tools, { triage: triagePath, yes: true, token: TARGET_TOKEN }, null);
+    expect(run.error?.code).toBe("triage_incomplete");
+    expect(run.error?.message).toContain("the review repository is not confirmed by the user");
+    expect(run.error?.message).toContain("Run poc start in a terminal to confirm the review repository, the codebases and the threat model");
+    expect(tools.posted).toEqual([]);
+  });
+
+  test("in a terminal, poc start asks the input confirmations with each source path and the batch path before the list", async () => {
+    const { triagePath, tools } = await unconfirmed(join(fixture.root, "terminal-asks"));
+    const run = await start(tools, { triage: triagePath, token: TARGET_TOKEN }, ["y", "y", "", "y"]);
+    expect(run.error).toBeNull();
+    expect(run.questions[0]).toStartWith("Use the review repository example/review at main");
+    expect(run.questions[1]).toStartWith("Use these files as the threat model of the PoC batch?");
+    expect(run.questions.at(-1)).toStartWith("Generate these PoCs?");
+    const text = run.printed.join("\n");
+    expect(text).toContain(`Batch: ${join(fixture.root, "terminal-asks")}`);
+    expect(text).toContain("trust-boundaries.md  (docs/trust-boundaries.md)");
+    expect(text).toContain("alpha  example/alpha @ ");
+    expect(tools.posted).toHaveLength(1);
+    const triage = readTriage(triagePath);
+    expect([triage.review_repo.confirmed_by_user, triage.threat_model.confirmed_by_user]).toEqual([true, true]);
+  });
+
+  test("in a terminal with --yes, a declined input confirmation still stops the start", async () => {
+    const { triagePath, tools } = await unconfirmed(join(fixture.root, "terminal-declined"));
+    const run = await start(tools, { triage: triagePath, yes: true, token: TARGET_TOKEN }, ["n", "y"]);
+    expect(run.questions).toHaveLength(2);
+    expect(run.error?.code).toBe("triage_incomplete");
+    expect(run.error?.message).toContain("the review repository is not confirmed by the user");
+    expect(tools.posted).toEqual([]);
+  });
+
+  test("a batch tracked as Triage.json is refused", async () => {
+    const own = reviewCheckout();
+    try {
+      const tools = harness();
+      const dir = join(own.top, "secstant-poc", "zzzz-tracked");
+      const report = await writeContext({ checkout: own.top, codebases: [], withScanGuidance: false, dir, confirm: { reviewRepo: true, codebases: true, threatModel: true } }, tools.deps);
+      spawnSync("mv", [report.triage_path, join(dir, "Triage.tmp")]);
+      spawnSync("mv", [join(dir, "Triage.tmp"), join(dir, "Triage.json")]);
+      const git = (args: string[]) => spawnSync("git", ["-C", own.top, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf-8" });
+      expect(git(["add", "-f", "secstant-poc/zzzz-tracked/Triage.json"]).status).toBe(0);
+      expect(git(["commit", "-q", "-m", "tracked batch"]).status).toBe(0);
+      const run = await start(tools, { triage: join(dir, "triage.json"), yes: true }, null);
+      expect(run.error?.code).toBe("triage_tracked");
+      expect(tools.posted).toEqual([]);
+    } finally {
+      rmSync(own.root, { recursive: true, force: true });
+    }
+  });
+
+  test("a lock held by another live process is refused and left in place", () => {
+    const dir = mkdtempSync(join(tmpdir(), "poc-lock-"));
+    try {
+      const lock = join(dir, "start.lock");
+      writeFileSync(lock, `${process.ppid}\n`);
+      expect(() => workLock(dir, lock, "poc start")).toThrow(`already running on this batch in process ${process.ppid}`);
+      expect(readFileSync(lock, "utf-8")).toBe(`${process.ppid}\n`);
+      writeFileSync(lock, "");
+      expect(() => workLock(dir, lock, "poc start")).toThrow("names no process");
+      rmSync(lock);
+      const release = workLock(dir, lock, "poc start");
+      writeFileSync(lock, `${process.ppid}\n`);
+      release();
+      expect(readFileSync(lock, "utf-8")).toBe(`${process.ppid}\n`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("two processes racing for the lock: one holds it and the other is refused", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "poc-race-"));
+    try {
+      const script = join(dir, "take.ts");
+      writeFileSync(
+        script,
+        [
+          `import { workLock } from ${JSON.stringify(join(import.meta.dir, "..", "src", "service", "work-files.ts"))};`,
+          "const [root, path] = process.argv.slice(2);",
+          "while (Date.now() < Number(process.env.START_AT)) await Bun.sleep(1);",
+          "try {",
+          "  const release = workLock(root, path, 'race');",
+          "  await Bun.sleep(1500);",
+          "  release();",
+          "  console.log('held');",
+          "} catch (error) {",
+          "  console.log((error as { code?: string }).code);",
+          "}",
+        ].join("\n"),
+      );
+      const lock = join(dir, "start.lock");
+      const startAt = String(Date.now() + 1000);
+      const run = () => Bun.spawn([process.execPath, script, dir, lock], { env: { ...process.env, START_AT: startAt }, stdout: "pipe", stderr: "pipe" });
+      const children = [run(), run()];
+      const outputs = await Promise.all(children.map(async (child) => (await new Response(child.stdout).text()).trim()));
+      expect(outputs.sort()).toEqual(["batch_locked", "held"]);
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

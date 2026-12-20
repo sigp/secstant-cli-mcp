@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { ToolError } from "../kernel/errors";
 
@@ -75,29 +75,70 @@ export function workRemove(root: string, path: string): void {
 export function workLock(root: string, path: string, holder: string): () => void {
   workMkdir(root, dirname(path));
   checkPath(root, path);
+  const token = `${process.pid}\n${randomBytes(8).toString("hex")}\n`;
   const take = (): boolean => {
+    const partial = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    const fd = openSync(partial, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     try {
-      const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      try {
-        writeFileSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
-      }
+      writeFileSync(fd, token);
+    } finally {
+      closeSync(fd);
+    }
+    try {
+      linkSync(partial, path);
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
       throw error;
+    } finally {
+      rmSync(partial, { force: true });
     }
   };
-  if (!take()) {
-    const pid = Number.parseInt(workRead(root, path).trim(), 10);
-    if (Number.isInteger(pid) && pid > 0 && processAlive(pid)) {
-      throw new ToolError("batch_locked", `${holder} is already running on this batch in process ${pid}. Wait for it to finish, or remove ${path} if that process is not secstant`);
+  const held = (text: string): never => {
+    const pid = holderPid(text);
+    throw new ToolError(
+      "batch_locked",
+      pid === null
+        ? `${path} exists and names no process. Remove it if no secstant command is running on this batch`
+        : `${holder} is already running on this batch in process ${pid}. Wait for it to finish, or remove ${path} if that process is not secstant`,
+    );
+  };
+  while (!take()) {
+    const current = workRead(root, path);
+    const pid = holderPid(current);
+    if (pid === null || processAlive(pid)) held(current);
+    const aside = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.stale`;
+    try {
+      renameSync(path, aside);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
-    rmSync(path, { force: true });
-    if (!take()) throw new ToolError("batch_locked", `${holder} is already running on this batch, ${path} exists`);
+    const moved = readFileSync(aside, "utf-8");
+    if (moved !== current) {
+      try {
+        linkSync(aside, path);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      } finally {
+        rmSync(aside, { force: true });
+      }
+      held(moved);
+    }
+    rmSync(aside, { force: true });
   }
-  return () => rmSync(path, { force: true });
+  return () => {
+    try {
+      if (workRead(root, path) === token) rmSync(path, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  };
+}
+
+function holderPid(text: string): number | null {
+  const pid = Number.parseInt(text.split("\n", 1)[0], 10);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
 function processAlive(pid: number): boolean {

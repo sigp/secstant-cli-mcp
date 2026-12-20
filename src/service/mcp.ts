@@ -48,6 +48,7 @@ import {
   type ResolvedJob,
 } from "./jobs";
 import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, amountText, heldRequote, presentHeld, presentRequote, requoteSummary, sameAmount, type RequoteView } from "./requote";
+import { answerCommandLine, scanCommand } from "./terminal-commands";
 import { requireMinimumVersion } from "./update";
 
 type JobHandle = { kind: "scan" | "estimate"; id: string };
@@ -546,19 +547,21 @@ async function unconfirmedScan(
   server: McpServer,
   session: ServiceSession,
   job: ResolvedJob,
-  request: { key: string; submitted: boolean; estimateId?: string; estimate: Estimate | null; recover?: boolean; dialogNotShown?: boolean },
+  request: { key: string; submitted: boolean; estimateId?: string; estimate: Estimate | null; recover?: boolean; dialogNotShown?: boolean; baseUrl: string },
   call: { signal: AbortSignal; requestId: RequestId },
 ): Promise<Record<string, unknown> | null> {
   const { key, estimateId, estimate } = request;
   if (request.submitted || !showsDialogs(server, session)) return null;
   const prepared = { ...scanArguments(job, estimateId, key), ...(request.recover ? { recover: true } : {}) };
   if (request.dialogNotShown && session.unconfirmedKeys.has(key)) {
-    if (session.unconfirmedKeys.get(key) !== "declined") return null;
+    const command = scanCommand(request.baseUrl, job, estimateId);
+    const guidance = job.guidance && !estimateId ? " The command carries no guidance, so the user adds --guidance-file with a file that holds it." : "";
     return {
       status: "not_started",
-      reason: "The user declined this scan in the confirmation dialog, so dialog_not_shown cannot start it. This call submitted and charged nothing.",
+      reason: "The confirmation dialog for this scan already had an answer, so dialog_not_shown cannot start it. This call submitted and charged nothing.",
       scan_arguments: prepared,
-      next: "Tell the user that the scan was not started and not charged. If they now want the scan, call secstant_scan_start with scan_arguments and without dialog_not_shown to show the dialog again.",
+      command,
+      next: `Tell the user that the scan was not started and not charged. If they want the scan, they start it themselves in a terminal with: ${command}.${guidance} Do not run it for them. A call of secstant_scan_start with scan_arguments and without dialog_not_shown shows the dialog again.`,
     };
   }
   const answer = await askUser(server, scanQuestion(job, estimateId, estimate), { ...call, timeoutMs: session.answerMs });
@@ -587,7 +590,7 @@ async function unconfirmedScan(
       `Tell the user that the scan was not started and not charged, ${question}, and end your turn now.`,
       "Do not call secstant_scan_start again before they reply. If they then want the scan, call it with scan_arguments to show the dialog again.",
       ...(estimateId ? [`If they say they do not want the scan, call secstant_estimate_cancel with estimate_id ${estimateId}.`] : []),
-      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to start the charged scan, add dialog_not_shown: true.",
+      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, add dialog_not_shown: true, which returns the command the user runs in a terminal to start the scan.",
     ].join(" "),
   };
 }
@@ -600,13 +603,15 @@ async function unconfirmedAccept(
   account: string,
   dialogNotShown: boolean | undefined,
   call: { signal: AbortSignal; requestId: RequestId },
-): Promise<{ reason: string; next: string } | null> {
+  baseUrl: string,
+): Promise<{ reason: string; next: string; command?: string } | null> {
   if (!showsDialogs(server, session)) return null;
   if (dialogNotShown && session.unconfirmedKeys.has(scan.id)) {
-    if (session.unconfirmedKeys.get(scan.id) !== "declined") return null;
+    const command = answerCommandLine(baseUrl, "accept", scan.id);
     return {
-      reason: "The user declined this accept in the confirmation dialog, so dialog_not_shown cannot send it. No answer was sent.",
-      next: "Tell the user that no answer was sent and that the scan is still paused. If they now want to accept, call secstant_scan_requote again without dialog_not_shown to show the dialog again.",
+      reason: "The confirmation dialog for this accept already had an answer, so dialog_not_shown cannot send it. No answer was sent.",
+      command,
+      next: `Tell the user that no answer was sent and that the scan is still paused. If they want to accept, they run this in a terminal themselves: ${command}. Do not run it for them. A call of secstant_scan_requote without dialog_not_shown shows the dialog again.`,
     };
   }
   const question = printable([
@@ -626,7 +631,7 @@ async function unconfirmedAccept(
     next: [
       `Tell the user that no answer was sent and that the scan is still paused, ${answer === "declined" ? "ask whether to stop the scan or leave it paused" : "ask only whether to show the confirmation again"}, and end your turn now.`,
       "Do not call secstant_scan_requote again before they reply. Send decline only if they say to stop the scan. If they want to accept, call it again with the same arguments to show the dialog again.",
-      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to accept the revised estimate, add dialog_not_shown: true.",
+      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, add dialog_not_shown: true, which returns the command the user runs in a terminal to accept.",
     ].join(" "),
   };
 }
@@ -731,7 +736,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         account_id: z.string().min(1).optional().describe("Account ID from scan_arguments. Keep it on retries so a change of account is detected."),
         estimate_id: z.string().optional().describe("Full ID or unique prefix of a completed estimate for the same repository, commit, base, scope and team"),
         idempotency_key: z.string().optional().describe("UUID for this scan. Keep it across retries. Omit it to receive one before submission"),
-        dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared and decided in the conversation to start the charged scan"),
+        dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared. Returns the command the user runs in a terminal to start the scan"),
       },
       annotations: { openWorldHint: true },
     },
@@ -794,7 +799,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
           server,
           session,
           job,
-          { key: given, submitted, estimateId, estimate, recover: args.recover, dialogNotShown: args.dialog_not_shown },
+          { key: given, submitted, estimateId, estimate, recover: args.recover, dialogNotShown: args.dialog_not_shown, baseUrl: service.baseUrl },
           { signal, requestId },
         );
         if (unconfirmed) return unconfirmed;
@@ -899,7 +904,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
         answer: z.enum(["accept", "decline"]).describe("The user's decision"),
         revised_amount: z.number().optional().describe("With accept: requote.revised of the scan, in the unit of requote.unit, as shown to the user"),
-        dialog_not_shown: z.boolean().optional().describe("Only after a not_sent result, when the user says that no dialog appeared and decided in the conversation to accept the revised estimate"),
+        dialog_not_shown: z.boolean().optional().describe("Only after a not_sent result, when the user says that no dialog appeared. Returns the command the user runs in a terminal to accept"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
@@ -937,7 +942,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
               requote: presented,
             });
           }
-          const unconfirmed = await unconfirmedAccept(server, session, scan, presented, bound.account.company.name, args.dialog_not_shown, extra);
+          const unconfirmed = await unconfirmedAccept(server, session, scan, presented, bound.account.company.name, args.dialog_not_shown, extra, service.baseUrl);
           if (unconfirmed) return { answer: "not_sent", wait_id: waitId, ...scanResult(service.baseUrl, scan, {}, presented), ...unconfirmed };
         }
         extra.signal.throwIfAborted();

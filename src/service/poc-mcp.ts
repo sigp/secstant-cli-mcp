@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { dirname, isAbsolute, resolve } from "node:path";
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -31,7 +30,6 @@ import {
   refuseTracked,
   selectionList,
   seedFindings,
-  selectedFindings,
   submitJobs,
   triageProblems,
   writeContext,
@@ -112,14 +110,16 @@ export function cachedStaff(input: CommandInput): boolean {
   }
 }
 
-function sha256(text: string): string {
-  return createHash("sha256").update(text, "utf-8").digest("hex");
-}
-
 function absolutePath(value: string, what: string): string {
   const given = value.trim();
   if (!isAbsolute(given)) throw new ToolError("invalid_argument", `${what} ${given} is not an absolute path`);
   return resolve(given);
+}
+
+function triagePathArg(value: string): string {
+  const path = absolutePath(value, "triage_path");
+  refuseTracked(path);
+  return path;
 }
 
 function dialogs(server: McpServer, session: ServiceSession): boolean {
@@ -168,13 +168,14 @@ function contextNext(report: ContextReport, outcome: string[], asking: boolean):
   const triage = readTriage(report.triage_path);
   const steps: string[] = [...outcome];
   const again = `call secstant_poc_context again with checkout, dir ${report.work_dir} and the answers`;
-  const open = !report.confirmed.review_repo || !report.confirmed.codebases || !report.confirmed.threat_model || report.missing_documents.includes("testing-configuration.md");
+  const confirmations = asking && (!report.confirmed.review_repo || !report.confirmed.codebases || !report.confirmed.threat_model);
+  const open = confirmations || report.missing_documents.includes("testing-configuration.md");
   if (!report.work_dir_ignored) steps.push(`Tell the user that git does not ignore the work directory ${report.work_dir}, so its files can be committed by mistake.`);
   if (!report.confirmed.review_repo || !report.confirmed.codebases) {
     const chosen = triage.codebases.map((entry) => `${entry.key} (${entry.repository} @ ${entry.commit_sha.slice(0, 12)})`).join(", ");
     const others = report.codebases.filter((entry) => !report.selected_codebases.includes(entry.key)).map((entry) => entry.key);
     steps.push(
-      `Ask the user to confirm the review repository ${report.review_repo.repository}, its branch ${report.review_repo.ref} at ${report.review_repo.commit_sha.slice(0, 12)}, and the codebases ${chosen}.${others.length > 0 ? ` The other submodules are ${others.join(", ")}, which the user can add through codebases.` : ""}`,
+      `${asking ? "Ask the user to confirm" : "Show the user"} the review repository ${report.review_repo.repository}, its branch ${report.review_repo.ref} at ${report.review_repo.commit_sha.slice(0, 12)}, and the codebases ${chosen}.${others.length > 0 ? ` The other submodules are ${others.join(", ")}, which the user can add through codebases.` : ""}`,
     );
     const differing = report.codebases.filter((entry) => report.selected_codebases.includes(entry.key) && entry.worktree_differs);
     for (const entry of differing) {
@@ -206,7 +207,7 @@ function contextNext(report: ContextReport, outcome: string[], asking: boolean):
       steps.push(
         `Scan ${report.scan.scan_id} has guidance. Ask the user whether the threat model is ${names} alone, or with the scan's guidance added as scan-guidance.md, which is with_scan_guidance true.`,
       );
-    } else {
+    } else if (asking) {
       steps.push(`Ask the user whether ${names} are the threat model. Ask it for every batch, even when the user confirmed the same files before.`);
     }
   }
@@ -215,11 +216,14 @@ function contextNext(report: ContextReport, outcome: string[], asking: boolean):
       `Ask the user the questions above in the conversation, except the two confirmations. Then ${again}: codebases, codebase_commits, scan_id, with_scan_guidance or testing_configuration as the user chose, with user_confirmed_repositories and user_confirmed_threat_model true. That call shows the user a dialog for each confirmation, so do not ask for them in the conversation.`,
     );
   } else if (open) {
-    steps.push(
-      `Then ${again}: user_confirmed_repositories and user_confirmed_threat_model true only for what the user confirmed, and codebases, codebase_commits, scan_id, with_scan_guidance or testing_configuration as the user chose.`,
-    );
+    steps.push(`Then ${again}: codebases, codebase_commits, scan_id, with_scan_guidance or testing_configuration as the user chose.`);
   } else {
     steps.push(`Call secstant_poc_findings with triage_path ${report.triage_path} to list the candidates.`);
+  }
+  if (!asking) {
+    steps.push(
+      `This client shows no dialogs, so the user confirms the review repository, the codebases and the threat model in a terminal. secstant poc start --triage ${quoted(report.triage_path)} asks them before it starts any job.`,
+    );
   }
   return steps.join(" ");
 }
@@ -516,7 +520,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
         description:
           "Staff only. Reads a local checkout of a review repository: its origin, branch and commit, its submodules as candidate codebases with repository and recorded commit, its issue templates and the threat-model documents docs/trust-boundaries.md, docs/impact.md and docs/testing-configuration.md at HEAD. Writes the work directory of a PoC batch with its triage.json and returns triage_path, which every later PoC tool takes. " +
           "Codebases named by the Assets paths of open issues are chosen by default. Takes an optional completed scan as a second input. new_scan returns the repository and commit to scan first, without writing anything. " +
-          "The user confirms the review repository, the codebases and the threat model: when the client shows dialogs, the tool asks them, otherwise ask in the conversation and pass the answers. Follow the `next` of the result. " +
+          "The user confirms the review repository, the codebases and the threat model. When the client shows dialogs, the tool asks them. Otherwise secstant poc start asks them when the user runs it in a terminal. Follow the `next` of the result. " +
           POC_MCP_INSTRUCTIONS,
         inputSchema: {
           checkout: z.string().min(1).describe("Absolute path of the local checkout of the review repository"),
@@ -530,8 +534,8 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
           with_scan_guidance: z.boolean().optional().describe("Add the scan's guidance to the threat model as scan-guidance.md, as the user chose"),
           testing_configuration: z.string().optional().describe("Absolute path of the testing configuration the user confirmed, when docs/testing-configuration.md is missing"),
           new_scan: z.array(z.string()).min(1).optional().describe("Codebase keys the user wants a new scan of before the PoC batch"),
-          user_confirmed_repositories: z.boolean().optional().describe("The user confirmed the review repository, its branch and the codebases with their commits"),
-          user_confirmed_threat_model: z.boolean().optional().describe("The user confirmed the threat-model documents"),
+          user_confirmed_repositories: z.boolean().optional().describe("Show the user the dialog that confirms the review repository, its branch and the codebases with their commits. A client without dialogs records no confirmation"),
+          user_confirmed_threat_model: z.boolean().optional().describe("Show the user the dialog that confirms the threat-model documents. A client without dialogs records no confirmation"),
         },
       },
       (args, { signal, requestId }) =>
@@ -557,9 +561,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
               withScanGuidance: args.with_scan_guidance === true,
               dir: args.dir === undefined ? undefined : absolutePath(args.dir, "dir"),
               commits: args.codebase_commits,
-              confirm: asking
-                ? { reviewRepo: false, codebases: false, threatModel: false }
-                : { reviewRepo: args.user_confirmed_repositories === true, codebases: args.user_confirmed_repositories === true, threatModel: args.user_confirmed_threat_model === true },
+              confirm: { reviewRepo: false, codebases: false, threatModel: false },
             },
             deps(context),
           );
@@ -574,7 +576,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
               const answer = await askUser(server, question, { signal, requestId, timeoutMs: session.answerMs });
               if (answer === "unavailable") {
                 session.dialogsWork = false;
-                outcome.push(`${DIALOG_FAILED} Nothing was confirmed. Ask the user in the conversation instead.`);
+                outcome.push(`${DIALOG_FAILED} Nothing was confirmed.`);
                 break;
               }
               const confirmed = answer === "accepted";
@@ -617,7 +619,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       },
       (args) =>
         session.run(async (context) => {
-          const triagePath = absolutePath(args.triage_path, "triage_path");
+          const triagePath = triagePathArg(args.triage_path);
           const pending: string[] = [];
           if (args.issues !== undefined || args.labels !== undefined) {
             const triage = readTriage(triagePath);
@@ -683,7 +685,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       },
       (args) =>
         session.run(async () => {
-          const triagePath = absolutePath(args.triage_path, "triage_path");
+          const triagePath = triagePathArg(args.triage_path);
           const triage = readTriage(triagePath);
           const held = heldCodebases(triage);
           const frozen = (entry: (typeof args.findings)[number]) => {
@@ -722,8 +724,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       },
       (args, { signal, requestId }) =>
         session.run(async (context) => {
-          const triagePath = absolutePath(args.triage_path, "triage_path");
-          refuseTracked(triagePath);
+          const triagePath = triagePathArg(args.triage_path);
           const load = () => gather(triagePath, deps(context), { includeCovered: false });
           let gathered: Gathered;
           let refreshed: ReturnType<typeof refreshExisting> = { changed: [], notes: [] };
@@ -770,7 +771,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
               writeTriage(triagePath, gathered.triage);
             }
 
-            const problems = triageProblems(gathered, { minSeverity }).blocking;
+            const problems = triageProblems(gathered, { minSeverity }).blocking.filter((problem) => dialogs(server, session) || !problem.endsWith("is not confirmed by the user"));
             if (problems.length > 0) {
               return {
                 status: "not_ready",
@@ -871,7 +872,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       },
       (args) =>
         session.run(async (context) => {
-          const triagePath = absolutePath(args.triage_path, "triage_path");
+          const triagePath = triagePathArg(args.triage_path);
           const triage = readTriage(triagePath);
           const started = triage.jobs.filter((job) => job.poc_job_id);
           if (started.length === 0) throw new ToolError("no_jobs", "the batch has started no PoC job, call secstant_poc_start");

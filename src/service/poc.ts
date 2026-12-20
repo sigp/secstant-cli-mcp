@@ -341,7 +341,7 @@ export async function writeContext(options: ContextOptions, deps: PocDeps): Prom
       scans: scanReport ? [{ scan_id: scanReport.scan_id, commit_sha: scanReport.commit_sha, codebase: scanReport.codebase }] : [],
     },
     threat_model: {
-      documents: documents.map((document) => ({ name: document.name, sha256: sha256(document.text) })),
+      documents: documents.map((document) => ({ name: document.name, sha256: sha256(document.text), source: document.source })),
       includes_scan_guidance: documents.some((document) => document.name === SCAN_GUIDANCE),
       confirmed_by_user: options.confirm.threatModel,
     },
@@ -504,7 +504,7 @@ export function lockBatch(triagePath: string, holder: string): () => void {
 export function refuseTracked(triagePath: string): void {
   const directory = dirname(triagePath);
   if (!existsSync(directory)) return;
-  if (git(directory, ["ls-files", "--error-unmatch", "--", basename(triagePath)]).ok) {
+  if (git(directory, ["ls-files", "--error-unmatch", "--", `:(icase)${basename(triagePath)}`]).ok) {
     throw new ToolError("triage_tracked", `${triagePath} is tracked by git. A batch belongs to the user who made it, run secstant poc context to make your own`);
   }
 }

@@ -482,37 +482,30 @@ test("an unfinished, failed or unreadable estimate starts nothing and shows no d
 });
 
 for (const [name, answer] of [
+  ["declined", () => ({ action: "decline" })],
   ["closed", () => ({ action: "cancel" })],
   ["left unanswered", () => new Promise<ElicitResult>(() => {})],
 ] as [string, () => ElicitResult | Promise<ElicitResult>][]) {
-  test(`a dialog ${name} starts nothing, and the conversation can replace one that never appeared`, async () => {
+  test(`after a dialog ${name}, dialog_not_shown starts nothing and gives the terminal command`, async () => {
     const { session, dialogs } = await withDialogs(answer);
     session.answerMs = 50;
     const { scan_arguments } = await call("scan_start", target);
     const early = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
     expect(early).toMatchObject({ status: "not_started", scan_arguments });
     expect(dialogs).toHaveLength(1);
-    expect(await call("scan_start", early.scan_arguments)).toMatchObject({ status: "not_started" });
-    expect(dialogs).toHaveLength(2);
+    const forced = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
+    expect(forced).toMatchObject({ status: "not_started", scan_arguments });
+    expect(forced.reason).toContain("already had an answer");
+    expect(forced.command).toStartWith("secstant scan start acme/example --ref ");
+    expect(forced.command).not.toContain("--idempotency-key");
+    expect(forced.next).toContain("Do not run it for them");
+    expect(dialogs).toHaveLength(1);
     expect(attempts).toEqual([]);
-    expect(await call("scan_start", { ...scan_arguments, dialog_not_shown: true })).toMatchObject({ status: "running" });
-    expect(dialogs).toHaveLength(2);
     expect(session.dialogsWork).toBe(true);
-    expect((await call("scan_start", target)).next).toContain("That call shows the user a confirmation dialog");
+    expect(await call("scan_start", scan_arguments)).toMatchObject({ status: "not_started" });
+    expect(dialogs).toHaveLength(2);
   });
 }
-
-test("a declined dialog cannot be replaced by dialog_not_shown, and dialogs stay on", async () => {
-  const { session, dialogs } = await withDialogs(() => ({ action: "decline" }));
-  const { scan_arguments } = await call("scan_start", target);
-  expect(await call("scan_start", scan_arguments)).toMatchObject({ status: "not_started" });
-  const forced = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
-  expect(forced).toMatchObject({ status: "not_started", scan_arguments });
-  expect(forced.reason).toContain("The user declined this scan in the confirmation dialog");
-  expect(dialogs).toHaveLength(1);
-  expect(attempts).toEqual([]);
-  expect(session.dialogsWork).toBe(true);
-});
 
 test("a client that fails to show the dialog falls back to the conversation", async () => {
   const { dialogs } = await withDialogs(() => { throw new McpError(ErrorCode.MethodNotFound, "no dialogs"); });

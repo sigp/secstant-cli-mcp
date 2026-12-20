@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { ToolError, UsageError, errorText } from "../kernel/errors";
 import type { CommandInput, CommandSpec, OptionSpecs } from "../kernel/framework";
@@ -38,7 +38,7 @@ import {
   type Gathered,
   type PocDeps,
 } from "./poc";
-import { readTriage, writeTriage } from "./poc-triage";
+import { readTriage, writeTriage, type TriageFile } from "./poc-triage";
 
 const SHOW_POLL_MS = 15_000;
 
@@ -96,14 +96,20 @@ async function startBatch(context: ServiceContext, input: CommandInput, triagePa
     writeTriage(triagePath, gathered.triage);
     gathered = await load();
   }
+  if (unconfirmedInputs(gathered.triage) && interactive(context)) {
+    await confirmInputs(context, triagePath, gathered.triage);
+    writeTriage(triagePath, gathered.triage);
+    gathered = await load();
+  }
   let problems = triageProblems(gathered, { minSeverity });
   if (problems.blocking.length > 0) {
-    throw new ToolError("triage_incomplete", `the triage file is not ready, nothing was started:\n- ${problems.blocking.join("\n- ")}`, null, { problems: problems.blocking });
+    const terminal = unconfirmedInputs(gathered.triage) ? "\nRun poc start in a terminal to confirm the review repository, the codebases and the threat model." : "";
+    throw new ToolError("triage_incomplete", `the triage file is not ready, nothing was started:\n- ${problems.blocking.join("\n- ")}${terminal}`, null, { problems: problems.blocking });
   }
   if (input.flag("yes")) {
     gathered.triage.selection = { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true };
   } else if (interactive(context)) {
-    await selectionDialog(context, gathered);
+    await selectionDialog(context, gathered, triagePath);
   } else {
     throw new ToolError("confirmation_required", "nothing was started, start asks the user to confirm the list: run it in a terminal or pass --yes to confirm the current selection");
   }
@@ -131,18 +137,27 @@ async function startBatch(context: ServiceContext, input: CommandInput, triagePa
   );
 }
 
+export const terminal = {
+  interactive(context: ServiceContext): boolean {
+    return Boolean(process.stdin.isTTY && process.stderr.isTTY && !context.json);
+  },
+  async ask(context: ServiceContext, question: string): Promise<string> {
+    context.status.clear();
+    const prompt = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      return (await prompt.question(question)).trim();
+    } finally {
+      prompt.close();
+    }
+  },
+};
+
 function interactive(context: ServiceContext): boolean {
-  return Boolean(process.stdin.isTTY && process.stderr.isTTY && !context.json);
+  return terminal.interactive(context);
 }
 
-async function ask(context: ServiceContext, question: string): Promise<string> {
-  context.status.clear();
-  const terminal = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    return (await terminal.question(question)).trim();
-  } finally {
-    terminal.close();
-  }
+function ask(context: ServiceContext, question: string): Promise<string> {
+  return terminal.ask(context, question);
 }
 
 async function confirm(context: ServiceContext, question: string): Promise<boolean> {
@@ -549,7 +564,29 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
-async function selectionDialog(context: ServiceContext, gathered: Gathered): Promise<void> {
+function unconfirmedInputs(triage: TriageFile): boolean {
+  return !triage.review_repo.confirmed_by_user || triage.codebases.some((codebase) => !codebase.confirmed_by_user) || !triage.threat_model.confirmed_by_user;
+}
+
+async function confirmInputs(context: ServiceContext, triagePath: string, triage: TriageFile): Promise<void> {
+  context.print(`Batch: ${dirname(triagePath)}`);
+  if (!triage.review_repo.confirmed_by_user || triage.codebases.some((codebase) => !codebase.confirmed_by_user)) {
+    context.print(["Codebases:", ...triage.codebases.map((codebase) => `  ${codebase.key}  ${codebase.repository} @ ${codebase.commit_sha.slice(0, 12)}`)].join("\n"));
+    const confirmed = await confirm(
+      context,
+      `Use the review repository ${triage.review_repo.repository} at ${triage.review_repo.ref} (${triage.review_repo.commit_sha.slice(0, 12)}) with these codebases?`,
+    );
+    triage.review_repo.confirmed_by_user = confirmed;
+    for (const codebase of triage.codebases) codebase.confirmed_by_user = confirmed;
+  }
+  if (!triage.threat_model.confirmed_by_user) {
+    context.print(["Threat model:", ...triage.threat_model.documents.map((document) => `  ${document.name}  (${document.source})`)].join("\n"));
+    triage.threat_model.confirmed_by_user = await confirm(context, "Use these files as the threat model of the PoC batch?");
+  }
+}
+
+async function selectionDialog(context: ServiceContext, gathered: Gathered, triagePath: string): Promise<void> {
+  context.print(`Batch: ${dirname(triagePath)}`);
   const covered = coveredFindings(gathered);
   const recorded = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
   if (covered.length > 0) {

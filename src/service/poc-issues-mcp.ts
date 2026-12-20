@@ -5,12 +5,14 @@ import { ToolError } from "../kernel/errors";
 import { askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
 import { quoted } from "./mcp-install";
+import { refuseTracked } from "./poc";
 import { draftIssues, listDrafts, postDrafts, type Approval } from "./poc-issues";
 import { readTriage } from "./poc-triage";
 import type { ServiceSession } from "./mcp";
 
 function triagePathOf(value: string): string {
   if (!isAbsolute(value)) throw new ToolError("invalid_argument", "triage_path must be an absolute path, the one secstant_poc_context returned");
+  refuseTracked(value);
   return value;
 }
 
@@ -90,12 +92,12 @@ export function registerPocIssueTools(server: McpServer, session: ServiceSession
     (args, extra) =>
       session.run(async (context) => {
         const triagePath = triagePathOf(args.triage_path);
-        const command = ["secstant poc issues post --triage", quoted(triagePath), ...args.approved.map((approval) => `--approve ${quoted(`${approval.finding_key}=${approval.sha256}`)}`)].join(" ");
+        const command = `secstant poc issues post --triage ${quoted(triagePath)}`;
         const inTerminal = (reason: string) => ({
           posted: false,
           reason: `${reason} Nothing was posted.`,
           command,
-          next: `This client cannot ask the user to approve the drafts, so the user posts them from a terminal. Give the user this command to run themselves: ${command}. Do not run it for them.`,
+          next: `This client cannot ask the user to approve the drafts, so the user posts them from a terminal. Give the user this command to run themselves: ${command}. It lists the drafts and asks the user to approve them. Do not run it for them.`,
         });
         if (!(session.dialogsWork && canAskUser(server))) return inTerminal("This client cannot show the approval dialog.");
         {
