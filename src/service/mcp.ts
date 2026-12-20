@@ -13,6 +13,7 @@ import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Es
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
 import { SignInError, readSignIn, writeStaffFlag } from "./credentials";
+import { registerPocIssueTools } from "./poc-issues-mcp";
 import { POC_POLL_MS, POC_WAIT_TEXT, StaffGate, cachedStaff, parsePocWaitId, registerPocTools, waitForPocJobs } from "./poc-mcp";
 import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, repositoriesText, selectFindings, severityCounts, type NumberedFinding } from "./findings";
 import { isObjectId, repositoryLabel } from "./github";
@@ -1002,4 +1003,5 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   session.staffGate.onChange((staff) => waitTool.update({ description: staff ? waitDescription + POC_WAIT_TEXT : waitDescription, paramsSchema: waitInput(staff) }));
 
   registerPocTools(server, session);
+  registerPocIssueTools(server, session);
 }
