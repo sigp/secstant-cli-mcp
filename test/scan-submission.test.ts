@@ -486,19 +486,25 @@ for (const [name, answer] of [
   ["closed", () => ({ action: "cancel" })],
   ["left unanswered", () => new Promise<ElicitResult>(() => {})],
 ] as [string, () => ElicitResult | Promise<ElicitResult>][]) {
-  test(`after a dialog ${name}, dialog_not_shown starts nothing and gives the terminal command`, async () => {
+  test(`after a dialog ${name}, dialog_not_shown starts nothing and returns no command`, async () => {
     const { session, dialogs } = await withDialogs(answer);
     session.answerMs = 50;
     const { scan_arguments } = await call("scan_start", target);
     const early = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
     expect(early).toMatchObject({ status: "not_started", scan_arguments });
     expect(dialogs).toHaveLength(1);
-    const forced = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
-    expect(forced).toMatchObject({ status: "not_started", scan_arguments });
-    expect(forced.reason).toContain("already had an answer");
-    expect(forced.command).toStartWith("secstant scan start acme/example --ref ");
-    expect(forced.command).not.toContain("--idempotency-key");
-    expect(forced.next).toContain("Do not run it for them");
+    expect(early.next).not.toContain("dialog_not_shown");
+    const forced = call("scan_start", { ...scan_arguments, dialog_not_shown: true });
+    if (name === "declined") {
+      await expect(forced).rejects.toThrow("confirmation_declined");
+    } else {
+      const result = await forced;
+      expect(result).toMatchObject({ status: "not_started", scan_arguments });
+      expect(result.reason).toContain("already had an answer");
+      expect(result).not.toHaveProperty("command");
+      expect(JSON.stringify(result)).not.toContain("secstant scan start");
+      expect(result.next).toContain("without dialog_not_shown to show the dialog again");
+    }
     expect(dialogs).toHaveLength(1);
     expect(attempts).toEqual([]);
     expect(session.dialogsWork).toBe(true);
@@ -506,6 +512,23 @@ for (const [name, answer] of [
     expect(dialogs).toHaveLength(2);
   });
 }
+
+test("dialog_not_shown after a closed dialog starts nothing for that key and shows the dialog for a new key", async () => {
+  const { session, dialogs } = await withDialogs(() => ({ action: "cancel" }));
+  const { scan_arguments } = await call("scan_start", target);
+  expect(await call("scan_start", scan_arguments)).toMatchObject({ status: "not_started" });
+  const same = await call("scan_start", { ...scan_arguments, dialog_not_shown: true });
+  expect(same).toMatchObject({ status: "not_started", scan_arguments });
+  expect(same).not.toHaveProperty("command");
+  expect(dialogs).toHaveLength(1);
+  const fresh = await call("scan_start", { ...scan_arguments, idempotency_key: crypto.randomUUID(), dialog_not_shown: true });
+  expect(fresh).toMatchObject({ status: "not_started" });
+  expect(fresh).not.toHaveProperty("command");
+  expect(dialogs).toHaveLength(2);
+  expect(await call("scan_start", { ...target, dialog_not_shown: true })).toMatchObject({ status: "ready_to_start" });
+  expect(attempts).toEqual([]);
+  expect(session.dialogsWork).toBe(true);
+});
 
 test("a client that fails to show the dialog falls back to the conversation", async () => {
   const { dialogs } = await withDialogs(() => { throw new McpError(ErrorCode.MethodNotFound, "no dialogs"); });

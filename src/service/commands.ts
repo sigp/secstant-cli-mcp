@@ -84,7 +84,6 @@ import {
   type ResolvedJob,
 } from "./jobs";
 import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "./mcp";
-import { commandArgument, scanCommand } from "./terminal-commands";
 import {
   REMOVAL_TEXT,
   addToClaudeCode,
@@ -407,6 +406,26 @@ function jobLabel(job: ResolvedJob): string {
   return `${repositoryLabel(job.repository)} @ ${job.commitSha.slice(0, 12)}${base}${scope}`;
 }
 
+function scanCommand(baseUrl: string, job: ResolvedJob | (RememberedJob & { accountId: string }), estimateId?: string, idempotencyKey?: string, guidanceFile?: string): string {
+  const args = ["secstant", "scan", "start"];
+  // Guidance stored without its file (an estimate made through MCP) reaches the scan only through --estimate alone.
+  const targetFromEstimate = Boolean(job.guidance && !guidanceFile && estimateId);
+  if (!targetFromEstimate) {
+    args.push(typeof job.repository === "string" ? job.repository : repositoryLabel(job.repository), "--ref", job.commitSha);
+    if (job.baseSha) args.push("--base", job.baseSha);
+    for (const path of job.scope) args.push(`--scope=${path}`);
+    if (guidanceFile) args.push("--guidance-file", guidanceFile);
+  }
+  const accountId = "account" in job ? job.account.company.id : job.accountId;
+  args.push("--account-id", accountId);
+  if (job.teamId && !targetFromEstimate) args.push("--team", job.teamId);
+  args.push("--pin-team");
+  if (estimateId) args.push("--estimate", estimateId);
+  if (idempotencyKey) args.push("--idempotency-key", idempotencyKey, "--recover");
+  args.push(...serviceArguments(baseUrl));
+  return args.map(commandArgument).join(" ");
+}
+
 type Details = (readonly [string, string])[];
 
 function shortSha(sha: string | null | undefined): string {
@@ -527,6 +546,11 @@ function outage(context: ServiceContext, kind: "estimate" | "scan", id: string) 
     context.warn(
       `reading ${kind} ${shortId(id)} failed (${errorText(error)}). The ${kind} keeps running, retrying for up to ${formatDuration(WAIT_OUTAGE_LIMIT_MS)}`,
     );
+}
+
+function commandArgument(value: string): string {
+  if (/^[a-z0-9_./:=-]+$/i.test(value)) return value;
+  return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 async function withInterruptHint<T>(context: ServiceContext, message: string, command: string, run: () => Promise<T>): Promise<T> {
