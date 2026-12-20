@@ -67,6 +67,7 @@ export interface TriageJob {
   poc_job_id: string | null;
   idempotency_key: string;
   request: PocJobRequest;
+  confirmed_list_sha256: string;
 }
 
 export interface TriageFile {
@@ -230,6 +231,7 @@ function shapeProblems(value: unknown): string[] {
       else if (job.poc_job_id !== null && !(typeof job.poc_job_id === "string" && POC_JOB_ID.test(job.poc_job_id))) problems.push(`jobs[${index}].poc_job_id is neither null nor a PoC job ID`);
       else if (job.request === undefined) problems.push(`jobs[${index}] has no request`);
       else if (!sentRequest(job.request, job.codebase)) problems.push(`jobs[${index}].request is not a PoC job request for ${job.codebase} with at least one finding`);
+      else if (!(typeof job.confirmed_list_sha256 === "string" && /^[0-9a-f]{64}$/.test(job.confirmed_list_sha256))) problems.push(`jobs[${index}] has no confirmed_list_sha256, the hash of the list the user confirmed`);
     });
   }
   return problems;

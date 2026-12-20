@@ -7,7 +7,7 @@ import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type Service
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
 import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
-import { readTriage, requestConflicts, staticProblems, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
+import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
 import { workExists, workList, workMkdir, workRead, workRemove, workWrite } from "./work-files";
 
@@ -1532,10 +1532,6 @@ export interface Approval {
 export async function postDrafts(triagePath: string, approvals: readonly Approval[], deps: PocIssueDeps): Promise<PostReport> {
   if (approvals.length === 0) throw new ToolError("nothing_approved", "no draft is approved, nothing was posted");
   if (!reviewToken()) throw new ToolError("review_token_missing", "set SECSTANT_REVIEW_GITHUB_TOKEN to a token that can write issues and comments in the review repository");
-  const unconfirmed = staticProblems(readTriage(triagePath)).filter((problem) => problem.includes("confirmed by the user") || problem.startsWith("the user has not"));
-  if (unconfirmed.length > 0) {
-    throw new ToolError("triage_unconfirmed", `the triage file lacks confirmations the user gives before PoCs start, nothing was posted:\n- ${unconfirmed.join("\n- ")}`, null, { problems: unconfirmed });
-  }
   const prepared = await prepare(triagePath, deps, null);
   const { triage, workDir, checkout } = prepared;
   const repository = triage.review_repo.repository;

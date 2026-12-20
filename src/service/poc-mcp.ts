@@ -26,8 +26,10 @@ import {
   allStarted,
   planJobs,
   refreshExisting,
+  listHash,
   lockBatch,
   refuseTracked,
+  selectionList,
   seedFindings,
   selectedFindings,
   submitJobs,
@@ -414,27 +416,6 @@ function triageReport(triagePath: string, triage: TriageFile, recorded: number) 
 }
 
 
-function selectionList(gathered: Gathered) {
-  const commits = new Map(gathered.triage.codebases.map((codebase) => [codebase.key, codebase.commit_sha]));
-  const started = new Set(gathered.triage.jobs.filter((job) => job.poc_job_id !== null).map((job) => job.codebase));
-  return selectedFindings(gathered)
-    .filter(({ finding }) => !started.has(finding.codebase!))
-    .map(({ finding, candidate }) => ({
-      finding_key: finding.finding_key,
-      codebase: finding.codebase!,
-      commit_sha: commits.get(finding.codebase!)!,
-      severity: finding.severity!,
-      regenerate: finding.regenerate,
-      rating: finding.rating_source === "user" ? { impact: finding.impact, likelihood: finding.likelihood, severity: finding.severity } : null,
-      title: candidate.title,
-    }))
-    .sort((a, b) => a.finding_key.localeCompare(b.finding_key));
-}
-
-function listHash(list: ReturnType<typeof selectionList>, minSeverity: Severity): string {
-  return sha256(JSON.stringify({ min_severity: minSeverity, findings: list.map(({ finding_key, codebase, commit_sha, severity, regenerate, rating }) => [finding_key, codebase, commit_sha, severity, regenerate, rating]) }));
-}
-
 function startQuestion(list: ReturnType<typeof selectionList>, skipped: number): string {
   const regenerated = list.filter((entry) => entry.regenerate);
   const rated = list.filter((entry) => entry.rating !== null);
@@ -747,7 +728,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
           let gathered: Gathered;
           let refreshed: ReturnType<typeof refreshExisting> = { changed: [], notes: [] };
           const nothing = "Nothing was started.";
-          const terminal = `secstant poc start --triage ${quoted(triagePath)}`;
+          const severityOption = (minSeverity: Severity, triage: TriageFile) => (minSeverity === triage.min_severity ? "" : ` --min-severity ${minSeverity}`);
           const outcome = async (): Promise<{ next: string } & Record<string, unknown>> => {
             gathered = await load();
             refreshed = refreshExisting(gathered);
@@ -803,6 +784,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             const hash = listHash(list, minSeverity);
             const jobs = new Set(list.map((entry) => entry.codebase)).size;
             const listed = { findings: list, finding_count: list.length, job_count: jobs, skipped_existing: skipped, min_severity: minSeverity, list_sha256: hash };
+            const terminal = `secstant poc start --triage ${quoted(triagePath)}${severityOption(minSeverity, gathered.triage)}`;
             const inTerminal = (reason: string) => ({
               status: "run_in_terminal",
               ...listed,

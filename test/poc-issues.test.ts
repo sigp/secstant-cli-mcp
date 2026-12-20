@@ -202,7 +202,7 @@ function batch(findings: TriageFinding[]): Batch {
     threat_model: { documents: [{ name: "trust-boundaries.md", sha256: "0".repeat(64) }], includes_scan_guidance: false, confirmed_by_user: true },
     selection: { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true },
     findings,
-    jobs: [{ codebase: "alpha", poc_job_id: "poc_1", idempotency_key: "key-1", request: sentRequest(findings, "alpha", fixture.commits.alpha) }],
+    jobs: [{ codebase: "alpha", poc_job_id: "poc_1", idempotency_key: "key-1", request: sentRequest(findings, "alpha", fixture.commits.alpha), confirmed_list_sha256: "c".repeat(64) }],
   };
   const triagePath = join(workDir, "triage.json");
   writeTriage(triagePath, triage);
@@ -1199,13 +1199,25 @@ describe("service text and post confirmations", () => {
     expect(question).toContain("edited after rendering");
   });
 
-  test("a post is refused while the triage file lacks the user's confirmations", async () => {
-    const { triagePath, deps, state, report } = await drafted([rated({})], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
+  test("a post goes ahead after an edit resets the live list confirmation, as the started job records the confirmed list", async () => {
+    const other = rated({ finding_key: "issue-9", source: { kind: "issue", repository: REVIEW, number: 9 }, codebase: "beta" });
+    other.selected = false;
+    const { triagePath, deps, state, report } = await drafted([rated({}), other], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
     const draft = draftOf(report, "issue-1");
     const triage = readTriage(triagePath);
+    triage.findings.find((finding) => finding.finding_key === "issue-9")!.impact_rationale = "Edited after the start.";
     triage.selection.list_confirmed_by_user = false;
     writeTriage(triagePath, triage);
-    await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: draft.sha256! }], deps)).rejects.toThrow("the user has not confirmed the list of PoCs to generate");
-    expect(posts(state)).toEqual([]);
+    const posted = await postDrafts(triagePath, [{ finding_key: "issue-1", sha256: draft.sha256! }], deps);
+    expect(posted.outcomes.map((outcome) => [outcome.finding_key, outcome.status])).toEqual([["issue-1", "posted"]]);
+    expect(posts(state)).toHaveLength(1);
+  });
+
+  test("a job entry without the confirmed list hash is refused", () => {
+    const value = tracked(batch([rated({})]));
+    const triage = JSON.parse(readFileSync(value.triagePath, "utf-8"));
+    delete triage.jobs[0].confirmed_list_sha256;
+    writeFileSync(value.triagePath, JSON.stringify(triage));
+    expect(() => readTriage(value.triagePath)).toThrow("jobs[0] has no confirmed_list_sha256");
   });
 });

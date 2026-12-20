@@ -579,7 +579,7 @@ describe("1.5 prompts, steps 4 and 5", () => {
     const commit = triage.codebases.find((codebase) => codebase.key === "alpha")!.commit_sha;
     const target = { label: "alpha", repository: { clone_url: "https://github.com/example/alpha" }, commit_sha: commit, access: { token: null } };
     const request = { format: "rust-patch-v1", target, findings: sent.map((finding) => ({ finding_key: finding.finding_key, triage: triageOf(finding) })) } as unknown as PocJobRequest;
-    triage.jobs = [{ codebase: "alpha", poc_job_id: "poc_held", idempotency_key: "key-held", request }];
+    triage.jobs = [{ codebase: "alpha", poc_job_id: "poc_held", idempotency_key: "key-held", request, confirmed_list_sha256: "c".repeat(64) }];
     writeTriage(triagePath, triage);
     const rated = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-1", impact: "medium" }] });
     expect(rated).toMatchObject({ isError: true, body: { code: "batch_started" } });
@@ -710,7 +710,7 @@ describe("1.5 prompts, step 6, and the results", () => {
     const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
     const alpha = planned.find((job) => job.codebase === "alpha")!;
     const triage = readTriage(triagePath);
-    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } } }];
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } }, confirmed_list_sha256: alpha.confirmed_list_sha256 }];
     writeTriage(triagePath, triage);
     const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
     raw.review_repo.repository = "example/other";
@@ -728,7 +728,7 @@ describe("1.5 prompts, step 6, and the results", () => {
     const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
     const alpha = planned.find((job) => job.codebase === "alpha")!;
     const triage = readTriage(triagePath);
-    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } } }];
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } }, confirmed_list_sha256: alpha.confirmed_list_sha256 }];
     triage.findings.find((finding) => finding.finding_key === "issue-9")!.validity = null;
     writeTriage(triagePath, triage);
     const blocked = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
@@ -882,8 +882,18 @@ describe("start confirmations and work files", () => {
     const again = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
     expect(again.body.status).toBe("run_in_terminal");
     expect(again.body.command).not.toContain("--yes");
+    const low = await mcp.call("secstant_poc_start", { triage_path: triagePath, min_severity: "low" });
+    expect(low.body.command).toBe(`secstant poc start --triage ${triagePath} --min-severity low`);
     expect(mcp.world.posted).toHaveLength(0);
     expect(readTriage(triagePath).selection.list_confirmed_by_user).toBe(false);
+  });
+
+  test("a started job records the list hash the user confirmed", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect((await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 })).body.status).toBe("started");
+    expect(readTriage(triagePath).jobs.map((job) => [job.poc_job_id, job.confirmed_list_sha256])).toEqual([["poc_1", list.body.list_sha256]]);
   });
 
   test("the start dialog lists every rating the user set", async () => {
@@ -997,7 +1007,7 @@ describe("start confirmations and work files", () => {
     triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
     const request = { ...alpha.request, description: "written by a file edit", target: { ...alpha.request.target, access: { token: null } } };
     request.threat_model = { ...request.threat_model, documents: [{ name: "impact.md", text: "ANY TEXT" }] };
-    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: "edit-key-1", request }];
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: "edit-key-1", request, confirmed_list_sha256: "c".repeat(64) }];
     writeTriage(triagePath, triage);
     const asked = mcp.questions.length;
     const result = await mcp.call("secstant_poc_start", { triage_path: triagePath });

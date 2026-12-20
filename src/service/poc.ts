@@ -817,7 +817,30 @@ export interface PlannedJob {
   request: PocJobRequest;
   idempotency_key: string;
   poc_job_id: string | null;
+  confirmed_list_sha256: string;
 }
+
+export function selectionList(gathered: Gathered) {
+  const commits = new Map(gathered.triage.codebases.map((codebase) => [codebase.key, codebase.commit_sha]));
+  const started = new Set(gathered.triage.jobs.filter((job) => job.poc_job_id !== null).map((job) => job.codebase));
+  return selectedFindings(gathered)
+    .filter(({ finding }) => !started.has(finding.codebase!))
+    .map(({ finding, candidate }) => ({
+      finding_key: finding.finding_key,
+      codebase: finding.codebase!,
+      commit_sha: commits.get(finding.codebase!)!,
+      severity: finding.severity!,
+      regenerate: finding.regenerate,
+      rating: finding.rating_source === "user" ? { impact: finding.impact, likelihood: finding.likelihood, severity: finding.severity } : null,
+      title: candidate.title,
+    }))
+    .sort((a, b) => a.finding_key.localeCompare(b.finding_key));
+}
+
+export function listHash(list: ReturnType<typeof selectionList>, minSeverity: Severity): string {
+  return sha256(JSON.stringify({ min_severity: minSeverity, findings: list.map(({ finding_key, codebase, commit_sha, severity, regenerate, rating }) => [finding_key, codebase, commit_sha, severity, regenerate, rating]) }));
+}
+
 
 export async function targetAccess(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<string | null> {
   const repository = parseRepository(cloneUrl);
@@ -863,6 +886,7 @@ export async function planJobs(
       throw new ToolError("request_changed", `the PoC job request of ${job.codebase} is pending but no finding of ${job.codebase} is selected, check secstant poc list for a job it may have started and run secstant poc start --abandon ${job.codebase}`);
     }
   }
+  const confirmed = listHash(selectionList(gathered), options.minSeverity);
   for (const [key, findings] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
@@ -892,7 +916,7 @@ export async function planJobs(
         );
       }
     }
-    planned.push({ codebase: key, idempotency_key: job?.idempotency_key ?? newIdempotencyKey(), poc_job_id: job?.poc_job_id ?? null, request });
+    planned.push({ codebase: key, idempotency_key: job?.idempotency_key ?? newIdempotencyKey(), poc_job_id: job?.poc_job_id ?? null, request, confirmed_list_sha256: confirmed });
   }
   return planned;
 }
@@ -916,9 +940,13 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
       results.push({ codebase: job.codebase, poc_job_id: job.poc_job_id, finding_count: job.request.findings.length, instances: null, replayed: false, submitted: false, resent: false });
       continue;
     }
-    if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
+    const stored = triage.jobs.find((entry) => entry.codebase === job.codebase);
+    if (!stored) {
       const request = { ...job.request, target: { ...job.request.target, access: { token: null } } };
-      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request });
+      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request, confirmed_list_sha256: job.confirmed_list_sha256 });
+      writeTriage(triagePath, triage);
+    } else if (stored.confirmed_list_sha256 !== job.confirmed_list_sha256) {
+      stored.confirmed_list_sha256 = job.confirmed_list_sha256;
       writeTriage(triagePath, triage);
     }
     let accepted: PocJobAccepted;

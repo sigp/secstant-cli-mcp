@@ -692,7 +692,7 @@ describe("poc start", () => {
     writeTriage(triagePath, gathered.triage);
     const planned = await planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: tools.deps.fetch });
     const triage = readTriage(triagePath);
-    triage.jobs = planned.map((job) => ({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request: { ...job.request, target: { ...job.request.target, access: { token: null } } } }));
+    triage.jobs = planned.map((job) => ({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request: { ...job.request, target: { ...job.request.target, access: { token: null } } }, confirmed_list_sha256: job.confirmed_list_sha256 }));
     writeTriage(triagePath, triage);
     tools.control.refuse = 503;
     tools.control.refuseCodebase = "beta";
@@ -1350,7 +1350,7 @@ describe("work files and start gates", () => {
     const planned = await planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: null, fetch: tools.deps.fetch });
     const triage = readTriage(triagePath);
     triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
-    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: planned[0].idempotency_key, request: { ...planned[0].request, target: { ...planned[0].request.target, access: { token: null } } } }];
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: planned[0].idempotency_key, request: { ...planned[0].request, target: { ...planned[0].request.target, access: { token: null } } }, confirmed_list_sha256: planned[0].confirmed_list_sha256 }];
     writeTriage(triagePath, triage);
     const git = (args: string[]) => spawnSync("git", ["-C", own.top, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { encoding: "utf-8" });
     expect(git(["add", "-f", "secstant-poc/zzzz-tracked/triage.json"]).status).toBe(0);
