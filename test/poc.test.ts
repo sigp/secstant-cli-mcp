@@ -42,7 +42,7 @@ afterAll(() => {
 const REFUSALS: Record<number, string> = { 400: "invalid_request", 404: "not_found", 409: "idempotency_conflict", 413: "payload_too_large", 503: "portal_unavailable" };
 
 function harness(github: GithubOptions = {}, refuse: number | null = null) {
-  const control: { refuse: number | null; refuseCodebase: string | null } = { refuse, refuseCodebase: null };
+  const control: { refuse: number | null; refuseCodebase: string | null; capacity: { live: number; requested: number; limit: number } | null } = { refuse, refuseCodebase: null, capacity: null };
   const posted: { body: PocJobRequest; key: string | null }[] = [];
   let next = 1;
   const stub = githubAndService(
@@ -52,6 +52,7 @@ function harness(github: GithubOptions = {}, refuse: number | null = null) {
         const key = new Headers(init.headers).get("Idempotency-Key");
         const body = JSON.parse(String(init.body)) as PocJobRequest;
         posted.push({ body, key });
+        if (control.capacity) return Response.json({ error: { code: "poc_capacity", message: "capacity", details: control.capacity } }, { status: 409 });
         if (control.refuse !== null && (control.refuseCodebase === null || control.refuseCodebase === body.target.label)) return Response.json({ error: { code: REFUSALS[control.refuse], message: "refused" } }, { status: control.refuse });
         return Response.json({ id: `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 1, replayed: false }, { status: 202 });
       }
@@ -648,7 +649,7 @@ describe("poc start", () => {
     ready(gathered.triage, ["issue-1", "issue-9"]);
     writeTriage(triagePath, gathered.triage);
     const plan = async () => planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: tools.deps.fetch });
-    await expect(submitJobs(triagePath, await plan(), tools.client)).rejects.toThrow("refused");
+    await expect(submitJobs(triagePath, await plan(), tools.client)).rejects.toThrow("stays pending");
     const pending = readTriage(triagePath).jobs;
     expect(pending.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", null]]);
     const first = tools.posted[0];
@@ -960,7 +961,7 @@ describe("poc commands", () => {
     await withStubs(
       async ({ posted }) => {
         const triagePath = await triaged("commands-entry-per-request", ["issue-1", "issue-9"]);
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha"]);
         expect(readTriage(triagePath).jobs.map((job) => job.codebase)).toEqual(["alpha"]);
       },
@@ -973,7 +974,7 @@ describe("poc commands", () => {
     await withStubs(
       async ({ posted, control }) => {
         const triagePath = await triaged("commands-resent-then-gate", ["issue-1"]);
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         const triage = readTriage(triagePath);
         Object.assign(triage.findings.find((finding) => finding.finding_key === "issue-9")!, { selected: true, validity: null });
         writeTriage(triagePath, triage);
@@ -1001,7 +1002,7 @@ describe("poc commands", () => {
     await withStubs(
       async ({ posted, control }) => {
         const triagePath = await triaged("commands-resent-then-labels", ["issue-1", "issue-9"]);
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         const triage = readTriage(triagePath);
         Object.assign(triage.findings.find((finding) => finding.finding_key === "issue-9")!, { validity: "invalid", rating_source: "triage" });
         writeTriage(triagePath, triage);
@@ -1024,7 +1025,7 @@ describe("poc commands", () => {
     await withStubs(
       async ({ control }) => {
         const triagePath = await triaged("commands-resent-then-refused", ["issue-1", "issue-9"]);
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         control.refuseCodebase = "beta";
         let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
         try {
@@ -1045,7 +1046,7 @@ describe("poc commands", () => {
     await withStubs(
       async ({ posted, control }) => {
         const triagePath = await triaged("commands-pending-edited", ["issue-1"]);
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         const raw = JSON.parse(readFileSync(triagePath, "utf-8"));
         Object.assign(raw.findings.find((finding: TriageFinding) => finding.finding_key === "issue-1"), { impact: "medium", rating_source: "user" });
         writeFileSync(triagePath, JSON.stringify(raw));
@@ -1096,11 +1097,38 @@ describe("poc commands", () => {
     );
   });
 
+  test("a job past the live PoC instance limit stays pending, names the numbers, starts nothing else and goes later", async () => {
+    await withStubs(async ({ posted, control }) => {
+      const triagePath = await triaged("commands-capacity", ["issue-1", "issue-9"]);
+      control.capacity = { live: 9, requested: 2, limit: 10 };
+      let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
+      try {
+        await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+      } catch (error) {
+        failure = error as typeof failure;
+      }
+      const pending = readTriage(triagePath).jobs;
+      expect(failure!.code).toBe("poc_capacity");
+      expect(failure!.message).toStartWith("The service has 9 live PoC instances, this job needs 2 and the limit is 10, so no job was started");
+      expect(failure!.message).toContain(`the request of alpha stays pending under the idempotency key ${pending[0].idempotency_key}, run poc start again later to send it`);
+      expect(failure!.message).not.toContain("different request");
+      expect(failure!.message).not.toContain("another request");
+      expect(failure!.fields.capacity).toEqual({ live: 9, requested: 2, limit: 10 });
+      expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha"]);
+      expect(pending.map((job) => [job.codebase, job.poc_job_id, job.request.findings.map((finding) => finding.finding_key)])).toEqual([["alpha", null, ["issue-1"]]]);
+      control.capacity = null;
+      await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+      expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha", "alpha", "beta"]);
+      expect(posted[1].key).toBe(posted[0].key);
+      expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"], ["beta", "poc_2"]]);
+    });
+  });
+
   test("a commit change on a codebase with a pending request is refused before anything is resent", async () => {
     await withStubs(
       async ({ posted, control }) => {
         const triagePath = await triaged("commands-pending-commit", ["issue-1"]);
-        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("stays pending");
         control.refuse = null;
         const other = "f".repeat(40);
         await expect(command("poc start", { triage: triagePath, yes: true, commit: `alpha=${other}` })).rejects.toThrow("its commit cannot change");
@@ -1116,7 +1144,7 @@ describe("poc commands", () => {
       async ({ control }) => {
         const triagePath = await triaged("commands-abandon", ["issue-1", "issue-9"]);
         control.refuseCodebase = "alpha";
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("stays pending");
         const key = readTriage(triagePath).jobs[0].idempotency_key;
         let message = "";
         try {
@@ -1146,7 +1174,7 @@ describe("poc commands", () => {
     await withStubs(
       async () => {
         const triagePath = await triaged("commands-pending-narrow", ["issue-1"]);
-        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("stays pending");
         infos.length = 0;
         const narrowed = await command("poc findings", { triage: triagePath, issues: "9" });
         const note = "alpha: its PoC job request is pending with issue-1, poc start resends it unchanged whatever the inputs say";
@@ -1218,7 +1246,7 @@ describe("poc commands", () => {
     await withStubs(
       async ({ posted, control }) => {
         const triagePath = await triaged("commands-pending-new-issue", ["issue-1"]);
-        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("stays pending");
         control.refuse = null;
         opened = true;
         const started = await command("poc start", { triage: triagePath, yes: true });
@@ -1239,9 +1267,9 @@ describe("poc commands", () => {
     await withStubs(
       async ({ control }) => {
         const triagePath = await triaged("commands-resend-refused", ["issue-1"]);
-        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("stays pending");
         control.refuse = 404;
-        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("got status 404 and stays pending");
         expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id, Boolean(job.request)])).toEqual([["alpha", null, true]]);
         control.refuse = 400;
         await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");

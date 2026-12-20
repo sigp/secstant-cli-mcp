@@ -594,7 +594,9 @@ function staffFailureMessage(error: SecstantApiError): string | null {
     case "duplicate_finding_key":
       return `Finding keys appear more than once: ${Array.isArray(details.finding_keys) ? details.finding_keys.join(", ") : "unknown"}.`;
     case "idempotency_conflict":
-      return "This idempotency key was used for a different request. Remove the job entry from the triage file to start a new job.";
+      return "This idempotency key was used for a different request.";
+    case "poc_capacity":
+      return `The service has ${String(details.live ?? "its")} live PoC instances, this job needs ${String(details.requested ?? "more")} and the limit is ${String(details.limit ?? "lower")}, so no job was started.`;
     case "invalid_request":
       return `The service refused the request${typeof details.field === "string" ? ` at ${details.field}` : ""}: ${error.message}`;
     case "invalid_threat_model":

@@ -856,22 +856,32 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     try {
       accepted = await service.createPocJob(job.request, job.idempotency_key);
     } catch (error) {
+      const notes: string[] = [];
+      const fields: Record<string, unknown> = {};
       if (resent.has(job.codebase) ? refusedOnResend(error) : refused(error)) {
         triage.jobs = triage.jobs.filter((entry) => entry.codebase !== job.codebase || entry.poc_job_id !== null);
         writeTriage(triagePath, triage);
       } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "idempotency_conflict") {
-        error.message = `${error.message} (the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it: check secstant poc list --repository ${repositoryName(job.request)} before you start the codebase again, or give it up with secstant poc start --abandon ${job.codebase})`;
-      } else if (error instanceof Error) {
-        const status = error instanceof SecstantApiError ? `got status ${error.status}` : `failed with ${error.message}`;
-        error.message = `${error.message} (the request of ${job.codebase} under the idempotency key ${job.idempotency_key} ${status} and stays pending, poc start sends it again with the same key. To give it up, check secstant poc list --repository ${repositoryName(job.request)} for a job that may already exist, then run secstant poc start --abandon ${job.codebase})`;
+        notes.push(
+          `the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it. Check secstant poc list --repository ${repositoryName(job.request)} before you start the codebase again, or give it up with secstant poc start --abandon ${job.codebase}`,
+        );
+      } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "poc_capacity") {
+        const details = capacityDetails(error);
+        fields.capacity = details;
+        notes.push(`the request of ${job.codebase} stays pending under the idempotency key ${job.idempotency_key}, run poc start again later to send it`);
+      } else {
+        const status = error instanceof SecstantApiError ? `got status ${error.status}` : "failed";
+        notes.push(
+          `the request of ${job.codebase} under the idempotency key ${job.idempotency_key} ${status} and stays pending, poc start sends it again with the same key. To give it up, check secstant poc list --repository ${repositoryName(job.request)} for a job that may already exist, then run secstant poc start --abandon ${job.codebase}`,
+        );
       }
       const done = results.filter((result) => result.submitted);
       if (done.length > 0) {
-        throw annotated(error, `already started: ${done.map((result) => `${result.codebase} as ${result.poc_job_id}`).join(", ")}, run poc start again to retry the rest`, {
-          started: done.map((result) => ({ codebase: result.codebase, poc_job_id: result.poc_job_id })),
-        });
+        notes.push(`already started: ${done.map((result) => `${result.codebase} as ${result.poc_job_id}`).join(", ")}, run poc start again to retry the rest`);
+        fields.started = done.map((result) => ({ codebase: result.codebase, poc_job_id: result.poc_job_id }));
       }
-      throw error;
+      if (notes.length === 0) throw error;
+      throw annotated(error, notes.join(". "), fields);
     }
     const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
     entry.poc_job_id = accepted.id;
@@ -886,6 +896,12 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     });
   }
   return results;
+}
+
+function capacityDetails(error: SecstantApiError): { live: unknown; requested: unknown; limit: unknown } {
+  const body = (error.body ?? {}) as { error?: { details?: Record<string, unknown> }; details?: Record<string, unknown> };
+  const details = body.error?.details ?? body.details ?? {};
+  return { live: details.live ?? null, requested: details.requested ?? null, limit: details.limit ?? null };
 }
 
 function repositoryName(request: PocJobRequest): string {
