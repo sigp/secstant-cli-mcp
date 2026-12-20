@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { ToolError } from "../kernel/errors";
-import type { PocSource, PocTriage, Severity } from "./api";
+import type { PocJobRequest, PocSource, PocTriage, Severity } from "./api";
 import { FINDING_KEY } from "./poc-sources";
 
 export const COMMIT_SHA = /^[0-9a-f]{40}$/;
@@ -64,6 +64,7 @@ export interface TriageJob {
   codebase: string;
   poc_job_id: string | null;
   idempotency_key: string;
+  request?: PocJobRequest;
 }
 
 export interface TriageFile {
@@ -94,7 +95,28 @@ export function readTriage(path: string): TriageFile {
   return parsed as TriageFile;
 }
 
+export function pendingConflicts(triage: TriageFile): string[] {
+  const conflicts: string[] = [];
+  for (const job of triage.jobs) {
+    if (job.poc_job_id || !job.request) continue;
+    const sent = new Map(job.request.findings.map((finding) => [finding.finding_key, finding]));
+    const selected = triage.findings.filter((finding) => finding.selected && finding.codebase === job.codebase);
+    const commit = triage.codebases.find((codebase) => codebase.key === job.codebase)?.commit_sha;
+    const keys = new Set<string>();
+    if (commit !== job.request.target.commit_sha) for (const key of sent.keys()) keys.add(key);
+    for (const finding of selected) {
+      const request = sent.get(finding.finding_key);
+      if (!request || JSON.stringify(triageOf(finding)) !== JSON.stringify(request.triage)) keys.add(finding.finding_key);
+    }
+    for (const key of sent.keys()) if (!selected.some((finding) => finding.finding_key === key)) keys.add(key);
+    if (keys.size > 0) conflicts.push(`${[...keys].sort().join(", ")}: the PoC job request of ${job.codebase} is not confirmed yet, run poc start to finish the submit`);
+  }
+  return conflicts;
+}
+
 export function writeTriage(path: string, triage: TriageFile): void {
+  const conflicts = pendingConflicts(triage);
+  if (conflicts.length > 0) throw new ToolError("submit_pending", `the triage file was not changed:\n- ${conflicts.join("\n- ")}`, null, { problems: conflicts });
   mkdirSync(dirname(path), { recursive: true });
   const partial = `${path}.${process.pid}.tmp`;
   writeFileSync(partial, `${JSON.stringify(triage, null, 2)}\n`);
@@ -174,6 +196,7 @@ function shapeProblems(value: unknown): string[] {
   if (Array.isArray(value.jobs)) {
     value.jobs.forEach((job, index) => {
       if (!isObject(job) || typeof job.codebase !== "string" || typeof job.idempotency_key !== "string") problems.push(`jobs[${index}] has no codebase and idempotency_key`);
+      else if (job.request !== undefined && !(isObject(job.request) && Array.isArray(job.request.findings) && isObject(job.request.target))) problems.push(`jobs[${index}].request is not a PoC job request`);
     });
   }
   return problems;

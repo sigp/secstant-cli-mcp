@@ -297,9 +297,10 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       const load = () => context.busy("Reading the candidates", () => gather(triagePath, deps(context), { includeCovered }));
       let gathered = await load();
       const refreshed = refreshExisting(gathered);
+      for (const note of refreshed.notes) context.info(note);
       const added = seedFindings(gathered);
-      if (added > 0 || refreshed.length > 0) writeTriage(triagePath, gathered.triage);
-      if (refreshed.length > 0) gathered = await load();
+      if (added > 0 || refreshed.changed.length > 0) writeTriage(triagePath, gathered.triage);
+      if (refreshed.changed.length > 0) gathered = await load();
       const rows = candidateRows(gathered.candidates, gathered);
       context.output({ triage_path: triagePath, added_to_triage: added, candidates: rows }, () =>
         [
@@ -369,7 +370,9 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       pinCommits(triagePath, commitOptions(input));
       const load = () => context.busy("Checking the triage file", () => gather(triagePath, deps(context), { includeCovered }));
       let gathered = await load();
-      if (refreshExisting(gathered).length > 0) {
+      const refreshed = refreshExisting(gathered);
+      for (const note of refreshed.notes) context.info(note);
+      if (refreshed.changed.length > 0) {
         writeTriage(triagePath, gathered.triage);
         gathered = await load();
       }

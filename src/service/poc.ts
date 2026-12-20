@@ -197,8 +197,8 @@ export async function writeContext(options: ContextOptions, deps: PocDeps): Prom
   const workDir = options.dir ? resolve(options.dir) : join(checkout.top, WORK_ROOT, batchId());
   const triagePath = join(workDir, TRIAGE_FILE);
   const previous = existsSync(triagePath) ? readTriage(triagePath) : null;
-  if (previous && batchStarted(previous)) {
-    throw new ToolError("batch_started", `the batch in ${workDir} has started jobs, run poc context without --dir to start a new batch`);
+  if (previous && previous.jobs.length > 0) {
+    throw new ToolError("batch_started", `the batch in ${workDir} has started or is submitting jobs, run poc context without --dir to start a new batch`);
   }
 
   let scan: StaffScanFindings | null = null;
@@ -422,24 +422,35 @@ export async function gather(triagePath: string, deps: PocDeps, options: GatherO
   return { triage, checkout, candidates };
 }
 
-export function refreshExisting(gathered: Gathered): string[] {
-  if (batchStarted(gathered.triage)) return [];
+export function inJob(triage: TriageFile, finding: TriageFinding): boolean {
+  return finding.selected && triage.jobs.some((job) => job.codebase === finding.codebase);
+}
+
+export interface Refreshed {
+  changed: string[];
+  notes: string[];
+}
+
+export function refreshExisting(gathered: Gathered): Refreshed {
   const recorded = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
-  const changed: string[] = [];
+  const refreshed: Refreshed = { changed: [], notes: [] };
   for (const candidate of gathered.candidates) {
     const finding = recorded.get(candidate.finding_key);
-    if (!finding || sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) continue;
+    if (!finding || inJob(gathered.triage, finding) || sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) continue;
     const wasCovered = (finding.existing_poc ?? []).length > 0;
     finding.existing_poc = candidate.existing_poc;
-    if (candidate.existing_poc.length === 0) finding.regenerate = false;
-    else if (!wasCovered) {
+    if (candidate.existing_poc.length === 0) {
+      if (finding.regenerate) refreshed.notes.push(`${candidate.finding_key}: its existing PoC is gone, it stays selected as a new PoC`);
+      finding.regenerate = false;
+    } else if (!wasCovered) {
+      if (finding.selected) refreshed.notes.push(`${candidate.finding_key}: an existing PoC appeared, it is no longer selected`);
       finding.selected = false;
       finding.regenerate = false;
     }
-    changed.push(candidate.finding_key);
+    refreshed.changed.push(candidate.finding_key);
   }
-  if (changed.length > 0) gathered.triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
-  return changed;
+  if (refreshed.changed.length > 0) gathered.triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
+  return refreshed;
 }
 
 export function seedFindings(gathered: Gathered): number {
@@ -575,7 +586,7 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
       blocking.push(`${candidate.finding_key}: not triaged`);
       continue;
     }
-    if (!sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) {
+    if (!inJob(triage, finding) && !sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) {
       blocking.push(`${candidate.finding_key}: existing_poc does not match the checkout and the issue comments`);
     }
     if (!isRated(finding)) blocking.push(...ratingProblems(finding));
@@ -713,10 +724,17 @@ export async function planJobs(
   }
   const batch = basename(dirname(triagePath));
   const planned: PlannedJob[] = [];
+  for (const job of triage.jobs) {
+    if (!job.poc_job_id && job.request && !groups.has(job.codebase)) groups.set(job.codebase, []);
+  }
   for (const [key, findings] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
     const token = job?.poc_job_id ? null : await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
+    if (job && !job.poc_job_id && job.request) {
+      planned.push({ codebase: key, idempotency_key: job.idempotency_key, poc_job_id: null, request: { ...job.request, target: { ...job.request.target, access: { token } } } });
+      continue;
+    }
     planned.push({
       codebase: key,
       idempotency_key: job?.idempotency_key ?? newIdempotencyKey(),
@@ -755,7 +773,8 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
   const triage = readTriage(triagePath);
   for (const job of planned) {
     if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
-      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key });
+      const request = { ...job.request, target: { ...job.request.target, access: { token: null } } };
+      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request });
     }
   }
   writeTriage(triagePath, triage);
@@ -781,6 +800,7 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     }
     const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
     entry.poc_job_id = accepted.id;
+    delete entry.request;
     writeTriage(triagePath, triage);
     results.push({
       codebase: job.codebase,
