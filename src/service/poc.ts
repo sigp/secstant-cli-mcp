@@ -25,6 +25,7 @@ import {
   markerKeys,
   overlappingIssues,
   parseIssueBody,
+  labelRatingProblems,
   quotesMatch,
   ratingLabel,
   readIssueComments,
@@ -40,8 +41,8 @@ import {
 import {
   COMMIT_SHA,
   SEVERITIES,
-  batchStarted,
   emptyFinding,
+  heldCodebases,
   isRated,
   ratingProblems,
   readTriage,
@@ -422,8 +423,22 @@ export async function gather(triagePath: string, deps: PocDeps, options: GatherO
   return { triage, checkout, candidates };
 }
 
-export function inJob(triage: TriageFile, finding: TriageFinding): boolean {
+function inJob(triage: TriageFile, finding: TriageFinding): boolean {
   return finding.selected && triage.jobs.some((job) => job.codebase === finding.codebase);
+}
+
+function held(triage: TriageFile, codebase: string | null): boolean {
+  return codebase !== null && heldCodebases(triage).has(codebase);
+}
+
+export function allStarted(gathered: Gathered): boolean {
+  const { jobs } = gathered.triage;
+  const wanted = new Set(selectedFindings(gathered).map(({ finding }) => finding.codebase));
+  return jobs.length > 0 && [...wanted].every((codebase) => jobs.some((job) => job.codebase === codebase && job.poc_job_id));
+}
+
+function seedQuestions(candidate: Candidate): string[] {
+  return [...candidate.mapping_questions.map((question) => question.message), ...majorityQuestion(candidate), ...fenceQuestions(candidate)];
 }
 
 export interface Refreshed {
@@ -439,21 +454,30 @@ export function refreshExisting(gathered: Gathered): Refreshed {
     if (!finding || inJob(gathered.triage, finding) || sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) continue;
     const wasCovered = (finding.existing_poc ?? []).length > 0;
     finding.existing_poc = candidate.existing_poc;
+    refreshed.changed.push(candidate.finding_key);
+    if (held(gathered.triage, finding.codebase)) {
+      finding.regenerate = false;
+      continue;
+    }
     if (candidate.existing_poc.length === 0) {
       if (finding.regenerate) refreshed.notes.push(`${candidate.finding_key}: its existing PoC is gone, it stays selected as a new PoC`);
+      else if (!finding.selected && wasCovered) {
+        refreshed.notes.push(`${candidate.finding_key}: its existing PoC is gone, it is selected as a new candidate`);
+        finding.selected = true;
+        if (finding.open_questions.length === 0) finding.open_questions = seedQuestions(candidate);
+      }
       finding.regenerate = false;
     } else if (!wasCovered) {
       if (finding.selected) refreshed.notes.push(`${candidate.finding_key}: an existing PoC appeared, it is no longer selected`);
       finding.selected = false;
       finding.regenerate = false;
     }
-    refreshed.changed.push(candidate.finding_key);
   }
   if (refreshed.changed.length > 0) gathered.triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
   return refreshed;
 }
 
-export function seedFindings(gathered: Gathered): number {
+export function seedFindings(gathered: Gathered, notes: string[] = []): number {
   let added = 0;
   for (const candidate of gathered.candidates) {
     if (gathered.triage.findings.some((finding) => finding.finding_key === candidate.finding_key)) continue;
@@ -463,9 +487,11 @@ export function seedFindings(gathered: Gathered): number {
     seeded.quotes_match_commit = candidate.quotes_match_commit;
     seeded.existing_poc = candidate.existing_poc;
     seeded.selected = !candidate.excluded && candidate.existing_poc.length === 0;
-    seeded.open_questions = candidate.excluded
-      ? []
-      : [...candidate.mapping_questions.map((question) => question.message), ...majorityQuestion(candidate), ...fenceQuestions(candidate)];
+    seeded.open_questions = candidate.excluded ? [] : seedQuestions(candidate);
+    if (seeded.selected && held(gathered.triage, candidate.codebase)) {
+      seeded.selected = false;
+      notes.push(`${candidate.finding_key}: a new candidate in ${candidate.codebase}, whose PoC job is already sent, it is not selected`);
+    }
     gathered.triage.findings.push(seeded);
     added += 1;
   }
@@ -481,7 +507,9 @@ function majorityQuestion(candidate: Candidate): string[] {
 export function pinCommits(triagePath: string, commits: Record<string, string>): string[] {
   const triage = readTriage(triagePath);
   if (Object.keys(commits).length === 0) return [];
-  if (batchStarted(triage)) throw new ToolError("batch_started", "the batch has started jobs, its commits cannot change");
+  for (const key of Object.keys(commits)) {
+    if (held(triage, key)) throw new ToolError("batch_started", `a PoC job request of ${key} is sent, its commit cannot change`);
+  }
   const checkout = readCheckout(triage.review_repo.checkout);
   const changed: string[] = [];
   for (const [key, sha] of Object.entries(commits)) {
@@ -502,12 +530,14 @@ export function pinCommits(triagePath: string, commits: Record<string, string>):
 
 export function majorityFindings(gathered: Gathered): TriageFinding[] {
   const active = new Set(gathered.candidates.filter((candidate) => !candidate.excluded).map((candidate) => candidate.finding_key));
-  return gathered.triage.findings.filter((finding) => active.has(finding.finding_key) && finding.open_questions.some((question) => String(question).startsWith(MAJORITY_QUESTION)));
+  return gathered.triage.findings.filter(
+    (finding) => active.has(finding.finding_key) && !held(gathered.triage, finding.codebase) && finding.open_questions.some((question) => String(question).startsWith(MAJORITY_QUESTION)),
+  );
 }
 
 export function disagreeingFindings(gathered: Gathered): TriageFinding[] {
   const active = new Set(gathered.candidates.filter((candidate) => !candidate.excluded).map((candidate) => candidate.finding_key));
-  return gathered.triage.findings.filter((finding) => active.has(finding.finding_key) && labelDisagreement(finding));
+  return gathered.triage.findings.filter((finding) => active.has(finding.finding_key) && !held(gathered.triage, finding.codebase) && labelDisagreement(finding));
 }
 
 export function confirmMajorityDefaults(findings: readonly TriageFinding[]): void {
@@ -562,7 +592,7 @@ export function includeCovered(gathered: Gathered, minSeverity: Severity): strin
   const included: string[] = [];
   for (const candidate of coveredFindings(gathered)) {
     const finding = recorded.get(candidate.finding_key);
-    if (!finding || typeof finding.severity !== "string" || severityRank(finding.severity) < severityRank(minSeverity)) continue;
+    if (!finding || held(gathered.triage, finding.codebase) || typeof finding.severity !== "string" || severityRank(finding.severity) < severityRank(minSeverity)) continue;
     if (!finding.selected || !finding.regenerate) gathered.triage.selection.list_confirmed_by_user = false;
     finding.selected = true;
     finding.regenerate = true;
@@ -581,18 +611,21 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
 
   for (const candidate of candidates) {
     const finding = recorded.get(candidate.finding_key);
-    if (candidate.excluded) continue;
+    if (candidate.excluded || held(triage, finding?.codebase ?? candidate.codebase)) continue;
     if (!finding) {
       blocking.push(`${candidate.finding_key}: not triaged`);
       continue;
     }
-    if (!inJob(triage, finding) && !sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) {
+    if (!sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) {
       blocking.push(`${candidate.finding_key}: existing_poc does not match the checkout and the issue comments`);
     }
     if (!isRated(finding)) blocking.push(...ratingProblems(finding));
     const ratingLabels = candidate.source.kind === "issue" && finding.label_rating == null ? (candidate.labels ?? []).filter(ratingLabel) : [];
     if (ratingLabels.length > 0) {
       blocking.push(`${candidate.finding_key}: label_rating is null but the issue has the rating labels ${ratingLabels.join(", ")}, record label_rating from them`);
+    }
+    if (candidate.source.kind === "issue" && finding.label_rating) {
+      blocking.push(...labelRatingProblems(candidate.labels ?? [], finding.label_rating).map((problem) => `${candidate.finding_key}: ${problem}`));
     }
     if (labelDisagreement(finding)) {
       const differs = finding.validity === "invalid" ? "finds the issue invalid" : "rates the issue differently from its labels";
@@ -609,7 +642,7 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
       blocking.push(`${candidate.finding_key}: selected but validity is invalid, set validity valid when the user keeps the labels, or selected false to drop it`);
     }
     if (finding.selected && finding.overlaps.some((overlap) => overlap?.decision === "drop")) blocking.push(`${candidate.finding_key}: an overlap decision is drop but the finding is selected`);
-    if (finding.selected && !batchStarted(triage)) {
+    if (finding.selected) {
       const decided = new Set(finding.overlaps.filter((overlap) => OVERLAP_DECISIONS.includes(overlap?.decision as (typeof OVERLAP_DECISIONS)[number])).map((overlap) => overlap.issue));
       for (const overlap of candidate.overlaps) {
         if (!decided.has(overlap.issue)) {
@@ -647,7 +680,7 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
     }
   }
   for (const finding of triage.findings) {
-    if (finding.selected && !byKey.has(finding.finding_key)) {
+    if (finding.selected && !byKey.has(finding.finding_key) && !held(triage, finding.codebase)) {
       blocking.push(`${finding.finding_key}: selected but not a candidate of the inputs, the issue may be closed or filtered out`);
     }
   }
@@ -769,8 +802,22 @@ export interface SubmittedJob {
   submitted: boolean;
 }
 
+export async function resendPending(triagePath: string, options: { targetToken: string | null; fetch: typeof fetch }, service: () => Promise<ServiceClient>): Promise<SubmittedJob[]> {
+  const triage = readTriage(triagePath);
+  const planned: PlannedJob[] = [];
+  for (const job of triage.jobs) {
+    if (job.poc_job_id || !job.request) continue;
+    const codebase = triage.codebases.find((entry) => entry.key === job.codebase);
+    if (!codebase) throw new ToolError("triage_invalid", `the job entry of ${job.codebase} names no codebase of the triage file`);
+    const token = await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
+    planned.push({ codebase: job.codebase, idempotency_key: job.idempotency_key, poc_job_id: null, request: { ...job.request, target: { ...job.request.target, access: { token } } } });
+  }
+  return planned.length > 0 ? submitJobs(triagePath, planned, await service()) : [];
+}
+
 export async function submitJobs(triagePath: string, planned: readonly PlannedJob[], service: ServiceClient): Promise<SubmittedJob[]> {
   const triage = readTriage(triagePath);
+  const resent = new Set(triage.jobs.filter((entry) => !entry.poc_job_id).map((entry) => entry.codebase));
   for (const job of planned) {
     if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
       const request = { ...job.request, target: { ...job.request.target, access: { token: null } } };
@@ -788,7 +835,7 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     try {
       accepted = await service.createPocJob(job.request, job.idempotency_key);
     } catch (error) {
-      if (refused(error)) {
+      if (resent.has(job.codebase) ? refusedOnResend(error) : refused(error)) {
         triage.jobs = triage.jobs.filter((entry) => entry.codebase !== job.codebase || entry.poc_job_id !== null);
         writeTriage(triagePath, triage);
       } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "idempotency_conflict") {
@@ -800,7 +847,6 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     }
     const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
     entry.poc_job_id = accepted.id;
-    delete entry.request;
     writeTriage(triagePath, triage);
     results.push({
       codebase: job.codebase,
@@ -812,6 +858,10 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     });
   }
   return results;
+}
+
+function refusedOnResend(error: unknown): boolean {
+  return error instanceof SecstantApiError && [400, 413, 422].includes(error.status);
 }
 
 function refused(error: unknown): boolean {

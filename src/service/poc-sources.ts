@@ -314,6 +314,24 @@ export function markerKeys(comments: readonly IssueComment[]): string[] {
   return keys;
 }
 
+const LEVEL_WORDS: Record<string, string> = { high: "high", med: "medium", medium: "medium", low: "low", informational: "informational" };
+
+export function levelWord(value: string): string {
+  return LEVEL_WORDS[value.toLowerCase()] ?? value.toLowerCase();
+}
+
+export function labelRatingProblems(labels: readonly string[], rating: { impact: string; likelihood: string; severity: string }): string[] {
+  const problems: string[] = [];
+  if (labels.includes("informational") && [rating.impact, rating.likelihood, rating.severity].some((value) => value !== "informational")) {
+    problems.push("label_rating is not informational on all three axes, the issue has the informational label");
+  }
+  for (const label of labels.filter((entry) => /^(?:impact|likelihood):/.test(entry))) {
+    const [axis, value] = label.split(":", 2) as ["impact" | "likelihood", string];
+    if (levelWord(value) !== levelWord(rating[axis])) problems.push(`label_rating ${axis} ${rating[axis]} disagrees with the label ${label}`);
+  }
+  return problems;
+}
+
 export function ratingLabel(label: string): boolean {
   return label === "informational" || /^(?:impact|likelihood):/.test(label);
 }

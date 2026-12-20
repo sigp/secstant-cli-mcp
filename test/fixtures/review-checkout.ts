@@ -144,6 +144,7 @@ export interface Captured {
 export interface GithubOptions {
   labels?: (issue: number) => string[];
   comments?: (issue: number) => string[];
+  extraIssues?: () => { number: number; title: string; body: string }[];
 }
 
 export function githubAndService(serviceUrl: string, service: (url: URL, init: RequestInit | undefined) => Response | Promise<Response>, github: GithubOptions = {}) {
@@ -164,7 +165,8 @@ export function githubAndService(serviceUrl: string, service: (url: URL, init: R
     const state = url.searchParams.get("state");
     if (issues && (state === "open" || state === "all")) {
       const page = Number(url.searchParams.get("page") ?? "1");
-      const listed = state === "all" ? [...ISSUES, ...CLOSED_ISSUES] : ISSUES;
+      const open = [...ISSUES, ...(github.extraIssues?.() ?? [])];
+      const listed = state === "all" ? [...open, ...CLOSED_ISSUES] : open;
       const items = listed.slice((page - 1) * 5, page * 5).map((issue) => ({
         ...issue,
         labels: (github.labels?.(issue.number) ?? ["kind:finding"]).map((name) => ({ name })),

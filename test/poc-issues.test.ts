@@ -643,6 +643,19 @@ describe("posting", () => {
     expect(posts(state)).toEqual([]);
   });
 
+  test("an edited draft is refused once the triage file changes its severity or requirements", async () => {
+    for (const change of [{ severity: "critical" }, { requirements: ["A non-default flag"] }]) {
+      const { triagePath, deps, state, report } = await drafted([rated({})], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
+      const file = draftOf(report, "issue-1").files[0];
+      writeFileSync(file, `${readFileSync(file, "utf-8")}\nEdited by the researcher.\n`);
+      const triage = readTriage(triagePath);
+      Object.assign(triage.findings[0], change);
+      writeTriage(triagePath, triage);
+      await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: listDrafts(triagePath)[0].sha256 }], deps)).rejects.toThrow(`issue-1: the draft has the ${Object.keys(change)[0]}`);
+      expect(posts(state)).toEqual([]);
+    }
+  });
+
   test("the post dialog shows no control characters from a draft", async () => {
     const { triagePath, report } = await drafted([scanFinding()], [{ key: "scan-7", status: "confirmed", kind: "scan_finding" }]);
     const draft = draftOf(report, "scan-7");

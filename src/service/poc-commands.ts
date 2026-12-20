@@ -13,8 +13,11 @@ import {
   coveredFindings,
   disagreeingFindings,
   majorityFindings,
+  allStarted,
   pinCommits,
   refreshExisting,
+  resendPending,
+  type SubmittedJob,
   resolveDisagreement,
   type DisagreementChoice,
   fetchJobFiles,
@@ -33,7 +36,7 @@ import {
   type Gathered,
   type PocDeps,
 } from "./poc";
-import { batchStarted, readTriage, writeTriage } from "./poc-triage";
+import { readTriage, writeTriage } from "./poc-triage";
 
 const SHOW_POLL_MS = 15_000;
 
@@ -285,7 +288,6 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       const triagePath = findTriagePath(process.cwd(), input.string("triage"));
       if (input.has("issues") || input.has("label")) {
         const triage = readTriage(triagePath);
-        if (batchStarted(triage)) throw new ToolError("batch_started", "the batch has started jobs, its inputs cannot change");
         const numbers = input.list("issues").map((value) => {
           if (!/^\d+$/.test(value)) throw new UsageError(`--issues takes issue numbers, got "${value}"`);
           return Number(value);
@@ -297,12 +299,13 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       const load = () => context.busy("Reading the candidates", () => gather(triagePath, deps(context), { includeCovered }));
       let gathered = await load();
       const refreshed = refreshExisting(gathered);
-      for (const note of refreshed.notes) context.info(note);
-      const added = seedFindings(gathered);
+      const changes = [...refreshed.notes];
+      const added = seedFindings(gathered, changes);
+      for (const note of changes) context.info(note);
       if (added > 0 || refreshed.changed.length > 0) writeTriage(triagePath, gathered.triage);
       if (refreshed.changed.length > 0) gathered = await load();
       const rows = candidateRows(gathered.candidates, gathered);
-      context.output({ triage_path: triagePath, added_to_triage: added, candidates: rows }, () =>
+      context.output({ triage_path: triagePath, added_to_triage: added, selection_changes: changes, candidates: rows }, () =>
         [
           `${summaryLine(rows)}. ${added} added to ${triagePath}.`,
           renderTable(rows, [
@@ -333,12 +336,18 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       const triagePath = resolve(input.positional(0, "triage file"));
       const includeCovered = input.flag("include-covered");
       const gathered = await context.busy("Checking the triage file", () => gather(triagePath, deps(context), { includeCovered }));
+      const refreshed = refreshExisting(gathered);
       const minSeverity = minimumSeverity(input.string("min-severity"), gathered.triage);
       const problems = triageProblems(gathered, { minSeverity });
       const all = [...problems.blocking, ...problems.selection];
       const selected = selectedFindings(gathered);
-      context.output({ triage_path: triagePath, ok: all.length === 0, problems: all, selected: selected.map(({ finding }) => finding.finding_key) }, () =>
-        all.length === 0 ? `No problems. ${selected.length} finding${selected.length === 1 ? "" : "s"} selected.` : [`${all.length} problem${all.length === 1 ? "" : "s"}:`, ...all.map((problem) => `- ${problem}`)].join("\n"),
+      const changes = refreshed.changed.length > 0 ? [`existing_poc changed for ${refreshed.changed.join(", ")}, poc findings or poc start records it`] : [];
+      context.output({ triage_path: triagePath, ok: all.length === 0, problems: all, selection_changes: refreshed.notes, changes, selected: selected.map(({ finding }) => finding.finding_key) }, () =>
+        [
+          ...changes,
+          ...refreshed.notes,
+          all.length === 0 ? `No problems. ${selected.length} finding${selected.length === 1 ? "" : "s"} selected.` : [`${all.length} problem${all.length === 1 ? "" : "s"}:`, ...all.map((problem) => `- ${problem}`)].join("\n"),
+        ].join("\n"),
       );
       return all.length === 0 ? 0 : 1;
     },
@@ -367,6 +376,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     async run(context, input) {
       const triagePath = findTriagePath(process.cwd(), input.string("triage"));
       const includeCovered = input.flag("include-covered");
+      const resent = await context.busy("Resending the PoC job requests whose answer was lost", () => resendPending(triagePath, { targetToken: targetToken(input), fetch }, () => context.service()));
       pinCommits(triagePath, commitOptions(input));
       const load = () => context.busy("Checking the triage file", () => gather(triagePath, deps(context), { includeCovered }));
       let gathered = await load();
@@ -375,6 +385,24 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       if (refreshed.changed.length > 0) {
         writeTriage(triagePath, gathered.triage);
         gathered = await load();
+      }
+      const show = (results: SubmittedJob[]) =>
+        context.output({ triage_path: triagePath, jobs: results, selection_changes: refreshed.notes }, () =>
+          [
+            renderTable(results, [
+              { header: "codebase", value: (row) => row.codebase },
+              { header: "poc job", value: (row) => row.poc_job_id },
+              { header: "findings", value: (row) => row.finding_count },
+              { header: "instances", value: (row) => row.instances },
+              { header: "note", value: (row) => (!row.submitted ? "started earlier" : row.replayed ? "already existed" : "") },
+            ]),
+            "",
+            ...results.map((row) => `Follow it with: secstant poc show ${row.poc_job_id} --wait`),
+          ].join("\n"),
+        );
+      if (allStarted(gathered)) {
+        if (resent.length > 0) return show(resent);
+        throw new ToolError("batch_started", `the batch has started its jobs: ${gathered.triage.jobs.map((job) => `${job.codebase} ${job.poc_job_id}`).join(", ")}`);
       }
       if (await settleDecisions(gathered, { yes: input.flag("yes"), ask: interactive(context) ? (question) => ask(context, question) : null, print: (text) => context.print(text) })) {
         writeTriage(triagePath, gathered.triage);
@@ -388,9 +416,6 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       let problems = triageProblems(gathered, { minSeverity });
       if (problems.blocking.length > 0) {
         throw new ToolError("triage_incomplete", `the triage file is not ready, nothing was started:\n- ${problems.blocking.join("\n- ")}`, null, { problems: problems.blocking });
-      }
-      if (gathered.triage.jobs.length > 0 && gathered.triage.jobs.every((job) => job.poc_job_id)) {
-        throw new ToolError("batch_started", `the batch has started its jobs: ${gathered.triage.jobs.map((job) => `${job.codebase} ${job.poc_job_id}`).join(", ")}`);
       }
       if (input.flag("yes")) {
         gathered.triage.selection = { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true };
@@ -408,19 +433,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       if (planned.length === 0) throw new ToolError("nothing_selected", "no finding is selected, nothing was started");
       const service = await context.service();
       const results = await context.busy("Submitting the PoC jobs", () => submitJobs(triagePath, planned, service));
-      context.output({ triage_path: triagePath, jobs: results }, () =>
-        [
-          renderTable(results, [
-            { header: "codebase", value: (row) => row.codebase },
-            { header: "poc job", value: (row) => row.poc_job_id },
-            { header: "findings", value: (row) => row.finding_count },
-            { header: "instances", value: (row) => row.instances },
-            { header: "note", value: (row) => (!row.submitted ? "started earlier" : row.replayed ? "already existed" : "") },
-          ]),
-          "",
-          ...results.map((row) => `Follow it with: secstant poc show ${row.poc_job_id} --wait`),
-        ].join("\n"),
-      );
+      show(results);
     },
   },
   {

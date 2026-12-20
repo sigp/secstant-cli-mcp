@@ -23,8 +23,10 @@ import {
   inspectCodebases,
   labelDisagreement,
   minimumSeverity,
+  allStarted,
   planJobs,
   refreshExisting,
+  resendPending,
   seedFindings,
   selectedFindings,
   submitJobs,
@@ -44,7 +46,7 @@ import {
   TRUST_BOUNDARIES,
   TRUST_BOUNDARY_SOURCES,
   VALIDITIES,
-  batchStarted,
+  heldCodebases,
   isRated,
   readTriage,
   writeTriage,
@@ -408,7 +410,9 @@ function triageReport(triagePath: string, triage: TriageFile, recorded: number) 
 
 function selectionList(gathered: Gathered) {
   const commits = new Map(gathered.triage.codebases.map((codebase) => [codebase.key, codebase.commit_sha]));
+  const held = heldCodebases(gathered.triage);
   return selectedFindings(gathered)
+    .filter(({ finding }) => !held.has(finding.codebase!))
     .map(({ finding, candidate }) => ({
       finding_key: finding.finding_key,
       codebase: finding.codebase!,
@@ -622,14 +626,14 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
           const triagePath = absolutePath(args.triage_path, "triage_path");
           if (args.issues !== undefined || args.labels !== undefined) {
             const triage = readTriage(triagePath);
-            if (batchStarted(triage)) throw new ToolError("batch_started", "the batch has started jobs, its inputs cannot change");
             triage.inputs.issues = { state: "open", numbers: args.issues && args.issues.length > 0 ? args.issues : null, labels: args.labels ?? [] };
             writeTriage(triagePath, triage);
           }
           const options = { includeCovered: args.include_covered === true };
           let gathered = await gather(triagePath, deps(context), options);
           const refreshed = refreshExisting(gathered);
-          const added = seedFindings(gathered);
+          const changes = [...refreshed.notes];
+          const added = seedFindings(gathered, changes);
           if (added > 0 || refreshed.changed.length > 0) writeTriage(triagePath, gathered.triage);
           if (refreshed.changed.length > 0) gathered = await gather(triagePath, deps(context), options);
           const recorded = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
@@ -660,8 +664,8 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             next_offset: more > 0 ? offset + shown.length : null,
             ...(full.length > 0 ? { full } : {}),
             ...(reviewIssues ? { review_issues: reviewIssues } : {}),
-            ...(refreshed.notes.length > 0 ? { selection_changes: refreshed.notes } : {}),
-            next: `${refreshNext(refreshed.notes)}${more > 0 ? `${more} more candidates: call again with offset ${offset + shown.length}. ` : ""}${findingsNext(gathered, rows, scanFindings)}`,
+            ...(changes.length > 0 ? { selection_changes: changes } : {}),
+            next: `${refreshNext(changes)}${more > 0 ? `${more} more candidates: call again with offset ${offset + shown.length}. ` : ""}${findingsNext(gathered, rows, scanFindings)}`,
           };
         }),
     ),
@@ -684,13 +688,17 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
         session.run(async () => {
           const triagePath = absolutePath(args.triage_path, "triage_path");
           const triage = readTriage(triagePath);
-          const started = batchStarted(triage);
-          if (started) {
-            const changed = args.findings.flatMap((entry) => Object.keys(entry).filter((field) => field !== "finding_key" && field !== "overlaps").map((field) => `${entry.finding_key}.${field}`));
-            if (changed.length > 0) throw new ToolError("batch_started", `the batch has started jobs, only overlap decisions can change, not ${changed.join(", ")}`);
-          }
+          const held = heldCodebases(triage);
+          const frozen = (entry: (typeof args.findings)[number]) => {
+            const recorded = triage.findings.find((finding) => finding.finding_key === entry.finding_key);
+            return [recorded?.codebase, entry.codebase].some((codebase) => typeof codebase === "string" && held.has(codebase));
+          };
+          const changed = args.findings
+            .filter(frozen)
+            .flatMap((entry) => Object.keys(entry).filter((field) => field !== "finding_key" && field !== "overlaps").map((field) => `${entry.finding_key}.${field}`));
+          if (changed.length > 0) throw new ToolError("batch_started", `a PoC job request of their codebase is sent, only overlap decisions can change, not ${changed.join(", ")}`);
           for (const entry of args.findings) applyEntry(triage, entry);
-          if (!started) triage.selection.list_confirmed_by_user = false;
+          if (args.findings.some((entry) => !frozen(entry))) triage.selection.list_confirmed_by_user = false;
           writeTriage(triagePath, triage);
           return triageReport(triagePath, triage, args.findings.length);
         }),
@@ -718,6 +726,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       (args, { signal, requestId }) =>
         session.run(async (context) => {
           const triagePath = absolutePath(args.triage_path, "triage_path");
+          const resent = await resendPending(triagePath, { targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch }, () => context.service());
           const load = () => gather(triagePath, deps(context), { includeCovered: false });
           let gathered = await load();
           const refreshed = refreshExisting(gathered);
@@ -727,11 +736,13 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
           }
           const result: { next: string } & Record<string, unknown> = await (async () => {
             const minSeverity = minimumSeverity(args.min_severity, gathered.triage);
-            if (gathered.triage.jobs.length > 0 && gathered.triage.jobs.every((job) => job.poc_job_id)) {
-              const ids = gathered.triage.jobs.map((job) => job.poc_job_id!);
-              return { status: "already_started", jobs: gathered.triage.jobs, wait_id: pocWaitId(ids), next: `The batch has started its jobs. Call secstant_wait with wait_id ${pocWaitId(ids)}.` };
+            if (allStarted(gathered)) {
+              const ids = gathered.triage.jobs.flatMap((job) => (job.poc_job_id ? [job.poc_job_id] : []));
+              const sent = resent.length > 0 ? `The PoC job requests whose answer was lost reached the service: ${resent.map((job) => `${job.codebase} as ${job.poc_job_id}`).join(", ")}. ` : "";
+              return { status: "already_started", jobs: gathered.triage.jobs.map(({ codebase, poc_job_id }) => ({ codebase, poc_job_id })), wait_id: pocWaitId(ids), next: `${sent}The batch has started its jobs. Call secstant_wait with wait_id ${pocWaitId(ids)}.` };
             }
-            const covered = coveredFindings(gathered);
+            const held = heldCodebases(gathered.triage);
+            const covered = coveredFindings(gathered).filter((candidate) => !(candidate.codebase && held.has(candidate.codebase)));
             if (args.regenerate !== undefined) {
               const chosen = new Set(args.regenerate);
               for (const key of chosen) {

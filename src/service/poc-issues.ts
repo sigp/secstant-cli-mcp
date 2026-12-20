@@ -6,7 +6,7 @@ import { SecstantApiError } from "../kernel/http";
 import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type StaffScanFindings } from "./api";
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
-import { FINDING_KEY, githubPages, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
+import { FINDING_KEY, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
 import { readTriage, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
 
@@ -28,7 +28,6 @@ const INTERNAL_ID = /\b(?:(?:issue|scan)-\d+|fnd_\d+|(?:scan|poc)_[0-9a-f]{8}(?:
 const COMMAND_FENCES = new Set(["diff", "patch", "sh", "bash", "shell", "console", "zsh", "fish", "powershell", "ps1", "cmd", "bat"]);
 const PLACEHOLDER = /^(?:address the behaviou?r described above\b.*|(?:tbd|todo|placeholder|none|n\/a|fix (?:this|the) (?:issue|bug))\.?|\[.*\])$/is;
 const FENCE_LANGUAGES: Record<string, string> = { ".rs": "rust", ".toml": "toml", ".go": "go", ".sol": "solidity", ".py": "python", ".ts": "typescript" };
-const LEVEL_WORDS: Record<string, string> = { high: "high", med: "medium", medium: "medium", low: "low", informational: "informational" };
 
 export type DraftKind = "comment" | "new_issue";
 export type DraftStatus = "ready" | "too_large" | "already_posted" | "posted";
@@ -60,6 +59,8 @@ export interface DraftManifest {
   rendered_sha256: string;
   too_large: TooLarge[];
   rating: { impact: string; likelihood: string } | null;
+  severity?: string | null;
+  requirements?: string[];
   problems: string[];
 }
 
@@ -637,10 +638,6 @@ function descriptionParagraphs(lines: readonly string[]): string[] {
   return paragraphs;
 }
 
-function levelWord(value: string): string {
-  return LEVEL_WORDS[value.toLowerCase()] ?? value.toLowerCase();
-}
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -1048,6 +1045,8 @@ function render(planned: Planned, triage: TriageFile, checkout: Checkout, templa
     rendered_sha256: "",
     too_large: split.tooLarge,
     rating: { impact: rating.impact, likelihood: rating.likelihood },
+    severity: finding.severity,
+    requirements: [...(finding.requirements ?? [])],
     problems: [],
   };
   const content: DraftContent = { manifest, body, comments: split.comments };
@@ -1198,6 +1197,13 @@ function staleProblems(entry: Planned, content: DraftContent, rendered: DraftCon
   if (manifest.rating?.impact !== rating.impact || manifest.rating?.likelihood !== rating.likelihood) {
     problems.push(`the draft rates impact ${String(manifest.rating?.impact)} and likelihood ${String(manifest.rating?.likelihood)}, the triage file rates impact ${rating.impact} and likelihood ${rating.likelihood}`);
   }
+  if (manifest.severity !== entry.finding.severity) {
+    problems.push(`the draft has the severity ${String(manifest.severity)}, the triage file has ${String(entry.finding.severity)}`);
+  }
+  const requirements = entry.finding.requirements ?? [];
+  if (JSON.stringify(manifest.requirements) !== JSON.stringify(requirements)) {
+    problems.push(`the draft has the requirements ${(manifest.requirements ?? []).join("; ") || "none"}, the triage file has ${requirements.join("; ") || "none"}`);
+  }
   if (problems.length === 0 && draftHash(content) === manifest.rendered_sha256 && rendered.manifest.rendered_sha256 !== manifest.rendered_sha256) {
     problems.push("the draft no longer matches the job results and the triage file, run poc issues draft again");
   }
@@ -1255,6 +1261,8 @@ export async function draftIssues(triagePath: string, deps: PocIssueDeps, option
     if (keptEdits) {
       content = existing!;
       content.manifest.rating = { impact: entry.finding.impact ?? "", likelihood: entry.finding.likelihood ?? "" };
+      content.manifest.severity = entry.finding.severity;
+      content.manifest.requirements = [...(entry.finding.requirements ?? [])];
     } else {
       content = rendered.content;
       writeContent(directory, content);

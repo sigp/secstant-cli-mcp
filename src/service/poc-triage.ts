@@ -95,10 +95,14 @@ export function readTriage(path: string): TriageFile {
   return parsed as TriageFile;
 }
 
-export function pendingConflicts(triage: TriageFile): string[] {
-  const conflicts: string[] = [];
+export function heldCodebases(triage: Pick<TriageFile, "jobs">): Set<string> {
+  return new Set(triage.jobs.map((job) => job.codebase));
+}
+
+export function requestConflicts(triage: TriageFile): { pending: boolean; text: string }[] {
+  const conflicts: { pending: boolean; text: string }[] = [];
   for (const job of triage.jobs) {
-    if (job.poc_job_id || !job.request) continue;
+    if (!job.request) continue;
     const sent = new Map(job.request.findings.map((finding) => [finding.finding_key, finding]));
     const selected = triage.findings.filter((finding) => finding.selected && finding.codebase === job.codebase);
     const commit = triage.codebases.find((codebase) => codebase.key === job.codebase)?.commit_sha;
@@ -109,14 +113,23 @@ export function pendingConflicts(triage: TriageFile): string[] {
       if (!request || JSON.stringify(triageOf(finding)) !== JSON.stringify(request.triage)) keys.add(finding.finding_key);
     }
     for (const key of sent.keys()) if (!selected.some((finding) => finding.finding_key === key)) keys.add(key);
-    if (keys.size > 0) conflicts.push(`${[...keys].sort().join(", ")}: the PoC job request of ${job.codebase} is not confirmed yet, run poc start to finish the submit`);
+    if (keys.size === 0) continue;
+    const listed = [...keys].sort().join(", ");
+    conflicts.push(
+      job.poc_job_id
+        ? { pending: false, text: `${listed}: the request of ${job.codebase} is in PoC job ${job.poc_job_id} and cannot change` }
+        : { pending: true, text: `${listed}: the PoC job request of ${job.codebase} is not confirmed yet, run poc start to finish the submit` },
+    );
   }
   return conflicts;
 }
 
 export function writeTriage(path: string, triage: TriageFile): void {
-  const conflicts = pendingConflicts(triage);
-  if (conflicts.length > 0) throw new ToolError("submit_pending", `the triage file was not changed:\n- ${conflicts.join("\n- ")}`, null, { problems: conflicts });
+  const conflicts = requestConflicts(triage);
+  if (conflicts.length > 0) {
+    const problems = conflicts.map((conflict) => conflict.text);
+    throw new ToolError(conflicts.some((conflict) => conflict.pending) ? "submit_pending" : "batch_started", `the triage file was not changed:\n- ${problems.join("\n- ")}`, null, { problems });
+  }
   mkdirSync(dirname(path), { recursive: true });
   const partial = `${path}.${process.pid}.tmp`;
   writeFileSync(partial, `${JSON.stringify(triage, null, 2)}\n`);
@@ -243,10 +256,6 @@ export function ratingProblems(finding: TriageFinding): string[] {
     problems.push(`${key}: rating_source is labels but the issue has no label_rating, use triage or user`);
   }
   return problems;
-}
-
-export function batchStarted(triage: Pick<TriageFile, "jobs">): boolean {
-  return triage.jobs.some((job) => job.poc_job_id);
 }
 
 export function isRated(finding: TriageFinding): boolean {
