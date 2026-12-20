@@ -123,17 +123,15 @@ interface World {
   jobReads: string[];
   jobStatus: Map<string, string[]>;
   scan: typeof SCAN;
-  capacity: { live: number; requested: number; limit: number } | null;
 }
 
 function harness() {
-  const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN), capacity: null };
+  const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN) };
   let next = 1;
   const stub = githubAndService(SERVICE, (url, init) => {
     if (url.pathname === "/portal/v1/staff/poc-jobs" && init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as PocJobRequest;
       world.posted.push({ body, key: new Headers(init.headers).get("Idempotency-Key") });
-      if (world.capacity) return Response.json({ error: { code: "poc_capacity", message: "capacity", details: world.capacity } }, { status: 409 });
       return Response.json({ id: `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 2, replayed: false }, { status: 202 });
     }
     if (url.pathname === "/portal/v1/staff/scans/scan_1/findings") return Response.json(world.scan);
@@ -705,24 +703,6 @@ describe("1.5 prompts, steps 4 and 5", () => {
 });
 
 describe("1.5 prompts, step 6, and the results", () => {
-  test("row 6: a job past the live PoC instance limit stays pending with the numbers, and the next start sends it", async () => {
-    const mcp = await connect({ staff: true });
-    const triagePath = await triagedBatch(mcp, ["issue-1"]);
-    const listed = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
-    mcp.world.capacity = { live: 4, requested: 3, limit: 6 };
-    const refused = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: listed.body.list_sha256, dialog_not_shown: true });
-    expect(refused.isError).toBe(true);
-    expect(refused.body.code).toBe("poc_capacity");
-    expect(refused.body.capacity).toEqual({ live: 4, requested: 3, limit: 6 });
-    expect(refused.body.message).toContain("The service has 4 live PoC instances, this job needs 3 and the limit is 6, so no job was started");
-    expect(refused.body.message).toContain("run poc start again later");
-    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", null]]);
-    mcp.world.capacity = null;
-    const resent = await mcp.call("secstant_poc_start", { triage_path: triagePath });
-    expect(resent.body.status).toBe("already_started");
-    expect(mcp.world.posted[1].key).toBe(mcp.world.posted[0].key);
-  });
-
   test("row 6: an error after a resend, even while the triage file is read, names the resent job", async () => {
     const mcp = await connect({ staff: true });
     const triagePath = await triagedBatch(mcp, ["issue-1"]);

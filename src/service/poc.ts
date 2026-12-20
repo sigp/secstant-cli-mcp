@@ -865,10 +865,6 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
         notes.push(
           `the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it. Check secstant poc list --repository ${repositoryName(job.request)} before you start the codebase again, or give it up with secstant poc start --abandon ${job.codebase}`,
         );
-      } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "poc_capacity") {
-        const details = capacityDetails(error);
-        fields.capacity = details;
-        notes.push(`the request of ${job.codebase} stays pending under the idempotency key ${job.idempotency_key}, run poc start again later to send it`);
       } else {
         const status = error instanceof SecstantApiError ? `got status ${error.status}` : "failed";
         notes.push(
@@ -896,12 +892,6 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     });
   }
   return results;
-}
-
-function capacityDetails(error: SecstantApiError): { live: unknown; requested: unknown; limit: unknown } {
-  const body = (error.body ?? {}) as { error?: { details?: Record<string, unknown> }; details?: Record<string, unknown> };
-  const details = body.error?.details ?? body.details ?? {};
-  return { live: details.live ?? null, requested: details.requested ?? null, limit: details.limit ?? null };
 }
 
 function repositoryName(request: PocJobRequest): string {

@@ -42,7 +42,7 @@ afterAll(() => {
 const REFUSALS: Record<number, string> = { 400: "invalid_request", 404: "not_found", 409: "idempotency_conflict", 413: "payload_too_large", 503: "portal_unavailable" };
 
 function harness(github: GithubOptions = {}, refuse: number | null = null) {
-  const control: { refuse: number | null; refuseCodebase: string | null; capacity: { live: number; requested: number; limit: number } | null } = { refuse, refuseCodebase: null, capacity: null };
+  const control: { refuse: number | null; refuseCodebase: string | null } = { refuse, refuseCodebase: null };
   const posted: { body: PocJobRequest; key: string | null }[] = [];
   let next = 1;
   const stub = githubAndService(
@@ -52,7 +52,6 @@ function harness(github: GithubOptions = {}, refuse: number | null = null) {
         const key = new Headers(init.headers).get("Idempotency-Key");
         const body = JSON.parse(String(init.body)) as PocJobRequest;
         posted.push({ body, key });
-        if (control.capacity) return Response.json({ error: { code: "poc_capacity", message: "capacity", details: control.capacity } }, { status: 409 });
         if (control.refuse !== null && (control.refuseCodebase === null || control.refuseCodebase === body.target.label)) return Response.json({ error: { code: REFUSALS[control.refuse], message: "refused" } }, { status: control.refuse });
         return Response.json({ id: `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 1, replayed: false }, { status: 202 });
       }
@@ -1095,33 +1094,6 @@ describe("poc commands", () => {
       },
       { comments: (issue) => (marked && issue === 1 ? [`<!-- secstant-poc issue-1 ${"b".repeat(64)} -->\n## Verdict`] : []) },
     );
-  });
-
-  test("a job past the live PoC instance limit stays pending, names the numbers, starts nothing else and goes later", async () => {
-    await withStubs(async ({ posted, control }) => {
-      const triagePath = await triaged("commands-capacity", ["issue-1", "issue-9"]);
-      control.capacity = { live: 9, requested: 2, limit: 10 };
-      let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
-      try {
-        await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
-      } catch (error) {
-        failure = error as typeof failure;
-      }
-      const pending = readTriage(triagePath).jobs;
-      expect(failure!.code).toBe("poc_capacity");
-      expect(failure!.message).toStartWith("The service has 9 live PoC instances, this job needs 2 and the limit is 10, so no job was started");
-      expect(failure!.message).toContain(`the request of alpha stays pending under the idempotency key ${pending[0].idempotency_key}, run poc start again later to send it`);
-      expect(failure!.message).not.toContain("different request");
-      expect(failure!.message).not.toContain("another request");
-      expect(failure!.fields.capacity).toEqual({ live: 9, requested: 2, limit: 10 });
-      expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha"]);
-      expect(pending.map((job) => [job.codebase, job.poc_job_id, job.request.findings.map((finding) => finding.finding_key)])).toEqual([["alpha", null, ["issue-1"]]]);
-      control.capacity = null;
-      await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
-      expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha", "alpha", "beta"]);
-      expect(posted[1].key).toBe(posted[0].key);
-      expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"], ["beta", "poc_2"]]);
-    });
   });
 
   test("a commit change on a codebase with a pending request is refused before anything is resent", async () => {
