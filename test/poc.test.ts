@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { readSignIn, writeCredentials } from "../src/service/credentials";
-import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, gather, includeCovered, planJobs, resolveDisagreement, seedFindings, submitJobs, triageProblems, writeContext, type PocDeps } from "../src/service/poc";
+import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, gather, includeCovered, planJobs, resendPending, resolveDisagreement, seedFindings, submitJobs, triageProblems, writeContext, type PocDeps } from "../src/service/poc";
 import { githubRepositoryOf } from "../src/service/review-repo";
 import { issueReferences, mapIssue, parseIssueBody, scanCandidate } from "../src/service/poc-sources";
 import { fetchJobFiles } from "../src/service/poc";
@@ -572,12 +572,31 @@ describe("poc start", () => {
     expect(blocking).toEqual(["issue-1: label_rating is null but the issue has the rating labels impact:high, likelihood:high, record label_rating from them"]);
   });
 
+  test("label checks match case, skip a malformed label_rating, run on selected issues only and name an unknown level", async () => {
+    const labels: Record<number, string[]> = { 1: ["Impact:High", "Likelihood:High"], 2: ["impact:high", "likelihood:high"], 9: ["impact:urgent"], 7: ["impact:urgent"] };
+    const tools = harness({ labels: (issue) => labels[issue] ?? ["kind:finding"] });
+    const triagePath = await newBatch(tools.deps, join(fixture.root, "label-checks"));
+    const gathered = await gather(triagePath, tools.deps, { includeCovered: false });
+    seedFindings(gathered);
+    ready(gathered.triage, ["issue-1", "issue-2", "issue-9"]);
+    const byKey = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
+    Object.assign(byKey.get("issue-1")!, { label_rating: null, rating_source: "triage" });
+    byKey.get("issue-2")!.label_rating = { impact: "high", severity: "high" } as never;
+    rate(byKey.get("issue-9")!, { label_rating: null, rating_source: "triage" });
+    writeTriage(triagePath, gathered.triage);
+    const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium" });
+    expect(blocking).toContain("issue-1: label_rating is null but the issue has the rating labels Impact:High, Likelihood:High, record label_rating from them");
+    expect(blocking.filter((problem) => problem.startsWith("issue-2:"))).toEqual(["issue-2: label_rating is not a rating of impact, likelihood and severity"]);
+    expect(blocking).toContain("issue-9: the label impact:urgent names no level of high, medium, low or informational, leave the issue out of the batch with --issues");
+    expect(blocking.some((problem) => problem.startsWith("issue-7:"))).toBe(false);
+  });
+
   test("a label_rating that contradicts the issue's rating labels blocks start", async () => {
     const tools = harness({ labels: (issue) => (issue === 1 ? ["impact:high", "likelihood:med"] : issue === 9 ? ["informational"] : ["kind:finding"]) });
     const triagePath = await newBatch(tools.deps, join(fixture.root, "contradicting-labels"));
     const gathered = await gather(triagePath, tools.deps, { includeCovered: false });
     seedFindings(gathered);
-    ready(gathered.triage, ["issue-1"]);
+    ready(gathered.triage, ["issue-1", "issue-9"]);
     const byKey = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
     rate(byKey.get("issue-1")!, { label_rating: { impact: "low", likelihood: "medium", severity: "low" }, impact: "low", severity: "low", rating_source: "labels" });
     rate(byKey.get("issue-9")!, { label_rating: { impact: "low", likelihood: "low", severity: "low" }, impact: "low", likelihood: "low", severity: "low", rating_source: "labels" });
@@ -600,7 +619,7 @@ describe("poc start", () => {
       writeTriage(triagePath, gathered.triage);
       const checked = await gather(triagePath, tools.deps, { includeCovered: false });
       const planned = await planJobs(triagePath, checked, { minSeverity: "medium", targetToken: null, fetch: tools.deps.fetch });
-      await expect(submitJobs(triagePath, planned, tools.client)).rejects.toThrow("refused");
+      await expect(submitJobs(triagePath, planned, tools.client)).rejects.toThrow(status === 409 ? "or give it up with secstant poc start --abandon alpha" : "refused");
       const jobs = readTriage(triagePath).jobs;
       if (status === 400) expect(jobs).toEqual([]);
       else expect(jobs.map((job) => [job.codebase, job.poc_job_id, job.idempotency_key, job.request])).toEqual([["alpha", null, tools.posted[0].key!, tools.posted[0].body]]);
@@ -618,7 +637,7 @@ describe("poc start", () => {
     const plan = async () => planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: tools.deps.fetch });
     await expect(submitJobs(triagePath, await plan(), tools.client)).rejects.toThrow("refused");
     const pending = readTriage(triagePath).jobs;
-    expect(pending.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", null], ["beta", null]]);
+    expect(pending.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", null]]);
     const first = tools.posted[0];
     expect(pending[0].request).toEqual(first.body);
     expect(JSON.stringify(pending)).not.toContain(TARGET_TOKEN);
@@ -640,7 +659,7 @@ describe("poc start", () => {
     expect(results.map((result) => result.codebase)).toEqual(["alpha", "beta"]);
     const resent = tools.posted.slice(-2);
     expect(resent[0]).toEqual(first);
-    expect(resent[1].key).toBe(pending[1].idempotency_key);
+    expect(resent[1].key).toBe(readTriage(triagePath).jobs[1].idempotency_key);
     expect(resent[1].body.target.access.token).toBe(TARGET_TOKEN);
     const done = readTriage(triagePath).jobs;
     expect(done.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"], ["beta", "poc_2"]]);
@@ -649,6 +668,29 @@ describe("poc start", () => {
     later.findings.find((finding) => finding.finding_key === "issue-1")!.impact = "medium";
     later.findings.find((finding) => finding.finding_key === "issue-2")!.selected = true;
     expect(() => writeTriage(triagePath, later)).toThrow("issue-1, issue-2: the request of alpha is in PoC job poc_1 and cannot change");
+  });
+
+  test("a resend that starts one pending request and fails on the next names the started job", async () => {
+    const tools = harness();
+    const triagePath = await newBatch(tools.deps, join(fixture.root, "partial-resend"));
+    const gathered = await gather(triagePath, tools.deps, { includeCovered: false });
+    seedFindings(gathered);
+    ready(gathered.triage, ["issue-1", "issue-9"]);
+    writeTriage(triagePath, gathered.triage);
+    const planned = await planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: tools.deps.fetch });
+    const triage = readTriage(triagePath);
+    triage.jobs = planned.map((job) => ({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request: { ...job.request, target: { ...job.request.target, access: { token: null } } } }));
+    writeTriage(triagePath, triage);
+    tools.control.refuse = 503;
+    tools.control.refuseCodebase = "beta";
+    let fields: Record<string, unknown> = {};
+    try {
+      await resendPending(triagePath, { targetToken: TARGET_TOKEN, fetch: tools.deps.fetch }, async () => tools.client);
+    } catch (error) {
+      expect((error as Error).message).toContain("already started: alpha as poc_1");
+      fields = (error as { fields: Record<string, unknown> }).fields;
+    }
+    expect(fields.started).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
   });
 
   test("keeping the labels of an issue the triage found invalid makes it valid", () => {
@@ -901,12 +943,188 @@ describe("poc commands", () => {
     return triagePath;
   }
 
+  test("each job entry is written just before its own request, so a refusal leaves none for a codebase never sent", async () => {
+    await withStubs(
+      async ({ posted }) => {
+        const triagePath = await triaged("commands-entry-per-request", ["issue-1", "issue-9"]);
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        expect(posted.map((entry) => entry.body.target.label)).toEqual(["alpha"]);
+        expect(readTriage(triagePath).jobs.map((job) => job.codebase)).toEqual(["alpha"]);
+      },
+      {},
+      503,
+    );
+  });
+
+  test("a resend that starts a job is reported on every later exit", async () => {
+    await withStubs(
+      async ({ posted, control }) => {
+        const triagePath = await triaged("commands-resent-then-gate", ["issue-1"]);
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        const triage = readTriage(triagePath);
+        Object.assign(triage.findings.find((finding) => finding.finding_key === "issue-9")!, { selected: true, validity: null });
+        writeTriage(triagePath, triage);
+        control.refuse = null;
+        infos.length = 0;
+        let message = "";
+        try {
+          await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        } catch (error) {
+          message = (error as Error).message;
+          expect((error as { fields: Record<string, unknown> }).fields.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
+        }
+        expect(message).toContain("issue-9: validity is not one of");
+        expect(message).not.toContain("nothing was started");
+        expect(message).toContain("the PoC job request of alpha was resent and started as poc_1");
+        expect(infos).toContain("The PoC job request of alpha was resent and started as poc_1.");
+        expect(posted).toHaveLength(2);
+      },
+      {},
+      503,
+    );
+  });
+
+  test("a label difference or a service error after a resend names the resent job", async () => {
+    await withStubs(
+      async ({ posted, control }) => {
+        const triagePath = await triaged("commands-resent-then-labels", ["issue-1", "issue-9"]);
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        const triage = readTriage(triagePath);
+        Object.assign(triage.findings.find((finding) => finding.finding_key === "issue-9")!, { validity: "invalid", rating_source: "triage" });
+        writeTriage(triagePath, triage);
+        control.refuse = null;
+        let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
+        try {
+          await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        } catch (error) {
+          failure = error as typeof failure;
+        }
+        expect(failure!.code).toBe("label_disagreement");
+        expect(failure!.message).toStartWith("no other job was started, the triage differs from the labels for issue-9");
+        expect(failure!.message).toContain("the PoC job request of alpha was resent and started as poc_1");
+        expect(failure!.fields.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
+        expect(posted).toHaveLength(2);
+      },
+      {},
+      503,
+    );
+    await withStubs(
+      async ({ control }) => {
+        const triagePath = await triaged("commands-resent-then-refused", ["issue-1", "issue-9"]);
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        control.refuseCodebase = "beta";
+        let failure: { message: string; code: string; fields: Record<string, unknown> } | null = null;
+        try {
+          await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        } catch (error) {
+          failure = error as typeof failure;
+        }
+        expect(failure!.code).toBe("portal_unavailable");
+        expect(failure!.message).toContain("the PoC job request of alpha was resent and started as poc_1");
+        expect(failure!.fields.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
+      },
+      {},
+      503,
+    );
+  });
+
+  test("a commit change on a codebase with a pending request is refused before anything is resent", async () => {
+    await withStubs(
+      async ({ posted, control }) => {
+        const triagePath = await triaged("commands-pending-commit", ["issue-1"]);
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        control.refuse = null;
+        const other = "f".repeat(40);
+        await expect(command("poc start", { triage: triagePath, yes: true, commit: `alpha=${other}` })).rejects.toThrow("its commit cannot change");
+        expect(posted).toHaveLength(1);
+      },
+      {},
+      503,
+    );
+  });
+
+  test("a pending request that keeps failing names its exit, and --abandon removes it only with confirmation and never a started job", async () => {
+    await withStubs(
+      async ({ control }) => {
+        const triagePath = await triaged("commands-abandon", ["issue-1", "issue-9"]);
+        control.refuseCodebase = "alpha";
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        const key = readTriage(triagePath).jobs[0].idempotency_key;
+        let message = "";
+        try {
+          await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        expect(message).toContain(`the request of alpha under the idempotency key ${key} got status 503`);
+        expect(message).toContain("poc start --abandon alpha");
+        await expect(command("poc start", { triage: triagePath, abandon: "alpha" })).rejects.toThrow("--yes");
+        expect(readTriage(triagePath).jobs).toHaveLength(1);
+        infos.length = 0;
+        const abandoned = await command("poc start", { triage: triagePath, abandon: "alpha", yes: true });
+        expect(abandoned.printed).toMatchObject({ abandoned: "alpha", idempotency_key: key });
+        expect(infos.join("\n")).toContain("secstant poc list");
+        expect(readTriage(triagePath).jobs).toEqual([]);
+        control.refuse = null;
+        await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });
+        await expect(command("poc start", { triage: triagePath, abandon: "alpha", yes: true })).rejects.toThrow("has PoC job poc_1");
+      },
+      {},
+      503,
+    );
+  });
+
+  test("narrowing the inputs names each pending request, which poc start resends unchanged", async () => {
+    await withStubs(
+      async () => {
+        const triagePath = await triaged("commands-pending-narrow", ["issue-1"]);
+        await expect(command("poc start", { triage: triagePath, yes: true })).rejects.toThrow("refused");
+        infos.length = 0;
+        const narrowed = await command("poc findings", { triage: triagePath, issues: "9" });
+        const note = "alpha: its PoC job request is pending with issue-1, poc start resends it unchanged whatever the inputs say";
+        expect(infos).toContain(note);
+        expect(narrowed.printed.pending_requests).toEqual([note]);
+      },
+      {},
+      503,
+    );
+  });
+
+  test("a finding the user dropped is not selected again when a PoC comment comes and goes", async () => {
+    const marked = new Set<number>();
+    await withStubs(
+      async () => {
+        const triagePath = await triaged("commands-dropped", ["issue-1"]);
+        marked.add(2);
+        marked.add(1);
+        await command("poc findings", { triage: triagePath });
+        expect(readTriage(triagePath).findings.find((finding) => finding.finding_key === "issue-1")).toMatchObject({ selected: false, deselected_by: "existing_poc" });
+        marked.clear();
+        await command("poc findings", { triage: triagePath });
+        const byKey = new Map(readTriage(triagePath).findings.map((finding) => [finding.finding_key, finding]));
+        expect(byKey.get("issue-1")).toMatchObject({ selected: true, deselected_by: null });
+        expect(byKey.get("issue-2")!.selected).toBe(false);
+      },
+      { comments: (issue) => (marked.has(issue) ? [`<!-- secstant-poc issue-${issue} ${"b".repeat(64)} -->\n## Verdict`] : []) },
+    );
+  });
+
+  test("a job entry with no id and no request is refused", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "secstant-bad-job-"));
+    const triagePath = await newBatch(harness().deps, dir);
+    const triage = JSON.parse(readFileSync(triagePath, "utf-8"));
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: "key-1" }];
+    writeFileSync(triagePath, JSON.stringify(triage));
+    expect(() => readTriage(triagePath)).toThrow("jobs[0] has no poc_job_id and no request");
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test("a codebase the service refused can be started after another codebase started, and inputs can still change", async () => {
     await withStubs(
       async ({ posted, control }) => {
         control.refuseCodebase = "beta";
         const triagePath = await triaged("commands-partial", ["issue-1", "issue-9"]);
-        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("refused");
+        await expect(command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN })).rejects.toThrow("already started: alpha as poc_1");
         expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"]]);
         control.refuse = null;
         const started = await command("poc start", { triage: triagePath, yes: true, token: TARGET_TOKEN });

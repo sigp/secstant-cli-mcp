@@ -14,6 +14,7 @@ import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { ServiceAuth } from "../src/service/auth";
 import { registerServiceTools, ServiceSession } from "../src/service/mcp";
 import { POC_MCP_INSTRUCTIONS } from "../src/service/poc-mcp";
+import { gather, planJobs } from "../src/service/poc";
 import { readTriage, writeTriage, type TriageFinding } from "../src/service/poc-triage";
 import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 
@@ -605,7 +606,7 @@ describe("1.5 prompts, steps 4 and 5", () => {
 
   test("row 5b: a rating that differs from the labels is the user's decision", async () => {
     const mcp = await connect({ staff: true });
-    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
     const differs = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [rate({ finding_key: "issue-1" }, { severity: "medium", impact: "medium", rating_source: "triage" })] });
     expect(differs.body.label_disagreements).toEqual([
       { finding_key: "issue-1", labels: { impact: "high", likelihood: "medium", severity: "high" }, triage: { validity: "valid", impact: "medium", likelihood: "medium", severity: "medium" } },
@@ -698,6 +699,24 @@ describe("1.5 prompts, steps 4 and 5", () => {
 });
 
 describe("1.5 prompts, step 6, and the results", () => {
+  test("row 6: a resend that starts a job is named in every later result", async () => {
+    const mcp = await connect({ staff: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
+    const deps = { fetch: globalThis.fetch, service: async (): Promise<never> => { throw new Error("no scan input") } };
+    const planned = await planJobs(triagePath, await gather(triagePath, deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: globalThis.fetch });
+    const alpha = planned.find((job) => job.codebase === "alpha")!;
+    const triage = readTriage(triagePath);
+    triage.jobs = [{ codebase: "alpha", poc_job_id: null, idempotency_key: alpha.idempotency_key, request: { ...alpha.request, target: { ...alpha.request.target, access: { token: null } } } }];
+    triage.findings.find((finding) => finding.finding_key === "issue-9")!.validity = null;
+    writeTriage(triagePath, triage);
+    const result = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect(result.body.status).toBe("not_ready");
+    expect(result.body.resent).toEqual([{ codebase: "alpha", poc_job_id: "poc_1" }]);
+    expect(result.body.next).toContain("The PoC job request of alpha was resent and started as poc_1.");
+    expect(result.body.next).not.toContain("Nothing was started");
+  });
+
+
   test("row 6: covered issues are skipped, the regenerate answer is asked, then the full list is confirmed before any job starts", async () => {
     const mcp = await connect({ staff: true });
     const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);

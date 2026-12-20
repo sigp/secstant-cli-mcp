@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { ToolError } from "../kernel/errors";
+import { ToolError, annotated } from "../kernel/errors";
 import { parseRepository, readAdvertisement } from "./github";
 import { SecstantApiError } from "../kernel/http";
 import {
@@ -28,6 +28,7 @@ import {
   labelRatingProblems,
   quotesMatch,
   ratingLabel,
+  unknownLevelLabels,
   readIssueComments,
   readIssues,
   scanCandidate,
@@ -44,6 +45,7 @@ import {
   emptyFinding,
   heldCodebases,
   isRated,
+  wellFormedLabelRating,
   ratingProblems,
   readTriage,
   severityRank,
@@ -449,6 +451,7 @@ export interface Refreshed {
 export function refreshExisting(gathered: Gathered): Refreshed {
   const recorded = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
   const refreshed: Refreshed = { changed: [], notes: [] };
+  for (const finding of gathered.triage.findings) if (finding.selected && finding.deselected_by) finding.deselected_by = null;
   for (const candidate of gathered.candidates) {
     const finding = recorded.get(candidate.finding_key);
     if (!finding || inJob(gathered.triage, finding) || sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) continue;
@@ -461,14 +464,18 @@ export function refreshExisting(gathered: Gathered): Refreshed {
     }
     if (candidate.existing_poc.length === 0) {
       if (finding.regenerate) refreshed.notes.push(`${candidate.finding_key}: its existing PoC is gone, it stays selected as a new PoC`);
-      else if (!finding.selected && wasCovered) {
+      else if (!finding.selected && finding.deselected_by === "existing_poc") {
         refreshed.notes.push(`${candidate.finding_key}: its existing PoC is gone, it is selected as a new candidate`);
         finding.selected = true;
+        finding.deselected_by = null;
         if (finding.open_questions.length === 0) finding.open_questions = seedQuestions(candidate);
       }
       finding.regenerate = false;
     } else if (!wasCovered) {
-      if (finding.selected) refreshed.notes.push(`${candidate.finding_key}: an existing PoC appeared, it is no longer selected`);
+      if (finding.selected) {
+        refreshed.notes.push(`${candidate.finding_key}: an existing PoC appeared, it is no longer selected`);
+        finding.deselected_by = "existing_poc";
+      }
       finding.selected = false;
       finding.regenerate = false;
     }
@@ -487,6 +494,7 @@ export function seedFindings(gathered: Gathered, notes: string[] = []): number {
     seeded.quotes_match_commit = candidate.quotes_match_commit;
     seeded.existing_poc = candidate.existing_poc;
     seeded.selected = !candidate.excluded && candidate.existing_poc.length === 0;
+    if (candidate.existing_poc.length > 0) seeded.deselected_by = "existing_poc";
     seeded.open_questions = candidate.excluded ? [] : seedQuestions(candidate);
     if (seeded.selected && held(gathered.triage, candidate.codebase)) {
       seeded.selected = false;
@@ -556,14 +564,27 @@ export function resolveDisagreement(finding: TriageFinding, choice: Disagreement
   }
   if (choice === "drop" || (choice === "triage" && finding.validity === "invalid")) {
     finding.selected = false;
+    finding.deselected_by = "user";
     finding.regenerate = false;
   }
   finding.rating_source = "user";
 }
 
+function labelProblems(candidate: Candidate, finding: TriageFinding): string[] {
+  if (candidate.source.kind !== "issue" || !finding.selected) return [];
+  const labels = candidate.labels ?? [];
+  const problems = unknownLevelLabels(labels).map(
+    (label) => `the label ${label} names no level of high, medium, low or informational, leave the issue out of the batch with --issues`,
+  );
+  const ratingLabels = labels.filter(ratingLabel);
+  if (finding.label_rating == null && ratingLabels.length > 0) problems.push(`label_rating is null but the issue has the rating labels ${ratingLabels.join(", ")}, record label_rating from them`);
+  if (wellFormedLabelRating(finding)) problems.push(...labelRatingProblems(labels, finding.label_rating!));
+  return problems.map((problem) => `${candidate.finding_key}: ${problem}`);
+}
+
 export function labelDisagreement(finding: TriageFinding): boolean {
   const labels = finding.label_rating;
-  if (finding.source.kind !== "issue" || !labels || finding.rating_source === "user" || finding.validity === null) return false;
+  if (finding.source.kind !== "issue" || !finding.selected || !labels || !wellFormedLabelRating(finding) || finding.rating_source === "user" || finding.validity === null) return false;
   return finding.validity === "invalid" || finding.impact !== labels.impact || finding.likelihood !== labels.likelihood || finding.severity !== labels.severity;
 }
 
@@ -595,6 +616,7 @@ export function includeCovered(gathered: Gathered, minSeverity: Severity): strin
     if (!finding || held(gathered.triage, finding.codebase) || typeof finding.severity !== "string" || severityRank(finding.severity) < severityRank(minSeverity)) continue;
     if (!finding.selected || !finding.regenerate) gathered.triage.selection.list_confirmed_by_user = false;
     finding.selected = true;
+    finding.deselected_by = null;
     finding.regenerate = true;
     included.push(candidate.finding_key);
   }
@@ -620,13 +642,7 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
       blocking.push(`${candidate.finding_key}: existing_poc does not match the checkout and the issue comments`);
     }
     if (!isRated(finding)) blocking.push(...ratingProblems(finding));
-    const ratingLabels = candidate.source.kind === "issue" && finding.label_rating == null ? (candidate.labels ?? []).filter(ratingLabel) : [];
-    if (ratingLabels.length > 0) {
-      blocking.push(`${candidate.finding_key}: label_rating is null but the issue has the rating labels ${ratingLabels.join(", ")}, record label_rating from them`);
-    }
-    if (candidate.source.kind === "issue" && finding.label_rating) {
-      blocking.push(...labelRatingProblems(candidate.labels ?? [], finding.label_rating).map((problem) => `${candidate.finding_key}: ${problem}`));
-    }
+    blocking.push(...labelProblems(candidate, finding));
     if (labelDisagreement(finding)) {
       const differs = finding.validity === "invalid" ? "finds the issue invalid" : "rates the issue differently from its labels";
       blocking.push(`${candidate.finding_key}: the triage ${differs} and rating_source is not user, the user decides between the labels, the triage rating and a drop`);
@@ -818,18 +834,16 @@ export async function resendPending(triagePath: string, options: { targetToken: 
 export async function submitJobs(triagePath: string, planned: readonly PlannedJob[], service: ServiceClient): Promise<SubmittedJob[]> {
   const triage = readTriage(triagePath);
   const resent = new Set(triage.jobs.filter((entry) => !entry.poc_job_id).map((entry) => entry.codebase));
-  for (const job of planned) {
-    if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
-      const request = { ...job.request, target: { ...job.request.target, access: { token: null } } };
-      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request });
-    }
-  }
-  writeTriage(triagePath, triage);
   const results: SubmittedJob[] = [];
   for (const job of planned) {
     if (job.poc_job_id) {
       results.push({ codebase: job.codebase, poc_job_id: job.poc_job_id, finding_count: job.request.findings.length, instances: null, replayed: false, submitted: false });
       continue;
+    }
+    if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
+      const request = { ...job.request, target: { ...job.request.target, access: { token: null } } };
+      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key, request });
+      writeTriage(triagePath, triage);
     }
     let accepted: PocJobAccepted;
     try {
@@ -839,10 +853,17 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
         triage.jobs = triage.jobs.filter((entry) => entry.codebase !== job.codebase || entry.poc_job_id !== null);
         writeTriage(triagePath, triage);
       } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "idempotency_conflict") {
-        error.message = `${error.message} (the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it: check secstant poc list --repository ${job.request.target.repository.clone_url.replace(/^https:\/\/github\.com\//, "")} before you start the codebase again)`;
+        error.message = `${error.message} (the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it: check secstant poc list --repository ${repositoryName(job.request)} before you start the codebase again, or give it up with secstant poc start --abandon ${job.codebase})`;
+      } else if (error instanceof Error) {
+        const status = error instanceof SecstantApiError ? `got status ${error.status}` : `failed with ${error.message}`;
+        error.message = `${error.message} (the request of ${job.codebase} under the idempotency key ${job.idempotency_key} ${status} and stays pending, poc start sends it again with the same key. To give it up, check secstant poc list --repository ${repositoryName(job.request)} for a job that may already exist, then run secstant poc start --abandon ${job.codebase})`;
       }
-      const done = results.filter((result) => result.submitted).map((result) => `${result.codebase} as ${result.poc_job_id}`);
-      if (done.length > 0 && error instanceof Error) error.message = `${error.message} (already started: ${done.join(", ")}, run poc start again to retry the rest)`;
+      const done = results.filter((result) => result.submitted);
+      if (done.length > 0) {
+        throw annotated(error, `already started: ${done.map((result) => `${result.codebase} as ${result.poc_job_id}`).join(", ")}, run poc start again to retry the rest`, {
+          started: done.map((result) => ({ codebase: result.codebase, poc_job_id: result.poc_job_id })),
+        });
+      }
       throw error;
     }
     const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
@@ -858,6 +879,33 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     });
   }
   return results;
+}
+
+function repositoryName(request: PocJobRequest): string {
+  return request.target.repository.clone_url.replace(/^https:\/\/github\.com\//, "").replace(/\.git$/, "");
+}
+
+export function pendingRequestNotes(triage: TriageFile): string[] {
+  return triage.jobs
+    .filter((job) => !job.poc_job_id && job.request)
+    .map((job) => `${job.codebase}: its PoC job request is pending with ${job.request!.findings.map((finding) => finding.finding_key).join(", ")}, poc start resends it unchanged whatever the inputs say`);
+}
+
+export function abandonPending(triagePath: string, codebase: string): { codebase: string; idempotency_key: string; repository: string } {
+  const triage = readTriage(triagePath);
+  const entry = triage.jobs.find((job) => job.codebase === codebase);
+  if (!entry) throw new ToolError("unknown_codebase", `${codebase} has no job entry, the entries are ${triage.jobs.map((job) => job.codebase).join(", ") || "none"}`);
+  if (entry.poc_job_id) throw new ToolError("batch_started", `${codebase} has PoC job ${entry.poc_job_id}, its entry stays`);
+  return { codebase, idempotency_key: entry.idempotency_key, repository: entry.request ? repositoryName(entry.request) : codebase };
+}
+
+export function removePending(triagePath: string, codebase: string, idempotencyKey: string): void {
+  const triage = readTriage(triagePath);
+  const before = triage.jobs.length;
+  triage.jobs = triage.jobs.filter((job) => job.codebase !== codebase || job.poc_job_id !== null || job.idempotency_key !== idempotencyKey);
+  if (triage.jobs.length === before) throw new ToolError("triage_changed", `the pending entry of ${codebase} changed while you confirmed, nothing was removed`);
+  triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
+  writeTriage(triagePath, triage);
 }
 
 function refusedOnResend(error: unknown): boolean {

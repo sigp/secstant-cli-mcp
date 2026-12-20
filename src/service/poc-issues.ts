@@ -7,7 +7,7 @@ import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type Service
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
 import { FINDING_KEY, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
-import { readTriage, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
+import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
 
 export const COMMENT_LIMIT = 65_536;
@@ -1151,6 +1151,13 @@ interface Prepared {
 
 async function prepare(triagePath: string, deps: PocIssueDeps, chooseFor: DraftOptions | null): Promise<Prepared> {
   const triage = readTriage(triagePath);
+  const conflicts = requestConflicts(triage);
+  if (conflicts.length > 0) {
+    throw new ToolError(
+      conflicts.some((conflict) => !conflict.pending) ? "batch_started" : "submit_pending",
+      `the triage file no longer matches a PoC job request it sent, restore it before you draft or post:\n- ${conflicts.map((conflict) => conflict.text).join("\n- ")}`,
+    );
+  }
   const workDir = dirname(triagePath);
   const checkout = readCheckout(triage.review_repo.checkout);
   if (checkout.repository.toLowerCase() !== triage.review_repo.repository.toLowerCase()) {

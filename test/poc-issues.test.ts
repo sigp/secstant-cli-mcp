@@ -656,6 +656,17 @@ describe("posting", () => {
     }
   });
 
+  test("a redraft is refused when the triage file no longer matches a sent request", async () => {
+    const value = tracked(batch([rated({})]));
+    const triage = JSON.parse(readFileSync(value.triagePath, "utf-8"));
+    const finding = triage.findings[0];
+    const triageOf = { validity: finding.validity, impact: finding.impact, likelihood: finding.likelihood, severity: finding.severity, rating_source: finding.rating_source, entry_point: finding.entry_point, trust_boundary: finding.trust_boundary, trust_boundary_source: finding.trust_boundary_source, user_answer: finding.user_answer, rationale: finding.rationale, impact_rationale: finding.impact_rationale, likelihood_rationale: finding.likelihood_rationale, requirements: finding.requirements };
+    triage.jobs[0].request = { target: { commit_sha: fixture.commits.alpha }, findings: [{ finding_key: "issue-1", triage: triageOf }] };
+    finding.impact = "medium";
+    writeFileSync(value.triagePath, JSON.stringify(triage));
+    await expect(draftIssues(value.triagePath, harness([{ key: "issue-1", status: "confirmed", kind: "issue" }]).deps)).rejects.toThrow("issue-1: the request of alpha is in PoC job poc_1 and cannot change");
+  });
+
   test("the post dialog shows no control characters from a draft", async () => {
     const { triagePath, report } = await drafted([scanFinding()], [{ key: "scan-7", status: "confirmed", kind: "scan_finding" }]);
     const draft = draftOf(report, "scan-7");

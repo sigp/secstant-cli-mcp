@@ -58,6 +58,7 @@ export interface TriageFinding {
   issue_labels: string[] | null;
   open_questions: unknown[];
   selected: boolean;
+  deselected_by?: "existing_poc" | "user" | null;
 }
 
 export interface TriageJob {
@@ -118,7 +119,7 @@ export function requestConflicts(triage: TriageFile): { pending: boolean; text: 
     conflicts.push(
       job.poc_job_id
         ? { pending: false, text: `${listed}: the request of ${job.codebase} is in PoC job ${job.poc_job_id} and cannot change` }
-        : { pending: true, text: `${listed}: the PoC job request of ${job.codebase} is not confirmed yet, run poc start to finish the submit` },
+        : { pending: true, text: `${listed}: the PoC job request of ${job.codebase} is not confirmed yet, run poc start to finish the submit, or poc start --abandon ${job.codebase} to give it up` },
     );
   }
   return conflicts;
@@ -204,12 +205,14 @@ function shapeProblems(value: unknown): string[] {
       for (const field of ["selected", "regenerate"]) {
         if (typeof finding[field] !== "boolean") problems.push(`${label}: ${field} is not true or false`);
       }
+      if (![undefined, null, "existing_poc", "user"].includes(finding.deselected_by as string)) problems.push(`${label}: deselected_by is not existing_poc, user or null`);
     });
   }
   if (Array.isArray(value.jobs)) {
     value.jobs.forEach((job, index) => {
       if (!isObject(job) || typeof job.codebase !== "string" || typeof job.idempotency_key !== "string") problems.push(`jobs[${index}] has no codebase and idempotency_key`);
       else if (job.request !== undefined && !(isObject(job.request) && Array.isArray(job.request.findings) && isObject(job.request.target))) problems.push(`jobs[${index}].request is not a PoC job request`);
+      else if ((job.poc_job_id === null || job.poc_job_id === undefined) && job.request === undefined) problems.push(`jobs[${index}] has no poc_job_id and no request`);
     });
   }
   return problems;
@@ -247,7 +250,7 @@ export function ratingProblems(finding: TriageFinding): string[] {
   if (!Array.isArray(finding.requirements) || finding.requirements.some((item) => !text(item))) problems.push(`${key}: requirements is not a list of text`);
   const labels = finding.label_rating;
   if (labels !== null && labels !== undefined) {
-    if (!oneOf(labels.impact, RATINGS) || !oneOf(labels.likelihood, RATINGS) || !oneOf(labels.severity, SEVERITIES)) {
+    if (!wellFormedLabelRating(finding)) {
       problems.push(`${key}: label_rating is not a rating of impact, likelihood and severity`);
     } else if ([labels.impact, labels.likelihood, labels.severity].includes("informational") && [labels.impact, labels.likelihood, labels.severity].some((value) => value !== "informational")) {
       problems.push(`${key}: label_rating is informational on one axis, so it is informational on all three`);
@@ -256,6 +259,11 @@ export function ratingProblems(finding: TriageFinding): string[] {
     problems.push(`${key}: rating_source is labels but the issue has no label_rating, use triage or user`);
   }
   return problems;
+}
+
+export function wellFormedLabelRating(finding: TriageFinding): boolean {
+  const labels = finding.label_rating;
+  return isObject(labels) && oneOf(labels.impact, RATINGS) && oneOf(labels.likelihood, RATINGS) && oneOf(labels.severity, SEVERITIES);
 }
 
 export function isRated(finding: TriageFinding): boolean {

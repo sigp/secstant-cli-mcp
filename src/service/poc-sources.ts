@@ -320,20 +320,35 @@ export function levelWord(value: string): string {
   return LEVEL_WORDS[value.toLowerCase()] ?? value.toLowerCase();
 }
 
+const LEVELS = ["high", "medium", "low", "informational"];
+
+function axisLabel(label: string): { axis: "impact" | "likelihood"; level: string } | null {
+  const match = /^(impact|likelihood):(.*)$/i.exec(label);
+  return match ? { axis: match[1].toLowerCase() as "impact" | "likelihood", level: levelWord(match[2]) } : null;
+}
+
+export function unknownLevelLabels(labels: readonly string[]): string[] {
+  return labels.filter((label) => {
+    const parsed = axisLabel(label);
+    return parsed !== null && !LEVELS.includes(parsed.level);
+  });
+}
+
 export function labelRatingProblems(labels: readonly string[], rating: { impact: string; likelihood: string; severity: string }): string[] {
   const problems: string[] = [];
-  if (labels.includes("informational") && [rating.impact, rating.likelihood, rating.severity].some((value) => value !== "informational")) {
+  if (labels.some((label) => label.toLowerCase() === "informational") && [rating.impact, rating.likelihood, rating.severity].some((value) => value !== "informational")) {
     problems.push("label_rating is not informational on all three axes, the issue has the informational label");
   }
-  for (const label of labels.filter((entry) => /^(?:impact|likelihood):/.test(entry))) {
-    const [axis, value] = label.split(":", 2) as ["impact" | "likelihood", string];
-    if (levelWord(value) !== levelWord(rating[axis])) problems.push(`label_rating ${axis} ${rating[axis]} disagrees with the label ${label}`);
+  for (const label of labels) {
+    const parsed = axisLabel(label);
+    if (!parsed || !LEVELS.includes(parsed.level)) continue;
+    if (parsed.level !== levelWord(rating[parsed.axis])) problems.push(`label_rating ${parsed.axis} ${rating[parsed.axis]} disagrees with the label ${label}`);
   }
   return problems;
 }
 
 export function ratingLabel(label: string): boolean {
-  return label === "informational" || /^(?:impact|likelihood):/.test(label);
+  return label.toLowerCase() === "informational" || axisLabel(label) !== null;
 }
 
 export interface Overlap {
