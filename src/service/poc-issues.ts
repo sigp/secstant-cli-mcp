@@ -59,8 +59,6 @@ export interface DraftManifest {
   rendered_sha256: string;
   too_large: TooLarge[];
   rating: { impact: string; likelihood: string } | null;
-  severity?: string | null;
-  requirements?: string[];
   problems: string[];
 }
 
@@ -1045,8 +1043,6 @@ function render(planned: Planned, triage: TriageFile, checkout: Checkout, templa
     rendered_sha256: "",
     too_large: split.tooLarge,
     rating: { impact: rating.impact, likelihood: rating.likelihood },
-    severity: finding.severity,
-    requirements: [...(finding.requirements ?? [])],
     problems: [],
   };
   const content: DraftContent = { manifest, body, comments: split.comments };
@@ -1200,17 +1196,6 @@ function staleProblems(entry: Planned, content: DraftContent, rendered: DraftCon
   if (entry.kind === "new_issue" && JSON.stringify(manifest.labels) !== JSON.stringify(labels)) {
     problems.push(`the draft has the labels ${(manifest.labels ?? []).join(", ")}, the triage file has ${labels.join(", ")}. Make them agree in ${join(directory, MANIFEST)}, or delete ${directory} to render it again`);
   }
-  const rating = ratingOf(entry.finding);
-  if (manifest.rating?.impact !== rating.impact || manifest.rating?.likelihood !== rating.likelihood) {
-    problems.push(`the draft rates impact ${String(manifest.rating?.impact)} and likelihood ${String(manifest.rating?.likelihood)}, the triage file rates impact ${rating.impact} and likelihood ${rating.likelihood}`);
-  }
-  if (manifest.severity !== entry.finding.severity) {
-    problems.push(`the draft has the severity ${String(manifest.severity)}, the triage file has ${String(entry.finding.severity)}`);
-  }
-  const requirements = entry.finding.requirements ?? [];
-  if (JSON.stringify(manifest.requirements) !== JSON.stringify(requirements)) {
-    problems.push(`the draft has the requirements ${(manifest.requirements ?? []).join("; ") || "none"}, the triage file has ${requirements.join("; ") || "none"}`);
-  }
   if (problems.length === 0 && draftHash(content) === manifest.rendered_sha256 && rendered.manifest.rendered_sha256 !== manifest.rendered_sha256) {
     problems.push("the draft no longer matches the job results and the triage file, run poc issues draft again");
   }
@@ -1268,8 +1253,6 @@ export async function draftIssues(triagePath: string, deps: PocIssueDeps, option
     if (keptEdits) {
       content = existing!;
       content.manifest.rating = { impact: entry.finding.impact ?? "", likelihood: entry.finding.likelihood ?? "" };
-      content.manifest.severity = entry.finding.severity;
-      content.manifest.requirements = [...(entry.finding.requirements ?? [])];
     } else {
       content = rendered.content;
       writeContent(directory, content);
