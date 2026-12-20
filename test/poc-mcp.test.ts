@@ -14,7 +14,7 @@ import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { ServiceAuth } from "../src/service/auth";
 import { registerServiceTools, ServiceSession } from "../src/service/mcp";
 import { POC_MCP_INSTRUCTIONS } from "../src/service/poc-mcp";
-import { readTriage, type TriageFinding } from "../src/service/poc-triage";
+import { readTriage, writeTriage, type TriageFinding } from "../src/service/poc-triage";
 import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 
 const SERVICE = "https://service.invalid";
@@ -563,6 +563,32 @@ describe("1.5 prompts, steps 4 and 5", () => {
     expect(answered.body.left).not.toContain("issue-1");
     const invalid = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-1", validity: "maybe" }] });
     expect(invalid.isError).toBe(true);
+  });
+
+  test("row 5: after a codebase has a job entry its findings take only overlap decisions, and no finding moves into it", async () => {
+    const mcp = await connect({ staff: true });
+    const triagePath = await confirmedBatch(mcp, { scan_id: "scan_1" });
+    await mcp.call("secstant_poc_findings", { triage_path: triagePath });
+    const entries = readTriage(triagePath)
+      .findings.filter((finding) => finding.existing_poc.length === 0)
+      .map((finding) => ({ ...rate(finding), ...(finding.source.kind === "scan_finding" ? { label_rating: null } : {}), selected: ["issue-1", "issue-9"].includes(finding.finding_key), open_questions: [] as string[] }));
+    await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: entries });
+    const triage = readTriage(triagePath);
+    triage.jobs = [{ codebase: "alpha", poc_job_id: "poc_held", idempotency_key: "key-held" }];
+    writeTriage(triagePath, triage);
+    const rated = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-1", impact: "medium" }] });
+    expect(rated).toMatchObject({ isError: true, body: { code: "batch_started" } });
+    expect(rated.body.message).toContain("only overlap decisions can change, not issue-1.impact");
+    const overlap = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "scan-48213", overlaps: [{ issue: 11, decision: "new_issue" }] }] });
+    expect(overlap.isError).toBe(false);
+    const free = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", impact: "medium", severity: "medium" }] });
+    expect(free.isError).toBe(false);
+    const moved = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", codebase: "alpha", codebase_source: "user" }] });
+    expect(moved).toMatchObject({ isError: true, body: { code: "batch_started" } });
+    const stored = new Map(readTriage(triagePath).findings.map((finding) => [finding.finding_key, finding]));
+    expect(stored.get("issue-1")).toMatchObject({ impact: "high" });
+    expect(stored.get("scan-48213")!.overlaps).toEqual([{ issue: 11, decision: "new_issue" }]);
+    expect(stored.get("issue-9")).toMatchObject({ codebase: "beta", impact: "medium", severity: "medium" });
   });
 
   test("row 5b: keeping the labels of an issue the triage found invalid sets validity valid before start", async () => {
