@@ -595,6 +595,11 @@ describe("poc start", () => {
     rate(finding, { validity: "invalid", rating_source: "triage", impact: "low", likelihood: "low", severity: "low" });
     resolveDisagreement(finding, "labels");
     expect(finding).toMatchObject({ validity: "valid", rating_source: "user", impact: "high", likelihood: "medium", severity: "high" });
+    const taken = emptyFinding("issue-9", { kind: "issue", repository: "example/review", number: 9 });
+    rate(taken, { validity: "invalid", rating_source: "triage" });
+    taken.selected = true;
+    resolveDisagreement(taken, "triage");
+    expect(taken).toMatchObject({ validity: "invalid", rating_source: "user", selected: false, regenerate: false });
   });
 
   test("a changed threat-model copy stops start", async () => {

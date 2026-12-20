@@ -313,7 +313,7 @@ function questionSteps(findings: readonly TriageFinding[]): string[] {
   const disagreements = findings.filter(labelDisagreement);
   if (disagreements.length > 0) {
     steps.push(
-      `The triage differs from the labels for ${disagreements.map((finding) => `${finding.finding_key} (labels ${finding.label_rating!.severity}, impact ${finding.label_rating!.impact}, likelihood ${finding.label_rating!.likelihood}; triage ${finding.validity}, ${finding.severity}, impact ${finding.impact}, likelihood ${finding.likelihood})`).join(", ")}. Tell the user each difference with the triage rationale, and ask whether to keep the labels, take the triage rating or drop the issue. Record the rating the user chose with rating_source user, or selected false for a drop.`,
+      `The triage differs from the labels for ${disagreements.map((finding) => `${finding.finding_key} (labels ${finding.label_rating!.severity}, impact ${finding.label_rating!.impact}, likelihood ${finding.label_rating!.likelihood}; triage ${finding.validity}, ${finding.severity}, impact ${finding.impact}, likelihood ${finding.likelihood})`).join(", ")}. Tell the user each difference with the triage rationale, and ask whether to keep the labels, take the triage rating or drop the issue. Record the rating the user chose with rating_source user, or selected false for a drop. When the user keeps the labels of an issue the triage found invalid, also set validity valid. Taking the triage rating of an invalid issue drops it.`,
     );
   }
   const overlaps = findings.filter((finding) => finding.overlaps.some((overlap) => !OVERLAP_DECISIONS.includes(overlap?.decision as (typeof OVERLAP_DECISIONS)[number])));

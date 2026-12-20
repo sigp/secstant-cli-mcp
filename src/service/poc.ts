@@ -513,7 +513,7 @@ export function resolveDisagreement(finding: TriageFinding, choice: Disagreement
     finding.likelihood = labels.likelihood;
     finding.severity = labels.severity;
   }
-  if (choice === "drop") {
+  if (choice === "drop" || (choice === "triage" && finding.validity === "invalid")) {
     finding.selected = false;
     finding.regenerate = false;
   }
@@ -593,6 +593,9 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
     if (finding.overlaps.filter((overlap) => overlap?.decision === "attach").length > 1) blocking.push(`${candidate.finding_key}: more than one overlap is attach`);
     if (finding.overlaps.some((overlap) => overlap?.decision === "attach" && !(Number.isInteger(overlap.issue) && (overlap.issue as number) > 0))) {
       blocking.push(`${candidate.finding_key}: an attach overlap names no issue number`);
+    }
+    if (finding.selected && finding.validity === "invalid") {
+      blocking.push(`${candidate.finding_key}: selected but validity is invalid, set validity valid when the user keeps the labels, or selected false to drop it`);
     }
     if (finding.selected && finding.overlaps.some((overlap) => overlap?.decision === "drop")) blocking.push(`${candidate.finding_key}: an overlap decision is drop but the finding is selected`);
     if (finding.selected && !batchStarted(triage)) {

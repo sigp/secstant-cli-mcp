@@ -565,6 +565,18 @@ describe("1.5 prompts, steps 4 and 5", () => {
     expect(invalid.isError).toBe(true);
   });
 
+  test("row 5b: keeping the labels of an issue the triage found invalid sets validity valid before start", async () => {
+    const mcp = await connect({ staff: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1", "issue-9"]);
+    const invalid = await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", validity: "invalid", rating_source: "triage" }] });
+    expect(invalid.body.next).toContain("When the user keeps the labels of an issue the triage found invalid, also set validity valid");
+    await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", rating_source: "user" }] });
+    const kept = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    expect(kept.body.problems).toEqual(["issue-9: selected but validity is invalid, set validity valid when the user keeps the labels, or selected false to drop it"]);
+    await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-9", validity: "valid" }] });
+    expect((await mcp.call("secstant_poc_start", { triage_path: triagePath })).body.status).toBe("confirmation_required");
+  });
+
   test("row 5b: a rating that differs from the labels is the user's decision", async () => {
     const mcp = await connect({ staff: true });
     const triagePath = await triagedBatch(mcp, ["issue-1"]);
