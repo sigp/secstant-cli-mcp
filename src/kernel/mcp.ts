@@ -34,6 +34,7 @@ interface ServeOptions {
   version: string;
   instructions: string;
   register(server: McpServer): void;
+  initialized?(): void;
 }
 
 interface ToolCallContext {
@@ -85,6 +86,7 @@ export async function serve(options: ServeOptions): Promise<never> {
     process.stdin.once("end", () => resolve());
     process.stdin.once("close", () => resolve());
   });
+  server.server.oninitialized = () => options.initialized?.();
   await server.connect(transport);
   server.server.onclose = () => process.stdin.destroy();
   process.stderr.write(`${options.name} mcp: serving on stdio\n`);

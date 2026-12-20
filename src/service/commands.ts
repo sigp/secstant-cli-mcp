@@ -1232,6 +1232,8 @@ export const mcpCommands: CommandSpec<ServiceContext>[] = [
         version: cliVersion(),
         instructions: SERVICE_MCP_INSTRUCTIONS,
         register: (server) => registerServiceTools(server, session),
+        initialized: () =>
+          void session.refreshStaff().catch((error) => process.stderr.write(`secstant mcp: could not read the staff status of the stored sign-in (${errorText(error)}), the cached staff flag is unchanged\n`)),
       });
     },
   },
