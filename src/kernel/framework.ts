@@ -21,6 +21,7 @@ export interface CommandSpec<C extends BaseContext = BaseContext> {
   details?: string;
   options?: OptionSpecs;
   positionals?: { min?: number; max?: number };
+  staffOnly?: boolean;
   run(context: C, input: CommandInput): Promise<number | void>;
 }
 
@@ -31,6 +32,7 @@ export interface CommandGroup<C extends BaseContext = BaseContext> {
   context(input: CommandInput): C;
   commands: CommandSpec<C>[];
   welcome?(input: CommandInput): readonly PanelLine[];
+  staff?(argv: readonly string[]): boolean;
 }
 
 type RawValue = string | boolean | (string | boolean)[] | undefined;
@@ -128,6 +130,25 @@ function mountedCommands(groups: readonly CommandGroup[]): MountedCommand[] {
   return groups.flatMap((group) => group.commands.map((command) => ({ group, command, path: [...group.prefix, ...command.path] })));
 }
 
+type Visible = (group: CommandGroup, command: CommandSpec) => boolean;
+
+function visibility(argv: readonly string[]): Visible {
+  const staff = new Map<CommandGroup, boolean>();
+  return (group, command) => {
+    if (!command.staffOnly) return true;
+    if (!staff.has(group)) {
+      let shown = false;
+      try {
+        shown = group.staff?.(argv) === true;
+      } catch {
+        shown = false;
+      }
+      staff.set(group, shown);
+    }
+    return staff.get(group) === true;
+  };
+}
+
 function knownOptions(groups: readonly CommandGroup[]): OptionSpecs {
   return Object.assign({}, ...groups.map((group) => group.options), GLOBAL_OPTIONS) as OptionSpecs;
 }
@@ -162,7 +183,7 @@ function unknownOption(option: string): UsageError {
   return new UsageError(`unknown option '${option}', to pass it as an argument, put it after '--'`);
 }
 
-function resolveCommand(groups: readonly CommandGroup[], argv: readonly string[]): ResolvedCommand {
+function resolveCommand(groups: readonly CommandGroup[], argv: readonly string[], visible: Visible): ResolvedCommand {
   const known = knownOptions(groups);
   const valueOptions = new Set(
     Object.entries(known)
@@ -180,10 +201,11 @@ function resolveCommand(groups: readonly CommandGroup[], argv: readonly string[]
   }
 
   if (!best) {
+    const shown = mounted.filter((entry) => visible(entry.group, entry.command));
     const path: string[] = [];
     for (const { word } of words) {
       const candidate = [...path, word];
-      if (!mounted.some((entry) => startsWith(entry.path, candidate))) break;
+      if (!shown.some((entry) => startsWith(entry.path, candidate))) break;
       path.push(word);
     }
     if (path.length === 0 && words.length > 0) {
@@ -266,11 +288,12 @@ function owningGroup(groups: readonly CommandGroup[], path: readonly string[]): 
   return owner;
 }
 
-function treeHelp(groups: readonly CommandGroup[], path: string[] = []): string {
+function treeHelp(groups: readonly CommandGroup[], visible: Visible, path: string[] = []): string {
   const owner = owningGroup(groups, path);
   const prefix = owner?.prefix ?? [];
   const atGroupRoot = path.length === prefix.length;
   const rows = (owner?.commands ?? [])
+    .filter((command) => visible(owner!, command))
     .map((command) => ({ words: [...prefix, ...command.path], usage: command.usage, summary: command.summary }))
     .filter((row) => startsWith(row.words, path))
     .map((row) => ({ label: `secstant ${row.words.join(" ")}${row.usage ? ` ${row.usage}` : ""}`, summary: row.summary }));
@@ -379,7 +402,8 @@ export async function main(argv: string[], groups: readonly CommandGroup[]): Pro
   let json = argv.includes("--json");
   try {
     const helpRequested = argv[0] === "help";
-    const resolved = resolveCommand(groups, helpRequested ? argv.slice(1) : argv);
+    const visible = visibility(argv);
+    const resolved = resolveCommand(groups, helpRequested ? argv.slice(1) : argv, visible);
     json = resolved.input.flag("json");
     if (!resolved.command || !resolved.group) {
       const unknown = resolved.input.positionals[0];
@@ -394,7 +418,7 @@ export async function main(argv: string[], groups: readonly CommandGroup[]): Pro
         process.stderr.write(`error: the command name is repeated, run: secstant ${rest}\n`);
         return 2;
       }
-      process.stdout.write(`${treeHelp(groups, resolved.path)}\n`);
+      process.stdout.write(`${treeHelp(groups, visible, resolved.path)}\n`);
       if (unknown && !helpRequested && !resolved.input.flag("help")) {
         process.stderr.write(`\nunknown command: ${[...resolved.path, unknown].join(" ")}\n`);
         return 2;

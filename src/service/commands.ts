@@ -98,6 +98,7 @@ import {
 import { configDir, storedServices } from "./credentials";
 import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
 import { requireMinimumVersion, update } from "./update";
+import { pocCommands, refreshStaffFlag, staffFlag } from "./poc-commands";
 
 type CheckStatus = "ok" | "warn" | "fail";
 
@@ -163,6 +164,7 @@ const authCommands: CommandSpec<ServiceContext>[] = [
       await context
         .serviceAuth(baseUrl)
         .signIn(context.terminalSignIn({ openBrowser: !input.flag("no-browser"), completed: undefined }));
+      await refreshStaffFlag(context).catch((error) => context.warn(`could not read the staff status of this sign-in (${errorText(error)}), the cached staff flag is unchanged`));
       await showAccount(context);
     },
   },
@@ -1357,6 +1359,7 @@ export const customerGroup: CommandGroup<ServiceContext> = {
     service: { type: "string", description: "Secstant service name or base URL (overrides SECSTANT_SERVICE)", valueName: "name|url", hidden: true },
   },
   context: (input) => new ServiceContext(input),
-  commands: [...authCommands, ...statusCommands, ...estimateCommands, ...scanCommands, ...mcpCommands, mcpUninstallCommand, updateCommand, ...uninstallCommands],
+  commands: [...authCommands, ...statusCommands, ...estimateCommands, ...scanCommands, ...pocCommands, ...mcpCommands, mcpUninstallCommand, updateCommand, ...uninstallCommands],
   welcome,
+  staff: staffFlag,
 };

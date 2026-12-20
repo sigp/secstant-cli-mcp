@@ -25,6 +25,7 @@ export interface StoredSignIn {
   organizationId: string | null;
   user: SignedInUser;
   tokens: TokenLocation;
+  staff: boolean;
 }
 
 export interface StoredCredentials {
@@ -152,7 +153,7 @@ function codeOf(error: unknown): string | undefined {
 
 function signInOf(value: unknown): StoredSignIn | null {
   if (!value || typeof value !== "object") return null;
-  const { clientId, apiUrl, organizationId, user, tokens, accessToken, refreshToken } = value as Record<string, unknown>;
+  const { clientId, apiUrl, organizationId, user, tokens, accessToken, refreshToken, staff } = value as Record<string, unknown>;
   if (!text(clientId) || !text(apiUrl) || !user || typeof user !== "object") return null;
   if (organizationId !== null && !text(organizationId)) return null;
   const { id, email, name } = user as Record<string, unknown>;
@@ -164,6 +165,7 @@ function signInOf(value: unknown): StoredSignIn | null {
     organizationId,
     user: { id, email: text(email) ? email : null, name: text(name) ? name : null },
     tokens: tokens === "keychain" ? "keychain" : "file",
+    staff: staff === true,
   };
 }
 
@@ -277,7 +279,7 @@ export async function readCredentials(baseUrl: string): Promise<StoredCredential
   const entry = readFile().servers[baseUrl];
   const signIn = signInOf(entry);
   if (!signIn) return null;
-  const { tokens, ...profile } = signIn;
+  const { tokens, staff: _staff, ...profile } = signIn;
   if (tokens === "file") {
     const inline = entry as { accessToken: string; refreshToken: string };
     return { ...profile, accessToken: inline.accessToken, refreshToken: inline.refreshToken };
@@ -316,21 +318,36 @@ async function update(change: (file: CredentialsFile) => Promise<void> | void): 
   }
 }
 
-export async function writeCredentials(baseUrl: string, credentials: StoredCredentials, current = false): Promise<void> {
+export async function writeCredentials(baseUrl: string, credentials: StoredCredentials, current = false, staffFlag?: boolean): Promise<void> {
   let leftover = false;
   await update(async (file) => {
     const previous = signInOf(file.servers[baseUrl]);
     const { clientId, apiUrl, organizationId, accessToken, refreshToken } = credentials;
     const user: SignedInUser = { id: credentials.user.id, email: credentials.user.email, name: credentials.user.name };
     const keychain = await storeInKeychain(baseUrl, credentials);
+    const kept = staffFlag ?? (previous?.user.id === user.id && previous.staff);
+    const staff = kept ? { staff: true } : {};
     file.servers[baseUrl] =
       keychain === "stored"
-        ? { clientId, apiUrl, organizationId, user, tokens: "keychain" }
-        : { clientId, apiUrl, organizationId, user, tokens: "file", accessToken, refreshToken };
+        ? { clientId, apiUrl, organizationId, user, tokens: "keychain", ...staff }
+        : { clientId, apiUrl, organizationId, user, tokens: "file", accessToken, refreshToken, ...staff };
     if (current || !file.service) file.service = baseUrl;
     leftover = keychain === "failed" || (keychain === "unavailable" && previous?.tokens === "keychain");
   });
   if (leftover) await dropFromKeychain(baseUrl);
+}
+
+export async function writeStaffFlag(baseUrl: string, userId: string, staff: boolean): Promise<boolean> {
+  let written = false;
+  await withCredentialsLock(() =>
+    update((file) => {
+      const entry = file.servers[baseUrl];
+      if (signInOf(entry)?.user.id !== userId) return;
+      file.servers[baseUrl] = { ...(entry as Record<string, unknown>), staff };
+      written = true;
+    }),
+  );
+  return written;
 }
 
 export async function removeCredentials(baseUrl: string, forgetOrganization = false): Promise<boolean> {

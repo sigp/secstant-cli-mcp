@@ -121,6 +121,7 @@ const SAVE_ATTEMPTS = 3;
 const SAVE_RETRY_MS = 200;
 const BEARER_PREFIX = "Bearer ";
 const ACCOUNT_PATH = "/portal/v1/company";
+const ME_PATH = "/portal/v1/me";
 const ACCOUNTS_PATH = "/portal/v1/accounts";
 
 class WorkosError extends Error {
@@ -667,7 +668,26 @@ export class ServiceAuth implements RequestAuth {
       };
       throw new SignInError(code, hints[code] ?? `${serviceLabel(this.baseUrl)} did not accept the sign-in: ${detail}`);
     }
-    await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true));
+    const staff = await this.staff(credentials);
+    await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true, staff));
+  }
+
+  // Display only: a failed read keeps the flag cached for the same user.
+  private async staff(credentials: StoredCredentials): Promise<boolean | undefined> {
+    try {
+      const response = await this.deps.fetch(`${this.baseUrl}${ME_PATH}`, {
+        headers: { Accept: "application/json", Authorization: `${BEARER_PREFIX}${credentials.accessToken}` },
+        signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return undefined;
+      }
+      const body = (await response.json()) as { staff?: unknown } | null;
+      return typeof body?.staff === "boolean" ? body.staff : undefined;
+    } catch {
+      return undefined;
+    }
   }
 }
 

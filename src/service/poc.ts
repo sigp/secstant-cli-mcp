@@ -1,0 +1,866 @@
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
+import { ToolError } from "../kernel/errors";
+import { parseRepository, readAdvertisement } from "./github";
+import { SecstantApiError } from "../kernel/http";
+import {
+  newIdempotencyKey,
+  type PocCodeReference,
+  type PocFindingRequest,
+  type PocJob,
+  type PocJobAccepted,
+  type PocJobRequest,
+  type PocSource,
+  type ServiceClient,
+  type Severity,
+  type StaffScanFindings,
+} from "./api";
+import {
+  FINDING_KEY,
+  checkFences,
+  issueKey,
+  issueReferences,
+  mapIssue,
+  markerKeys,
+  overlappingIssues,
+  parseIssueBody,
+  quotesMatch,
+  ratingLabel,
+  readIssueComments,
+  readIssues,
+  scanCandidate,
+  splitKey,
+  type FenceCheck,
+  type Issue,
+  type MappingQuestion,
+  type Overlap,
+  type ParsedIssue,
+} from "./poc-sources";
+import {
+  COMMIT_SHA,
+  SEVERITIES,
+  batchStarted,
+  emptyFinding,
+  isRated,
+  ratingProblems,
+  readTriage,
+  severityRank,
+  staticProblems,
+  triageOf,
+  writeTriage,
+  type ExistingPoc,
+  type TriageCodebase,
+  type TriageFile,
+  type TriageFinding,
+} from "./poc-triage";
+import {
+  THREAT_MODEL_DOCUMENTS,
+  isIgnored,
+  listAt,
+  readAt,
+  hasCommit,
+  readCheckout,
+  readSubmodules,
+  reviewPocDirectories,
+  type Checkout,
+  type Submodule,
+} from "./review-repo";
+
+export { COMMIT_SHA };
+
+export const WORK_ROOT = "secstant-poc";
+export const TRIAGE_FILE = "triage.json";
+export const THREAT_MODEL_DIR = "threat-model";
+export const POC_FILE_NAMES: ReadonlySet<string> = new Set(["README.md", "test.patch", "fix.patch", "config", "issue.json", "pinned.out", "fixed.out", "upstream.patch"]);
+const SCAN_GUIDANCE = "scan-guidance.md";
+
+export interface PocDeps {
+  fetch: typeof fetch;
+  service: () => Promise<ServiceClient>;
+}
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text, "utf-8").digest("hex");
+}
+
+function batchId(): string {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${randomBytes(2).toString("hex")}`;
+}
+
+export function findTriagePath(start: string, explicit: string | undefined): string {
+  if (explicit) return resolve(explicit);
+  const checkout = readCheckout(start);
+  const root = join(checkout.top, WORK_ROOT);
+  const batches = existsSync(root)
+    ? readdirSync(root)
+        .filter((name) => existsSync(join(root, name, TRIAGE_FILE)))
+        .sort()
+    : [];
+  const latest = batches.at(-1);
+  if (!latest) throw new ToolError("triage_not_found", `no ${WORK_ROOT}/<batch>/${TRIAGE_FILE} in ${checkout.top}, run: secstant poc context`);
+  return join(root, latest, TRIAGE_FILE);
+}
+
+export interface CodebaseCandidate {
+  key: string;
+  path: string;
+  repository: string | null;
+  clone_url: string | null;
+  commit_sha: string;
+  worktree_commit_sha: string | null;
+  worktree_differs: boolean;
+  preselected: boolean;
+}
+
+export interface ContextOptions {
+  checkout: string;
+  codebases: string[];
+  scanId?: string;
+  testingConfiguration?: string;
+  withScanGuidance: boolean;
+  dir?: string;
+  commits?: Record<string, CommitChoice | string>;
+  confirm: { reviewRepo: boolean; codebases: boolean; threatModel: boolean };
+}
+
+export const COMMIT_CHOICES = ["recorded", "checked_out", "scan"] as const;
+export type CommitChoice = (typeof COMMIT_CHOICES)[number];
+
+export interface ContextReport {
+  triage_path: string;
+  work_dir: string;
+  work_dir_ignored: boolean;
+  review_repo: { repository: string; checkout: string; ref: string; commit_sha: string };
+  codebases: CodebaseCandidate[];
+  selected_codebases: string[];
+  issue_templates: string[];
+  documents: { name: string; sha256: string; source: string }[];
+  missing_documents: string[];
+  scan: { scan_id: string; repository: string; commit_sha: string; codebase: string; commit_differs: boolean; guidance_present: boolean } | null;
+  confirmed: { review_repo: boolean; codebases: boolean; threat_model: boolean };
+}
+
+function issueKeys(issues: readonly Issue[]): Set<string> {
+  const keys = new Set<string>();
+  for (const issue of issues) {
+    const parsed = parseIssueBody(issue.body);
+    for (const path of [...parsed.assets, ...parsed.fences.map((fence) => fence.path)]) keys.add(splitKey(path).key);
+  }
+  return keys;
+}
+
+function codebaseCandidates(submodules: readonly Submodule[], named: ReadonlySet<string>): CodebaseCandidate[] {
+  return submodules.map((submodule) => ({
+    key: submodule.key,
+    path: submodule.path,
+    repository: submodule.repository,
+    clone_url: submodule.cloneUrl,
+    commit_sha: submodule.commitSha,
+    worktree_commit_sha: submodule.worktreeCommitSha,
+    worktree_differs: submodule.worktreeCommitSha !== null && submodule.worktreeCommitSha !== submodule.commitSha,
+    preselected: named.has(submodule.key),
+  }));
+}
+
+export async function inspectCodebases(checkoutPath: string, deps: Pick<PocDeps, "fetch">): Promise<{ checkout: Checkout; codebases: CodebaseCandidate[]; issues: Issue[] }> {
+  const checkout = readCheckout(checkoutPath);
+  const submodules = readSubmodules(checkout);
+  const issues = await readIssues(checkout.repository, "open", deps.fetch);
+  return { checkout, codebases: codebaseCandidates(submodules, issueKeys(issues)), issues };
+}
+
+export async function writeContext(options: ContextOptions, deps: PocDeps): Promise<ContextReport> {
+  const { checkout, codebases } = await inspectCodebases(options.checkout, deps);
+  const wanted = options.codebases.length > 0 ? options.codebases : codebases.filter((entry) => entry.preselected).map((entry) => entry.key);
+  if (wanted.length === 0) throw new ToolError("no_codebase", "no open issue names a submodule in its Assets paths, name the codebases with --codebase <key>");
+  for (const key of Object.keys(options.commits ?? {})) {
+    if (!wanted.includes(key)) throw new ToolError("unknown_codebase", `a commit is chosen for ${key}, which is not one of the chosen codebases (${wanted.join(", ")})`);
+  }
+  const selected: TriageCodebase[] = wanted.map((key) => {
+    const entry = codebases.find((candidate) => candidate.key === key);
+    if (!entry) throw new ToolError("unknown_codebase", `${key} is not a submodule key of ${checkout.repository}, the keys are ${codebases.map((candidate) => candidate.key).join(", ") || "none"}`);
+    if (!entry.clone_url || !entry.repository) throw new ToolError("codebase_not_github", `submodule ${entry.path} does not point at a github.com repository`);
+    return {
+      key: entry.key,
+      path: entry.path,
+      repository: entry.repository,
+      clone_url: entry.clone_url,
+      commit_sha: entry.commit_sha,
+      worktree_commit_sha: entry.worktree_commit_sha,
+      confirmed_by_user: options.confirm.codebases,
+    };
+  });
+
+  const workDir = options.dir ? resolve(options.dir) : join(checkout.top, WORK_ROOT, batchId());
+  const triagePath = join(workDir, TRIAGE_FILE);
+  const previous = existsSync(triagePath) ? readTriage(triagePath) : null;
+  if (previous && batchStarted(previous)) {
+    throw new ToolError("batch_started", `the batch in ${workDir} has started jobs, run poc context without --dir to start a new batch`);
+  }
+
+  let scan: StaffScanFindings | null = null;
+  let scanReport: ContextReport["scan"] = null;
+  if (options.scanId) {
+    scan = await (await deps.service()).staffScanFindings(options.scanId);
+    const codebase = selected.find((entry) => entry.repository.toLowerCase() === scan!.repository.name.toLowerCase());
+    if (!codebase) {
+      throw new ToolError("scan_not_a_codebase", `scan ${scan.scan_id} is of ${scan.repository.name}, which is not one of the chosen codebases (${selected.map((entry) => entry.repository).join(", ")})`);
+    }
+    scanReport = {
+      scan_id: scan.scan_id,
+      repository: scan.repository.name,
+      commit_sha: scan.repository.commit_sha,
+      codebase: codebase.key,
+      commit_differs: scan.repository.commit_sha !== codebase.commit_sha,
+      guidance_present: Boolean(scan.guidance?.trim()),
+    };
+  }
+  for (const codebase of selected) {
+    const choice = options.commits?.[codebase.key] ?? "recorded";
+    if (choice === "recorded") continue;
+    const chosen = COMMIT_SHA.test(choice)
+      ? choice
+      : choice === "checked_out"
+        ? codebase.worktree_commit_sha
+        : choice === "scan" && scanReport?.codebase === codebase.key
+          ? scanReport.commit_sha
+          : null;
+    if (!COMMIT_SHA.test(choice) && !(COMMIT_CHOICES as readonly string[]).includes(choice)) {
+      throw new ToolError("invalid_argument", `the commit of ${codebase.key} is ${choice}, expected recorded, checked_out, scan or a 40-character commit SHA`);
+    }
+    if (!chosen) {
+      throw new ToolError(
+        "commit_unavailable",
+        choice === "checked_out" ? `${codebase.path} is not checked out, so it has no checked-out commit` : `no scan of ${codebase.key} is an input, so it has no scan commit`,
+      );
+    }
+    if (!hasCommit(checkout, codebase, chosen)) {
+      throw new ToolError("commit_unavailable", `${codebase.path} does not have commit ${chosen}, run: git -C ${codebase.path} fetch`);
+    }
+    codebase.commit_sha = chosen;
+  }
+  if (scanReport) scanReport.commit_differs = scanReport.commit_sha !== selected.find((entry) => entry.key === scanReport!.codebase)!.commit_sha;
+  if (options.withScanGuidance && !scanReport?.guidance_present) {
+    throw new ToolError("no_scan_guidance", options.scanId ? `scan ${options.scanId} has no guidance to add` : "--with-scan-guidance needs --scan <scan-id>");
+  }
+
+  const documents: { name: string; text: string; source: string }[] = [];
+  const missing: string[] = [];
+  for (const name of THREAT_MODEL_DOCUMENTS) {
+    if (name === "testing-configuration.md" && options.testingConfiguration) {
+      const path = resolve(options.testingConfiguration);
+      if (!existsSync(path) || !statSync(path).isFile()) throw new ToolError("invalid_argument", `cannot read the testing configuration ${path}`);
+      documents.push({ name, text: readFileSync(path, "utf-8"), source: path });
+      continue;
+    }
+    const text = readAt(checkout, checkout.commitSha, `docs/${name}`);
+    if (text === null) missing.push(name);
+    else documents.push({ name, text, source: `docs/${name}` });
+  }
+  if (options.withScanGuidance && scan?.guidance) documents.push({ name: SCAN_GUIDANCE, text: scan.guidance, source: `scan ${scan.scan_id}` });
+
+  mkdirSync(join(workDir, THREAT_MODEL_DIR), { recursive: true });
+  for (const document of documents) writeFileSync(join(workDir, THREAT_MODEL_DIR, document.name), document.text);
+
+  const triage: TriageFile = {
+    version: 1,
+    min_severity: previous?.min_severity ?? "medium",
+    review_repo: {
+      repository: checkout.repository,
+      checkout: checkout.top,
+      ref: checkout.ref,
+      commit_sha: checkout.commitSha,
+      confirmed_by_user: options.confirm.reviewRepo,
+      ...(previous?.review_repo.issue_template ? { issue_template: previous.review_repo.issue_template } : {}),
+    },
+    codebases: selected,
+    inputs: {
+      issues: previous?.inputs.issues ?? { state: "open", numbers: null, labels: [] },
+      scans: scanReport ? [{ scan_id: scanReport.scan_id, commit_sha: scanReport.commit_sha, codebase: scanReport.codebase }] : [],
+    },
+    threat_model: {
+      documents: documents.map((document) => ({ name: document.name, sha256: sha256(document.text) })),
+      includes_scan_guidance: documents.some((document) => document.name === SCAN_GUIDANCE),
+      confirmed_by_user: options.confirm.threatModel,
+    },
+    selection: { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false },
+    findings: previous?.findings ?? [],
+    jobs: [],
+  };
+  writeTriage(triagePath, triage);
+
+  return {
+    triage_path: triagePath,
+    work_dir: workDir,
+    work_dir_ignored: isIgnored(checkout, relative(checkout.top, workDir) || "."),
+    review_repo: { repository: checkout.repository, checkout: checkout.top, ref: checkout.ref, commit_sha: checkout.commitSha },
+    codebases,
+    selected_codebases: selected.map((entry) => entry.key),
+    issue_templates: listAt(checkout, checkout.commitSha, ".github/ISSUE_TEMPLATE").map((path) => basename(path)),
+    documents: documents.map((document) => ({ name: document.name, sha256: sha256(document.text), source: document.source })),
+    missing_documents: missing,
+    scan: scanReport,
+    confirmed: { review_repo: options.confirm.reviewRepo, codebases: options.confirm.codebases, threat_model: options.confirm.threatModel },
+  };
+}
+
+export interface Candidate {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  body: string;
+  labels: string[] | null;
+  html_url: string | null;
+  severity: string | null;
+  codebase: string | null;
+  codebase_source: "assets" | "assets_majority" | "user" | null;
+  mapping_questions: MappingQuestion[];
+  code_references: PocCodeReference[];
+  fence_checks: FenceCheck[];
+  quotes_match_commit: boolean | null;
+  existing_poc: ExistingPoc[];
+  overlaps: Overlap[];
+  excluded: boolean;
+  details: Record<string, unknown> | null;
+}
+
+export interface Gathered {
+  triage: TriageFile;
+  checkout: Checkout;
+  candidates: Candidate[];
+}
+
+function codebaseLocations(triage: TriageFile) {
+  return triage.codebases.map((entry) => ({ key: entry.key, path: entry.path, commitSha: entry.commit_sha }));
+}
+
+function issueCandidate(issue: Issue, triage: TriageFile, checkout: Checkout, existing: ExistingPoc[], includeCovered: boolean): Candidate {
+  const keys = triage.codebases.map((entry) => entry.key);
+  const parsed: ParsedIssue = parseIssueBody(issue.body);
+  const mapping = mapIssue(parsed, keys);
+  const findingKey = issueKey(issue.number);
+  const recorded = triage.findings.find((finding) => finding.finding_key === findingKey);
+  const userMapped = recorded?.codebase_source === "user" && typeof recorded.codebase === "string" && keys.includes(recorded.codebase);
+  const codebase = userMapped ? recorded!.codebase : mapping.codebase;
+  const fenceChecks = codebase || mapping.keys.length > 0 ? checkFences(checkout, parsed, codebase, codebaseLocations(triage), userMapped) : [];
+  const covered = existing.length > 0;
+  return {
+    finding_key: findingKey,
+    source: { kind: "issue", repository: triage.review_repo.repository, number: issue.number },
+    title: issue.title,
+    body: issue.body,
+    labels: issue.labels,
+    html_url: issue.htmlUrl,
+    severity: null,
+    codebase,
+    codebase_source: userMapped ? "user" : mapping.codebaseSource,
+    mapping_questions: mapping.questions,
+    code_references: codebase ? issueReferences(parsed, codebase, keys, userMapped) : [],
+    fence_checks: fenceChecks,
+    quotes_match_commit: fenceChecks.length === 0 && !codebase ? null : quotesMatch(fenceChecks),
+    existing_poc: existing,
+    overlaps: [],
+    excluded: covered && !includeCovered && recorded?.selected !== true,
+    details: null,
+  };
+}
+
+export interface GatherOptions {
+  includeCovered: boolean;
+}
+
+export async function gather(triagePath: string, deps: PocDeps, options: GatherOptions): Promise<Gathered> {
+  const triage = readTriage(triagePath);
+  const checkout = readCheckout(triage.review_repo.checkout);
+  if (checkout.repository.toLowerCase() !== triage.review_repo.repository.toLowerCase()) {
+    throw new ToolError("checkout_changed", `${checkout.top} is a checkout of ${checkout.repository}, the triage file names ${triage.review_repo.repository}`);
+  }
+  const { numbers, labels } = triage.inputs.issues;
+  const issues = (await readIssues(triage.review_repo.repository, "open", deps.fetch)).filter(
+    (issue) => (numbers === null || numbers.includes(issue.number)) && labels.every((label) => issue.labels.includes(label)),
+  );
+  const pocDirectories = reviewPocDirectories(checkout, triage.review_repo.commit_sha);
+  const candidates: Candidate[] = [];
+  for (const issue of issues) {
+    const existing: ExistingPoc[] = (pocDirectories.get(issue.number) ?? []).map((path) => ({ kind: "review_repo", path }));
+    const markers = markerKeys(await readIssueComments(triage.review_repo.repository, issue.number, deps.fetch));
+    if (markers.length > 0) existing.push({ kind: "secstant_comment" });
+    candidates.push(issueCandidate(issue, triage, checkout, existing, options.includeCovered));
+  }
+  if (triage.inputs.scans.length > 0) {
+    const service = await deps.service();
+    const reviewIssues = await readIssues(triage.review_repo.repository, "all", deps.fetch);
+    for (const input of triage.inputs.scans) {
+      const scan = await service.staffScanFindings(input.scan_id);
+      for (const finding of scan.findings) {
+        const candidate = scanCandidate(scan, finding);
+        candidates.push({
+          finding_key: candidate.findingKey,
+          source: candidate.source,
+          title: candidate.title,
+          body: candidate.body,
+          labels: null,
+          html_url: null,
+          severity: candidate.severity,
+          codebase: input.codebase,
+          codebase_source: "assets",
+          mapping_questions: [],
+          code_references: candidate.codeReferences,
+          fence_checks: [],
+          quotes_match_commit: null,
+          existing_poc: [],
+          overlaps: input.codebase ? overlappingIssues(reviewIssues, input.codebase, finding.code_references.map((reference) => reference.file)) : [],
+          excluded: false,
+          details: candidate.details,
+        });
+      }
+    }
+  }
+  return { triage, checkout, candidates };
+}
+
+export function refreshExisting(gathered: Gathered): string[] {
+  if (batchStarted(gathered.triage)) return [];
+  const recorded = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
+  const changed: string[] = [];
+  for (const candidate of gathered.candidates) {
+    const finding = recorded.get(candidate.finding_key);
+    if (!finding || sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) continue;
+    const wasCovered = (finding.existing_poc ?? []).length > 0;
+    finding.existing_poc = candidate.existing_poc;
+    if (candidate.existing_poc.length === 0) finding.regenerate = false;
+    else if (!wasCovered) {
+      finding.selected = false;
+      finding.regenerate = false;
+    }
+    changed.push(candidate.finding_key);
+  }
+  if (changed.length > 0) gathered.triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
+  return changed;
+}
+
+export function seedFindings(gathered: Gathered): number {
+  let added = 0;
+  for (const candidate of gathered.candidates) {
+    if (gathered.triage.findings.some((finding) => finding.finding_key === candidate.finding_key)) continue;
+    const seeded = emptyFinding(candidate.finding_key, candidate.source);
+    seeded.codebase = candidate.codebase;
+    seeded.codebase_source = candidate.codebase_source;
+    seeded.quotes_match_commit = candidate.quotes_match_commit;
+    seeded.existing_poc = candidate.existing_poc;
+    seeded.selected = !candidate.excluded && candidate.existing_poc.length === 0;
+    seeded.open_questions = candidate.excluded
+      ? []
+      : [...candidate.mapping_questions.map((question) => question.message), ...majorityQuestion(candidate), ...fenceQuestions(candidate)];
+    gathered.triage.findings.push(seeded);
+    added += 1;
+  }
+  return added;
+}
+
+export const MAJORITY_QUESTION = "confirm the codebase default";
+
+function majorityQuestion(candidate: Candidate): string[] {
+  return candidate.codebase_source === "assets_majority" ? [`${MAJORITY_QUESTION} ${candidate.codebase}, chosen by the majority of its Assets paths`] : [];
+}
+
+export function pinCommits(triagePath: string, commits: Record<string, string>): string[] {
+  const triage = readTriage(triagePath);
+  if (Object.keys(commits).length === 0) return [];
+  if (batchStarted(triage)) throw new ToolError("batch_started", "the batch has started jobs, its commits cannot change");
+  const checkout = readCheckout(triage.review_repo.checkout);
+  const changed: string[] = [];
+  for (const [key, sha] of Object.entries(commits)) {
+    const codebase = triage.codebases.find((entry) => entry.key === key);
+    if (!codebase) throw new ToolError("unknown_codebase", `${key} is not a codebase of this batch, the codebases are ${triage.codebases.map((entry) => entry.key).join(", ")}`);
+    if (!COMMIT_SHA.test(sha)) throw new ToolError("invalid_argument", `the commit of ${key} must be a 40-character commit SHA, got ${sha}`);
+    if (!hasCommit(checkout, codebase, sha)) throw new ToolError("commit_unavailable", `${codebase.path} does not have commit ${sha}, run: git -C ${codebase.path} fetch`);
+    if (codebase.commit_sha === sha) continue;
+    codebase.commit_sha = sha;
+    changed.push(key);
+  }
+  if (changed.length > 0) {
+    triage.selection.list_confirmed_by_user = false;
+    writeTriage(triagePath, triage);
+  }
+  return changed;
+}
+
+export function majorityFindings(gathered: Gathered): TriageFinding[] {
+  const active = new Set(gathered.candidates.filter((candidate) => !candidate.excluded).map((candidate) => candidate.finding_key));
+  return gathered.triage.findings.filter((finding) => active.has(finding.finding_key) && finding.open_questions.some((question) => String(question).startsWith(MAJORITY_QUESTION)));
+}
+
+export function disagreeingFindings(gathered: Gathered): TriageFinding[] {
+  const active = new Set(gathered.candidates.filter((candidate) => !candidate.excluded).map((candidate) => candidate.finding_key));
+  return gathered.triage.findings.filter((finding) => active.has(finding.finding_key) && labelDisagreement(finding));
+}
+
+export function confirmMajorityDefaults(findings: readonly TriageFinding[]): void {
+  for (const finding of findings) finding.open_questions = finding.open_questions.filter((question) => !String(question).startsWith(MAJORITY_QUESTION));
+}
+
+export type DisagreementChoice = "labels" | "triage" | "drop";
+
+export function resolveDisagreement(finding: TriageFinding, choice: DisagreementChoice): void {
+  if (choice === "labels") {
+    const labels = finding.label_rating!;
+    if (finding.validity === "invalid") finding.validity = "valid";
+    finding.impact = labels.impact;
+    finding.likelihood = labels.likelihood;
+    finding.severity = labels.severity;
+  }
+  if (choice === "drop") {
+    finding.selected = false;
+    finding.regenerate = false;
+  }
+  finding.rating_source = "user";
+}
+
+export function labelDisagreement(finding: TriageFinding): boolean {
+  const labels = finding.label_rating;
+  if (finding.source.kind !== "issue" || !labels || finding.rating_source === "user" || finding.validity === null) return false;
+  return finding.validity === "invalid" || finding.impact !== labels.impact || finding.likelihood !== labels.likelihood || finding.severity !== labels.severity;
+}
+
+function fenceQuestions(candidate: Candidate): string[] {
+  return candidate.fence_checks
+    .filter((check) => !check.found || check.missingLines.length > 0)
+    .map((check) => (check.found ? `the fence ${check.path} quotes lines absent from ${check.codebase} at the pinned commit` : `${check.path} does not exist in ${check.codebase} at the pinned commit`));
+}
+
+function sameExisting(a: readonly ExistingPoc[], b: readonly ExistingPoc[]): boolean {
+  const label = (entry: ExistingPoc) => `${entry.kind}:${entry.path ?? ""}`;
+  const left = a.map(label).sort();
+  const right = b.map(label).sort();
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+export interface Problems {
+  blocking: string[];
+  selection: string[];
+}
+
+export const OVERLAP_DECISIONS = ["attach", "new_issue", "drop"] as const;
+
+export function includeCovered(gathered: Gathered, minSeverity: Severity): string[] {
+  const recorded = new Map(gathered.triage.findings.map((finding) => [finding.finding_key, finding]));
+  const included: string[] = [];
+  for (const candidate of coveredFindings(gathered)) {
+    const finding = recorded.get(candidate.finding_key);
+    if (!finding || typeof finding.severity !== "string" || severityRank(finding.severity) < severityRank(minSeverity)) continue;
+    if (!finding.selected || !finding.regenerate) gathered.triage.selection.list_confirmed_by_user = false;
+    finding.selected = true;
+    finding.regenerate = true;
+    included.push(candidate.finding_key);
+  }
+  return included;
+}
+
+export function triageProblems(gathered: Gathered, options: { minSeverity: Severity }): Problems {
+  const { triage, candidates } = gathered;
+  const selection = staticProblems(triage).filter((problem) => problem.startsWith("the user has not"));
+  const blocking = staticProblems(triage).filter((problem) => !problem.startsWith("the user has not"));
+  const recorded = new Map(triage.findings.map((finding) => [finding.finding_key, finding]));
+  const byKey = new Map(candidates.map((candidate) => [candidate.finding_key, candidate]));
+  const codebaseKeys = new Set(triage.codebases.map((entry) => entry.key));
+
+  for (const candidate of candidates) {
+    const finding = recorded.get(candidate.finding_key);
+    if (candidate.excluded) continue;
+    if (!finding) {
+      blocking.push(`${candidate.finding_key}: not triaged`);
+      continue;
+    }
+    if (!sameExisting(finding.existing_poc ?? [], candidate.existing_poc)) {
+      blocking.push(`${candidate.finding_key}: existing_poc does not match the checkout and the issue comments`);
+    }
+    if (!isRated(finding)) blocking.push(...ratingProblems(finding));
+    const ratingLabels = candidate.source.kind === "issue" && finding.label_rating == null ? (candidate.labels ?? []).filter(ratingLabel) : [];
+    if (ratingLabels.length > 0) {
+      blocking.push(`${candidate.finding_key}: label_rating is null but the issue has the rating labels ${ratingLabels.join(", ")}, record label_rating from them`);
+    }
+    if (labelDisagreement(finding)) {
+      const differs = finding.validity === "invalid" ? "finds the issue invalid" : "rates the issue differently from its labels";
+      blocking.push(`${candidate.finding_key}: the triage ${differs} and rating_source is not user, the user decides between the labels, the triage rating and a drop`);
+    }
+    if (finding.open_questions.length > 0) blocking.push(`${candidate.finding_key}: ${finding.open_questions.length} open question${finding.open_questions.length === 1 ? "" : "s"}`);
+    const undecided = finding.overlaps.filter((overlap) => !OVERLAP_DECISIONS.includes(overlap?.decision as (typeof OVERLAP_DECISIONS)[number]));
+    if (undecided.length > 0) blocking.push(`${candidate.finding_key}: ${undecided.length} undecided overlap${undecided.length === 1 ? "" : "s"}`);
+    if (finding.overlaps.filter((overlap) => overlap?.decision === "attach").length > 1) blocking.push(`${candidate.finding_key}: more than one overlap is attach`);
+    if (finding.overlaps.some((overlap) => overlap?.decision === "attach" && !(Number.isInteger(overlap.issue) && (overlap.issue as number) > 0))) {
+      blocking.push(`${candidate.finding_key}: an attach overlap names no issue number`);
+    }
+    if (finding.selected && finding.overlaps.some((overlap) => overlap?.decision === "drop")) blocking.push(`${candidate.finding_key}: an overlap decision is drop but the finding is selected`);
+    if (finding.selected && !batchStarted(triage)) {
+      const decided = new Set(finding.overlaps.filter((overlap) => OVERLAP_DECISIONS.includes(overlap?.decision as (typeof OVERLAP_DECISIONS)[number])).map((overlap) => overlap.issue));
+      for (const overlap of candidate.overlaps) {
+        if (!decided.has(overlap.issue)) {
+          blocking.push(`${candidate.finding_key}: issue #${overlap.issue} "${overlap.title}" overlaps it on ${overlap.files.join(", ")} and the triage file records no decision for it`);
+        }
+      }
+    }
+    const covered = candidate.existing_poc.length > 0;
+    if (finding.regenerate !== (finding.selected && covered)) {
+      blocking.push(
+        covered
+          ? `${candidate.finding_key}: regenerate must be ${String(finding.selected)}, as the finding has an existing PoC and selected is ${String(finding.selected)}`
+          : `${candidate.finding_key}: regenerate is true but the finding has no existing PoC`,
+      );
+    }
+    if (candidate.quotes_match_commit === false && finding.quotes_match_commit !== false) {
+      blocking.push(`${candidate.finding_key}: a fence quotes code absent at the pinned commit but quotes_match_commit is ${String(finding.quotes_match_commit)}`);
+    }
+    if (!finding.selected) continue;
+
+    if (finding.codebase === null || !codebaseKeys.has(finding.codebase)) {
+      blocking.push(`${candidate.finding_key}: codebase is not a confirmed codebase`);
+    } else if (finding.codebase_source !== "user") {
+      if (candidate.mapping_questions.length > 0) {
+        blocking.push(`${candidate.finding_key}: ${candidate.mapping_questions.map((question) => question.message).join(", ")}, so codebase_source must be user`);
+      } else if (finding.codebase !== candidate.codebase || finding.codebase_source !== candidate.codebase_source) {
+        blocking.push(`${candidate.finding_key}: codebase ${finding.codebase} (${finding.codebase_source}) differs from the Assets mapping ${candidate.codebase} (${candidate.codebase_source})`);
+      }
+    }
+    if (!candidate.code_references.some((reference) => reference.in_target)) {
+      blocking.push(`${candidate.finding_key}: no_target_reference, no code reference lies in codebase ${finding.codebase ?? "none"}`);
+    }
+    if (typeof finding.severity === "string" && severityRank(finding.severity) >= 0 && severityRank(finding.severity) < severityRank(options.minSeverity)) {
+      blocking.push(`${candidate.finding_key}: selected with severity ${finding.severity}, below the minimum ${options.minSeverity}`);
+    }
+  }
+  for (const finding of triage.findings) {
+    if (finding.selected && !byKey.has(finding.finding_key)) {
+      blocking.push(`${finding.finding_key}: selected but not a candidate of the inputs, the issue may be closed or filtered out`);
+    }
+  }
+  return { blocking, selection };
+}
+
+export function selectedFindings(gathered: Gathered): { finding: TriageFinding; candidate: Candidate }[] {
+  const byKey = new Map(gathered.candidates.map((candidate) => [candidate.finding_key, candidate]));
+  return gathered.triage.findings
+    .filter((finding) => finding.selected && byKey.has(finding.finding_key))
+    .map((finding) => ({ finding, candidate: byKey.get(finding.finding_key)! }));
+}
+
+export function coveredFindings(gathered: Gathered): Candidate[] {
+  return gathered.candidates.filter((candidate) => candidate.existing_poc.length > 0);
+}
+
+function threatModelDocuments(triagePath: string, triage: TriageFile): { name: string; text: string }[] {
+  return triage.threat_model.documents.map((document) => {
+    if (!/^[A-Za-z0-9._-]+$/.test(document.name)) throw new ToolError("triage_invalid", `threat-model document name ${document.name} is not a plain file name`);
+    const path = join(dirname(triagePath), THREAT_MODEL_DIR, document.name);
+    if (!existsSync(path)) throw new ToolError("threat_model_missing", `${path} is missing, run: secstant poc context`);
+    const text = readFileSync(path, "utf-8");
+    if (sha256(text) !== document.sha256) {
+      throw new ToolError("threat_model_changed", `${path} changed after the user confirmed the threat model, run secstant poc context again`);
+    }
+    return { name: document.name, text };
+  });
+}
+
+export interface PlannedJob {
+  codebase: string;
+  request: PocJobRequest;
+  idempotency_key: string;
+  poc_job_id: string | null;
+}
+
+export async function targetAccess(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<string | null> {
+  const repository = parseRepository(cloneUrl);
+  try {
+    await readAdvertisement(repository, undefined, fetchFn);
+    return null;
+  } catch (error) {
+    if (!(error instanceof ToolError) || error.code !== "repository_not_found") throw error;
+  }
+  if (!token) {
+    throw new ToolError("repository_not_accessible", `${repository.owner}/${repository.name} is not public, set SECSTANT_GITHUB_TOKEN or pass --token with read access to it`);
+  }
+  await readAdvertisement(repository, token, fetchFn);
+  return token;
+}
+
+export async function planJobs(
+  triagePath: string,
+  gathered: Gathered,
+  options: { minSeverity: Severity; targetToken: string | null; fetch: typeof fetch; description?: string },
+): Promise<PlannedJob[]> {
+  const { triage } = gathered;
+  const documents = threatModelDocuments(triagePath, triage);
+  const groups = new Map<string, PocFindingRequest[]>();
+  for (const { finding, candidate } of selectedFindings(gathered)) {
+    const codebase = finding.codebase!;
+    const references = candidate.source.kind === "issue" ? issueReferences(parseIssueBody(candidate.body), codebase, triage.codebases.map((entry) => entry.key), finding.codebase_source === "user") : candidate.code_references;
+    const request: PocFindingRequest = {
+      finding_key: finding.finding_key,
+      source: candidate.source,
+      title: candidate.title,
+      body: candidate.body,
+      code_references: references,
+      details: candidate.details,
+      triage: triageOf(finding),
+    };
+    groups.set(codebase, [...(groups.get(codebase) ?? []), request]);
+  }
+  const batch = basename(dirname(triagePath));
+  const planned: PlannedJob[] = [];
+  for (const [key, findings] of groups) {
+    const codebase = triage.codebases.find((entry) => entry.key === key)!;
+    const job = triage.jobs.find((entry) => entry.codebase === key);
+    const token = job?.poc_job_id ? null : await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
+    planned.push({
+      codebase: key,
+      idempotency_key: job?.idempotency_key ?? newIdempotencyKey(),
+      poc_job_id: job?.poc_job_id ?? null,
+      request: {
+        format: "rust-patch-v1",
+        target: {
+          label: key,
+          repository: { clone_url: codebase.clone_url },
+          commit_sha: codebase.commit_sha,
+          access: { token },
+        },
+        threat_model: {
+          source: { repository: triage.review_repo.repository, commit_sha: triage.review_repo.commit_sha },
+          documents,
+        },
+        triage: { origin: "client", min_severity: options.minSeverity },
+        findings,
+        description: options.description ?? `PoC batch ${batch} for ${key}`,
+      },
+    });
+  }
+  return planned;
+}
+
+export interface SubmittedJob {
+  codebase: string;
+  poc_job_id: string;
+  finding_count: number;
+  instances: number | null;
+  replayed: boolean;
+  submitted: boolean;
+}
+
+export async function submitJobs(triagePath: string, planned: readonly PlannedJob[], service: ServiceClient): Promise<SubmittedJob[]> {
+  const triage = readTriage(triagePath);
+  for (const job of planned) {
+    if (!triage.jobs.some((entry) => entry.codebase === job.codebase)) {
+      triage.jobs.push({ codebase: job.codebase, poc_job_id: null, idempotency_key: job.idempotency_key });
+    }
+  }
+  writeTriage(triagePath, triage);
+  const results: SubmittedJob[] = [];
+  for (const job of planned) {
+    if (job.poc_job_id) {
+      results.push({ codebase: job.codebase, poc_job_id: job.poc_job_id, finding_count: job.request.findings.length, instances: null, replayed: false, submitted: false });
+      continue;
+    }
+    let accepted: PocJobAccepted;
+    try {
+      accepted = await service.createPocJob(job.request, job.idempotency_key);
+    } catch (error) {
+      if (refused(error)) {
+        triage.jobs = triage.jobs.filter((entry) => entry.codebase !== job.codebase || entry.poc_job_id !== null);
+        writeTriage(triagePath, triage);
+      } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "idempotency_conflict") {
+        error.message = `${error.message} (the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it: check secstant poc list --repository ${job.request.target.repository.clone_url.replace(/^https:\/\/github\.com\//, "")} before you start the codebase again)`;
+      }
+      const done = results.filter((result) => result.submitted).map((result) => `${result.codebase} as ${result.poc_job_id}`);
+      if (done.length > 0 && error instanceof Error) error.message = `${error.message} (already started: ${done.join(", ")}, run poc start again to retry the rest)`;
+      throw error;
+    }
+    const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
+    entry.poc_job_id = accepted.id;
+    writeTriage(triagePath, triage);
+    results.push({
+      codebase: job.codebase,
+      poc_job_id: accepted.id,
+      finding_count: accepted.finding_count,
+      instances: accepted.instances,
+      replayed: accepted.replayed,
+      submitted: true,
+    });
+  }
+  return results;
+}
+
+function refused(error: unknown): boolean {
+  return error instanceof SecstantApiError && error.status >= 400 && error.status < 500 && ![408, 409, 429].includes(error.status);
+}
+
+export function minimumSeverity(value: string | undefined, triage: TriageFile): Severity {
+  const chosen = value ?? triage.min_severity;
+  if (!SEVERITIES.includes(chosen as Severity)) throw new ToolError("invalid_argument", `the minimum severity must be one of ${SEVERITIES.join(", ")}`);
+  return chosen as Severity;
+}
+
+export function findWorkDirOfJob(start: string, jobId: string): string | null {
+  let checkout: Checkout;
+  try {
+    checkout = readCheckout(start);
+  } catch {
+    return null;
+  }
+  const root = join(checkout.top, WORK_ROOT);
+  if (!existsSync(root)) return null;
+  for (const name of readdirSync(root).sort().reverse()) {
+    const path = join(root, name, TRIAGE_FILE);
+    if (!existsSync(path)) continue;
+    try {
+      if (readTriage(path).jobs.some((job) => job.poc_job_id === jobId)) return join(root, name);
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export interface FetchedFinding {
+  finding_key: string;
+  status: string;
+  directory: string | null;
+  files: string[];
+  skipped: string | null;
+}
+
+export async function fetchJobFiles(service: ServiceClient, jobId: string, workDir: string): Promise<{ job: PocJob; findings: FetchedFinding[] }> {
+  const job = await service.getPocJob(jobId);
+  const findings: FetchedFinding[] = [];
+  for (const entry of job.findings) {
+    if (!FINDING_KEY.test(entry.finding_key)) throw new ToolError("invalid_response", `the service returned the finding key ${JSON.stringify(entry.finding_key)}, which is not a valid key`);
+    if (entry.files.length === 0) {
+      findings.push({ finding_key: entry.finding_key, status: entry.status, directory: null, files: [], skipped: "no files" });
+      continue;
+    }
+    let result;
+    try {
+      result = await service.getPocFinding(jobId, entry.finding_key);
+    } catch (error) {
+      if (error instanceof SecstantApiError && error.code === "finding_not_ready") {
+        findings.push({ finding_key: entry.finding_key, status: entry.status, directory: null, files: [], skipped: "not ready" });
+        continue;
+      }
+      throw error;
+    }
+    const directory = join(workDir, "pocs", entry.finding_key);
+    const verified = result.files.map((file) => {
+      if (!POC_FILE_NAMES.has(file.name)) throw new ToolError("invalid_response", `the service returned the file name ${JSON.stringify(file.name)} for ${entry.finding_key}, which is not a PoC file name`);
+      const bytes = Buffer.byteLength(file.text, "utf-8");
+      if (sha256(file.text) !== file.sha256 || bytes !== file.bytes) {
+        throw new ToolError("file_mismatch", `${entry.finding_key}/${file.name} does not match its sha256 or size, nothing was written for it`);
+      }
+      return file;
+    });
+    mkdirSync(directory, { recursive: true });
+    for (const file of verified) writeFileSync(join(directory, file.name), file.text);
+    findings.push({ finding_key: entry.finding_key, status: result.status, directory, files: verified.map((file) => file.name), skipped: null });
+  }
+  return { job, findings };
+}

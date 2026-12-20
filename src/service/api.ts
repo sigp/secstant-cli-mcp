@@ -184,7 +184,177 @@ interface Paging {
   status?: string;
 }
 
+export type Severity = "critical" | "high" | "medium" | "low" | "informational";
+export type Rating = Exclude<Severity, "critical">;
+export type Validity = "valid" | "partially_valid" | "invalid";
+export type TrustBoundary = "trusted" | "semi_trusted" | "untrusted";
+
+export interface Me {
+  workosUserId: string;
+  staff: boolean;
+}
+
+export interface StaffScanFinding {
+  finding_id: string;
+  canonical_id: string | null;
+  title: string;
+  severity: string;
+  confidence: string | null;
+  root_cause: string | null;
+  impact: string | null;
+  attack_scenario: string | null;
+  recommendation: string | null;
+  code_references: { file: string; line: number | null; snippet: string | null }[];
+  affected_functions: string[] | null;
+  vuln_classes: string[] | null;
+  entry_path: unknown;
+  entry_trust: unknown;
+  enabling_flags: unknown;
+  fork_gate: unknown;
+}
+
+export interface StaffScanFindings {
+  scan_id: string;
+  status: string;
+  organisation: { id: string; name: string };
+  repository: { name: string; clone_url: string; commit_sha: string };
+  guidance: string | null;
+  findings: StaffScanFinding[];
+}
+
+export type PocSource =
+  | { kind: "issue"; repository: string; number: number }
+  | { kind: "scan_finding"; scan_id: string; finding_id: string; canonical_id: string | null };
+
+export interface PocCodeReference {
+  file: string;
+  symbol: string | null;
+  line: number | null;
+  snippet: string | null;
+  in_target: boolean;
+}
+
+export interface PocTriage {
+  validity: Validity;
+  impact: Rating;
+  likelihood: Rating;
+  severity: Severity;
+  rating_source: "labels" | "triage" | "user";
+  entry_point: string;
+  trust_boundary: TrustBoundary;
+  trust_boundary_source: "threat_model" | "user";
+  user_answer: string | null;
+  rationale: string;
+  impact_rationale: string;
+  likelihood_rationale: string;
+  requirements: string[];
+}
+
+export interface PocFindingRequest {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  body: string;
+  code_references: PocCodeReference[];
+  details: Record<string, unknown> | null;
+  triage: PocTriage;
+}
+
+export interface PocJobRequest {
+  format: "rust-patch-v1";
+  target: {
+    label: string;
+    repository: { clone_url: string };
+    commit_sha: string;
+    access: { token: string | null };
+  };
+  threat_model: {
+    source: { repository: string; commit_sha: string };
+    documents: { name: string; text: string }[];
+  };
+  triage: { origin: "client"; min_severity: Severity };
+  findings: PocFindingRequest[];
+  description: string;
+}
+
+export interface PocJobAccepted {
+  id: string;
+  status: string;
+  finding_count: number;
+  instances: number;
+  replayed: boolean;
+}
+
+export type PocCounts = Record<"confirmed" | "not_reproduced" | "inconclusive" | "dismissed" | "failed_review" | "error" | "cancelled" | "pending" | "running", number>;
+
+export interface PocJobListEntry {
+  id: string;
+  status: string;
+  created_date: string;
+  target: { label: string; repository: string; commit_sha: string };
+  finding_count: number;
+  counts: PocCounts;
+  created_by: { user_id: string };
+}
+
+export interface PocJobList {
+  poc_jobs: PocJobListEntry[];
+  limit: number;
+  offset: number;
+}
+
+export interface PocJobFinding {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  status: string;
+  severity: string;
+  verdict_reason: string | null;
+  error: JobError | null;
+  files: string[];
+}
+
+export interface PocJob {
+  id: string;
+  status: string;
+  format: string;
+  target: { label: string; repository: string; clone_url: string; commit_sha: string };
+  model: { harness: string; provider: string; model: string } | null;
+  created_date: string;
+  completed_date: string | null;
+  estimated_completion_seconds: number | null;
+  instances: number;
+  created_by: { user_id: string };
+  counts: PocCounts;
+  cost_usd: number | null;
+  error: JobError | null;
+  findings: PocJobFinding[];
+}
+
+export interface PocFindingFile {
+  name: string;
+  sha256: string;
+  bytes: number;
+  text: string;
+}
+
+export interface PocFindingResult {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  status: string;
+  verdict_reason: string | null;
+  triage: PocTriage | null;
+  poc: Record<string, unknown> | null;
+  issue: Record<string, unknown> | null;
+  files: PocFindingFile[];
+}
+
+export const POC_JOB_STATUSES_DONE: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
 const BASE = "/portal/v1";
+
+const STAFF = `${BASE}/staff`;
 
 const SERVICE_PATH = "/portal/v1";
 
@@ -301,6 +471,36 @@ export class ServiceClient {
   async answerRequote(id: string, answer: RequoteAnswer): Promise<Scan> {
     return creditBilled(await this.transport.post<Scan>(`${BASE}/company/scans/${segment(id)}/requote/${answer}`));
   }
+  me(signal?: AbortSignal): Promise<Me> {
+    return this.transport.get<Me>(`${BASE}/me`, { signal });
+  }
+
+  staffScanFindings(scanId: string, signal?: AbortSignal): Promise<StaffScanFindings> {
+    return this.transport.get<StaffScanFindings>(`${STAFF}/scans/${segment(scanId)}/findings`, { signal });
+  }
+
+  createPocJob(body: PocJobRequest, idempotencyKey: string, signal?: AbortSignal): Promise<PocJobAccepted> {
+    return this.transport.post<PocJobAccepted>(`${STAFF}/poc-jobs`, body, { headers: { "Idempotency-Key": idempotencyKey }, signal });
+  }
+
+  listPocJobs(query: { createdBy: "me" | "any"; repository?: string; limit?: number; offset?: number }, signal?: AbortSignal): Promise<PocJobList> {
+    return this.transport.get<PocJobList>(`${STAFF}/poc-jobs`, {
+      query: { created_by: query.createdBy, repository: query.repository, limit: query.limit, offset: query.offset },
+      signal,
+    });
+  }
+
+  getPocJob(id: string, options: RequestOptions = {}): Promise<PocJob> {
+    return this.transport.get<PocJob>(`${STAFF}/poc-jobs/${segment(id)}`, options);
+  }
+
+  getPocFinding(id: string, findingKey: string, signal?: AbortSignal): Promise<PocFindingResult> {
+    return this.transport.get<PocFindingResult>(`${STAFF}/poc-jobs/${segment(id)}/findings/${segment(findingKey)}`, { signal });
+  }
+
+  cancelPocJob(id: string): Promise<{ id: string; status: string }> {
+    return this.transport.post<{ id: string; status: string }>(`${STAFF}/poc-jobs/${segment(id)}/cancel`);
+  }
 }
 
 function errorRecord(body: unknown): Record<string, unknown> {
@@ -366,9 +566,47 @@ function serviceFailureMessage(error: SecstantApiError): string | null {
   }
 }
 
+function staffFailureMessage(error: SecstantApiError): string | null {
+  const details = (errorRecord(error.body).details ?? {}) as Record<string, unknown>;
+  switch (error.code) {
+    case "not_found":
+      return "Not found. PoC commands need a staff sign-in, and the service may not offer them yet.";
+    case "portal_unavailable":
+      return "The Sigma Prime Portal is not responding, so staff access could not be checked. Try again shortly.";
+    case "scan_not_found":
+      return "No scan with this id.";
+    case "scan_not_completed":
+      return "The scan has not completed.";
+    case "multi_repository_scan":
+      return "The scan covers several repositories. PoC jobs take a scan of one repository.";
+    case "job_not_found":
+      return "No PoC job with this id.";
+    case "finding_not_found":
+      return "The PoC job has no finding with this key.";
+    case "finding_not_ready":
+      return "The finding has no result yet.";
+    case "poc_job_finished":
+      return "The PoC job has already finished.";
+    case "poc_not_configured":
+      return "The service is not set up for PoC jobs.";
+    case "payload_too_large":
+      return `The request is ${String(details.bytes ?? "too many")} bytes and the service accepts at most ${String(details.limit_bytes ?? "fewer")}. Select fewer findings.`;
+    case "duplicate_finding_key":
+      return `Finding keys appear more than once: ${Array.isArray(details.finding_keys) ? details.finding_keys.join(", ") : "unknown"}.`;
+    case "idempotency_conflict":
+      return "This idempotency key was used for a different request. Remove the job entry from the triage file to start a new job.";
+    case "invalid_request":
+      return `The service refused the request${typeof details.field === "string" ? ` at ${details.field}` : ""}: ${error.message}`;
+    case "invalid_threat_model":
+      return `The service refused the threat model: ${error.message}`;
+    default:
+      return null;
+  }
+}
+
 const serviceErrorMapper: ErrorMapper = (error) => {
   if (!(error instanceof SecstantApiError) || !error.path.startsWith(SERVICE_PATH)) return null;
-  const message = serviceFailureMessage(error);
+  const message = error.path.startsWith(STAFF) || error.path === `${BASE}/me` ? staffFailureMessage(error) ?? serviceFailureMessage(error) : serviceFailureMessage(error);
   return message ? { status: error.status, code: error.code, message } : null;
 };
 
