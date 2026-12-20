@@ -322,7 +322,7 @@ export function levelWord(value: string): string {
 
 const LEVELS = ["high", "medium", "low", "informational"];
 
-function axisLabel(label: string): { axis: "impact" | "likelihood"; level: string } | null {
+export function axisLabel(label: string): { axis: "impact" | "likelihood"; level: string } | null {
   const match = /^(impact|likelihood):(.*)$/i.exec(label);
   return match ? { axis: match[1].toLowerCase() as "impact" | "likelihood", level: levelWord(match[2]) } : null;
 }

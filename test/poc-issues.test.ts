@@ -18,6 +18,7 @@ import { ServiceContext } from "../src/service/context";
 import {
   COMMENT_LIMIT,
   draftIssues,
+  labelProblems,
   listDrafts,
   newIssueProblems,
   overlappingIssues,
@@ -656,6 +657,63 @@ describe("posting", () => {
     }
   });
 
+  test("a new issue posts with labels and rating paragraphs that match the triage rating, whatever the draft says", async () => {
+    const served: ServedFinding[] = [{ key: "scan-7", status: "confirmed", kind: "scan_finding" }];
+    const { triagePath, workDir, deps, state } = await drafted([scanFinding()], served);
+    const low = ["state:new", "stage:draft", "impact:low", "likelihood:low"];
+    const triage = readTriage(triagePath);
+    triage.findings[0].issue_labels = low;
+    writeTriage(triagePath, triage);
+    const directory = join(workDir, "drafts", "scan-7");
+    const manifest = JSON.parse(readFileSync(join(directory, "draft.json"), "utf-8"));
+    writeFileSync(join(directory, "draft.json"), JSON.stringify({ ...manifest, labels: low, rating: { impact: "low", likelihood: "low" } }));
+    const body = readFileSync(join(directory, "issue.md"), "utf-8");
+    writeFileSync(join(directory, "issue.md"), body.replace(/a high impact/gi, "a low impact").replace(/a medium likelihood/gi, "a low likelihood"));
+    const sha256 = listDrafts(triagePath)[0].sha256;
+    let message = "";
+    try {
+      await postDrafts(triagePath, [{ finding_key: "scan-7", sha256 }], deps);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("scan-7: the label impact:low disagrees with the impact rating high");
+    expect(message).toContain("scan-7: the second-to-last paragraph of ## Description does not state high impact");
+    expect(posts(state)).toEqual([]);
+  });
+
+  test("a new issue carries both axis labels of its rating, matched in any case, or informational only for an informational rating", async () => {
+    const rating = { impact: "high", likelihood: "medium", severity: "high" };
+    expect(labelProblems(["Impact:High", "LIKELIHOOD:Med"], null, rating)).toEqual([]);
+    expect(labelProblems(["impact:high"], null, rating)).toEqual(["the issue has no likelihood label, its likelihood rating is medium"]);
+    expect(labelProblems(["impact:high", "impact:low", "likelihood:med"], null, rating)).toEqual(["the issue has more than one impact label: impact:high, impact:low"]);
+    expect(labelProblems(["informational"], null, rating)).toEqual([
+      "the informational label needs a rating informational on all three axes, the triage file rates impact high and likelihood medium",
+      "the issue has no impact label, its impact rating is high",
+      "the issue has no likelihood label, its likelihood rating is medium",
+    ]);
+    const informational = { impact: "informational", likelihood: "informational", severity: "informational" };
+    expect(labelProblems(["Informational"], null, informational)).toEqual([]);
+    expect(labelProblems(["state:new"], null, informational)).toEqual(["the rating is informational on all three axes, the issue needs the informational label"]);
+    const served: ServedFinding[] = [{ key: "scan-7", status: "confirmed", kind: "scan_finding" }];
+    const unlabelled = await drafted([scanFinding({ issue_labels: ["state:new", "stage:draft"] })], served);
+    expect(unlabelled.report.drafts).toEqual([]);
+    expect(JSON.stringify(unlabelled.report.problems)).toContain("the issue has no impact label, its impact rating is high");
+  });
+
+  test("a finding a PoC job returns outside the request stored for it gets no draft", async () => {
+    const { report } = await drafted(
+      [rated({}), scanFinding({ selected: false })],
+      [
+        { key: "issue-1", status: "confirmed", kind: "issue" },
+        { key: "scan-7", status: "confirmed", kind: "scan_finding" },
+      ],
+    );
+    expect(report.drafts.map((draft) => draft.finding_key)).toEqual(["issue-1"]);
+    expect(report.results.find((result) => result.finding_key === "scan-7")!.reason).toBe(
+      "PoC job poc_1 returned this finding, but the request the triage file stored for it does not hold it, so it gets no draft",
+    );
+  });
+
   test("a job entry without its request is refused", () => {
     const value = tracked(batch([rated({})]));
     const triage = JSON.parse(readFileSync(value.triagePath, "utf-8"));
@@ -857,7 +915,7 @@ describe("issue lint", () => {
       const cases: TriageFinding[] = [
         scanFinding(),
         scanFinding({ impact: "low", likelihood: "low", severity: "low", issue_labels: ["state:new", "stage:draft", "impact:low", "likelihood:low"] }),
-        scanFinding({ impact: "low", likelihood: "low", severity: "informational", issue_labels: ["state:new", "stage:draft", "informational"] }),
+        scanFinding({ impact: "informational", likelihood: "informational", severity: "informational", issue_labels: ["state:new", "stage:draft", "informational"] }),
       ];
       const scratch = mkdtempSync(join(tmpdir(), "secstant-lint-"));
       cleanup.push(scratch);

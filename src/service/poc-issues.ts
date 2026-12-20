@@ -6,7 +6,7 @@ import { SecstantApiError } from "../kernel/http";
 import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type StaffScanFindings } from "./api";
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
-import { FINDING_KEY, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
+import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
 import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
 
@@ -58,7 +58,6 @@ export interface DraftManifest {
   comment_files: string[];
   rendered_sha256: string;
   too_large: TooLarge[];
-  rating: { impact: string; likelihood: string } | null;
   problems: string[];
 }
 
@@ -640,19 +639,29 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function labelProblems(labels: readonly string[], repositoryLabels: ReadonlySet<string> | null, rating: { impact: string; likelihood: string } | null): string[] {
+export function labelProblems(labels: readonly string[], repositoryLabels: ReadonlySet<string> | null, rating: Rating): string[] {
   const problems: string[] = [];
   if (labels.length === 0) problems.push("issue_labels is empty, a new issue needs its labels");
   for (const label of labels) {
     if (repositoryLabels && !repositoryLabels.has(label)) problems.push(`the label ${label} does not exist in the review repository`);
   }
-  const axis = labels.filter((label) => /^(?:impact|likelihood):/.test(label));
-  if (labels.includes("informational") && axis.length > 0) problems.push(`the informational label joins ${axis.join(" and ")}, informational replaces both axis labels`);
-  if (rating) {
-    for (const label of axis) {
-      const [axisName, value] = label.split(":", 2) as ["impact" | "likelihood", string];
-      if (levelWord(value) !== levelWord(rating[axisName])) problems.push(`the label ${label} disagrees with the ${axisName} rating ${rating[axisName]}`);
-    }
+  const axis = labels.flatMap((label) => {
+    const parsed = axisLabel(label);
+    return parsed ? [{ label, ...parsed }] : [];
+  });
+  const informationalLabel = labels.some((label) => label.toLowerCase() === "informational");
+  if (informationalLabel && axis.length > 0) problems.push(`the informational label joins ${axis.map((entry) => entry.label).join(" and ")}, informational replaces both axis labels`);
+  const informational = [rating.impact, rating.likelihood, rating.severity].every((value) => value === "informational");
+  if (informational) {
+    if (!informationalLabel) problems.push("the rating is informational on all three axes, the issue needs the informational label");
+    return problems;
+  }
+  if (informationalLabel) problems.push(`the informational label needs a rating informational on all three axes, the triage file rates impact ${rating.impact} and likelihood ${rating.likelihood}`);
+  for (const axisName of ["impact", "likelihood"] as const) {
+    const found = axis.filter((entry) => entry.axis === axisName);
+    if (found.length === 0) problems.push(`the issue has no ${axisName} label, its ${axisName} rating is ${rating[axisName]}`);
+    else if (found.length > 1) problems.push(`the issue has more than one ${axisName} label: ${found.map((entry) => entry.label).join(", ")}`);
+    else if (found[0].level !== levelWord(rating[axisName])) problems.push(`the label ${found[0].label} disagrees with the ${axisName} rating ${rating[axisName]}`);
   }
   return problems;
 }
@@ -741,7 +750,7 @@ export function newIssueProblems(body: string, labels: readonly string[], rating
     else if (!known.has(stripped)) problems.push(`line ${line.line}: the fenced line "${stripped}" is not in ${path} at the pinned commit`);
   }
 
-  const informational = labels.includes("informational") || labels.includes("misc");
+  const informational = labels.some((label) => ["informational", "misc"].includes(label.toLowerCase()));
   const description = sections.get("## Description");
   if (!description) problems.push("the body has no ## Description section");
   else if (!informational && rating) {
@@ -933,6 +942,16 @@ function plan(triage: TriageFile, loaded: Loaded, problems: Map<string, string[]
     loaded.results.push({ finding_key: findingKey, poc_job_id: confirmed.job.id, status: confirmed.result.status, reason: "an overlap decision is drop, the finding gets no post" });
   const planned: Planned[] = [];
   for (const [findingKey, confirmed] of loaded.confirmed) {
+    const sent = triage.jobs.find((job) => job.poc_job_id === confirmed.job.id);
+    if (!sent?.request.findings.some((entry) => entry.finding_key === findingKey)) {
+      loaded.results.push({
+        finding_key: findingKey,
+        poc_job_id: confirmed.job.id,
+        status: confirmed.result.status,
+        reason: `PoC job ${confirmed.job.id} returned this finding, but the request the triage file stored for it does not hold it, so it gets no draft`,
+      });
+      continue;
+    }
     const finding = triage.findings.find((entry) => entry.finding_key === findingKey);
     const add = (problem: string) => problems.set(findingKey, [...(problems.get(findingKey) ?? []), problem]);
     if (!finding) {
@@ -1042,7 +1061,6 @@ function render(planned: Planned, triage: TriageFile, checkout: Checkout, templa
     comment_files: split.comments.map((_, index) => `comment-${index + 1}.md`),
     rendered_sha256: "",
     too_large: split.tooLarge,
-    rating: { impact: rating.impact, likelihood: rating.likelihood },
     problems: [],
   };
   const content: DraftContent = { manifest, body, comments: split.comments };
@@ -1050,13 +1068,13 @@ function render(planned: Planned, triage: TriageFile, checkout: Checkout, templa
   return { content, problems };
 }
 
-function checkContent(content: DraftContent, context: FormatContext, repositoryLabels: ReadonlySet<string> | null): string[] {
+function checkContent(content: DraftContent, rating: Rating, context: FormatContext, repositoryLabels: ReadonlySet<string> | null): string[] {
   const { manifest } = content;
   if (manifest.too_large.length > 0) return [];
   const problems = commentProblems(content.comments, manifest.marker);
   if (manifest.kind === "new_issue") {
-    problems.push(...labelProblems(manifest.labels ?? [], repositoryLabels, manifest.rating));
-    problems.push(...newIssueProblems(content.body ?? "", manifest.labels ?? [], manifest.rating, context));
+    problems.push(...labelProblems(manifest.labels ?? [], repositoryLabels, rating));
+    problems.push(...newIssueProblems(content.body ?? "", manifest.labels ?? [], rating, context));
   }
   return problems;
 }
@@ -1252,14 +1270,13 @@ export async function draftIssues(triagePath: string, deps: PocIssueDeps, option
     findingProblems.push(...rendered.problems);
     if (keptEdits) {
       content = existing!;
-      content.manifest.rating = { impact: entry.finding.impact ?? "", likelihood: entry.finding.likelihood ?? "" };
     } else {
       content = rendered.content;
       writeContent(directory, content);
     }
     findingProblems.push(...staleProblems(entry, content, rendered.content, directory));
     findingProblems.push(...(await overlapProblems(entry, content, prepared)));
-    findingProblems.push(...checkContent(content, context, repositoryLabels));
+    findingProblems.push(...checkContent(content, ratingOf(entry.finding), context, repositoryLabels));
     content.manifest.problems = findingProblems;
     writeAtomic(join(directory, MANIFEST), `${JSON.stringify(content.manifest, null, 2)}\n`);
     if (findingProblems.length > 0) {
@@ -1436,7 +1453,12 @@ export async function postDrafts(triagePath: string, approvals: readonly Approva
   if (refusals.length > 0) throw new ToolError("draft_not_approved", `nothing was posted:\n- ${refusals.join("\n- ")}`, null, { refusals });
 
   const repositoryLabels = chosen.some((entry) => entry.content.manifest.kind === "new_issue") ? await readRepositoryLabels(repository, deps.fetch) : null;
-  const problems = chosen.flatMap((entry) => checkContent(entry.content, context, repositoryLabels).map((problem) => `${entry.content.manifest.finding_key}: ${problem}`));
+  const problems = chosen.flatMap((entry) => {
+    const key = entry.content.manifest.finding_key;
+    const planned = prepared.planned.find((candidate) => candidate.findingKey === key);
+    if (!planned) return [`${key}: the triage file plans no draft for this finding`];
+    return checkContent(entry.content, ratingOf(planned.finding), context, repositoryLabels).map((problem) => `${key}: ${problem}`);
+  });
   if (problems.length > 0) throw new ToolError("draft_invalid", `nothing was posted:\n- ${problems.join("\n- ")}`, null, { problems });
 
   const posted = readPosted(workDir);
