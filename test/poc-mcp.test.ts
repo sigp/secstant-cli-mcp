@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -173,7 +173,7 @@ interface Connected {
   captured: ReturnType<typeof harness>["stub"]["captured"];
   results: string[];
   questions: string[];
-  answers: Answer[];
+  answers: (Answer | Promise<Answer>)[];
   listChanges: number;
   call(name: string, args: Record<string, unknown>): Promise<{ isError: boolean; body: Record<string, any> }>;
   tools(): Promise<string[]>;
@@ -226,9 +226,9 @@ async function connect(options: { staff: boolean | null; dialogs?: boolean; serv
     },
   };
   if (options.dialogs) {
-    client.setRequestHandler(ElicitRequestSchema, ({ params }) => {
+    client.setRequestHandler(ElicitRequestSchema, async ({ params }) => {
       connected.questions.push(params.message);
-      const action = connected.answers.shift() ?? "accept";
+      const action = await (connected.answers.shift() ?? "accept");
       if (action === "fails") throw new Error("no dialog");
       return { action };
     });
@@ -522,14 +522,14 @@ describe("1.5 prompts, steps 2 and 3", () => {
     const triagePath = await confirmedBatch(mcp);
     expect(readTriage(triagePath).threat_model.confirmed_by_user).toBe(true);
     const fresh = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "row-3a") });
-    expect(fresh.body.next).toContain("Ask the user whether trust-boundaries.md, impact.md are the threat model. Ask it for every batch");
+    expect(fresh.body.next).toContain("Ask the user whether trust-boundaries.md (docs/trust-boundaries.md), impact.md (docs/impact.md) are the threat model. Ask it for every batch");
   });
 
   test("row 3b: a scan with empty guidance gets the same question", async () => {
     const mcp = await connect({ staff: true });
     const result = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "row-3b"), scan_id: "scan_1" });
     expect(result.body.scan.guidance_present).toBe(false);
-    expect(result.body.next).toContain("Ask the user whether trust-boundaries.md, impact.md are the threat model");
+    expect(result.body.next).toContain("Ask the user whether trust-boundaries.md (docs/trust-boundaries.md), impact.md (docs/impact.md) are the threat model");
   });
 
   test("row 3c: a scan with guidance asks for the repo files alone or with scan-guidance.md", async () => {
@@ -537,7 +537,7 @@ describe("1.5 prompts, steps 2 and 3", () => {
     mcp.world.scan.guidance = "Peers are untrusted. The admin API is trusted.";
     const dir = join(fixture.root, "row-3c");
     const first = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir, scan_id: "scan_1" });
-    expect(first.body.next).toContain("Scan scan_1 has guidance. Ask the user whether the threat model is trust-boundaries.md, impact.md alone, or with the scan's guidance added as scan-guidance.md");
+    expect(first.body.next).toContain("Scan scan_1 has guidance. Ask the user whether the threat model is trust-boundaries.md (docs/trust-boundaries.md), impact.md (docs/impact.md) alone, or with the scan's guidance added as scan-guidance.md");
     const added = await mcp.call("secstant_poc_context", { checkout: fixture.top, dir, scan_id: "scan_1", with_scan_guidance: true });
     expect(added.body.documents.map((document: { name: string }) => document.name)).toContain("scan-guidance.md");
     expect(readTriage(added.body.triage_path).threat_model.includes_scan_guidance).toBe(true);
@@ -895,6 +895,25 @@ describe("start confirmations and work files", () => {
     expect(mcp.questions.at(-1)).toContain("Ratings set by the user: issue-1 impact medium, likelihood medium, severity medium.");
   });
 
+  test("both threat-model questions show the real path of the testing configuration", async () => {
+    const files = mkdtempSync(join(tmpdir(), "poc-testing-"));
+    try {
+      mkdirSync(join(files, "real"));
+      writeFileSync(join(files, "real", "testing.md"), "# Testing\n");
+      symlinkSync(join(files, "real"), join(files, "via"));
+      const given = join(files, "via", "testing.md");
+      const real = realpathSync(join(files, "real", "testing.md"));
+      const quiet = await connect({ staff: true });
+      const asked = await quiet.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "real-path-next"), testing_configuration: given });
+      expect(asked.body.next).toContain(`testing-configuration.md (${real})`);
+      const shown = await connect({ staff: true, dialogs: true });
+      await shown.call("secstant_poc_context", { checkout: fixture.top, dir: join(fixture.root, "real-path-dialog"), testing_configuration: given, user_confirmed_repositories: true, user_confirmed_threat_model: true });
+      expect(shown.questions.some((question) => question.includes(`testing-configuration.md (${real})`))).toBe(true);
+    } finally {
+      rmSync(files, { recursive: true, force: true });
+    }
+  });
+
   test("a testing configuration given as a link is refused and nothing of it is stored or sent", async () => {
     const mcp = await connect({ staff: true, dialogs: true });
     const home = mkdtempSync(join(tmpdir(), "poc-home-"));
@@ -924,6 +943,27 @@ describe("start confirmations and work files", () => {
     expect(results.filter((result) => result.body.status === "started")).toHaveLength(1);
     expect(mcp.world.posted).toHaveLength(1);
     expect(readTriage(triagePath).jobs.map((job) => job.poc_job_id)).toEqual(["poc_1"]);
+  });
+
+  test("a start that waits on its dialog holds the batch, so another start writes nothing", async () => {
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    let answer: (value: Answer) => void = () => undefined;
+    mcp.answers.push(new Promise<Answer>((resolve) => (answer = resolve)));
+    const args = { triage_path: triagePath, list_sha256: list.body.list_sha256 };
+    const first = mcp.call("secstant_poc_start", args);
+    while (mcp.questions.length === 0 || !mcp.questions.at(-1)!.startsWith("Generate PoCs")) await Bun.sleep(5);
+    const before = readFileSync(triagePath, "utf-8");
+    const second = await mcp.call("secstant_poc_start", args);
+    expect(second.isError).toBe(true);
+    expect(second.body.code).toBe("batch_locked");
+    expect(readFileSync(triagePath, "utf-8")).toBe(before);
+    answer("accept");
+    expect((await first).body.status).toBe("started");
+    expect(mcp.world.posted).toHaveLength(1);
+    expect(readTriage(triagePath).jobs.map((job) => job.poc_job_id)).toEqual(["poc_1"]);
+    expect(existsSync(join(triagePath, "..", "start.lock"))).toBe(false);
   });
 
   test("secstant_poc_get refuses a pocs/<key> link and writes nothing through it", async () => {

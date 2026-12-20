@@ -497,6 +497,7 @@ const LOCK_FILE = "start.lock";
 
 export function lockBatch(triagePath: string, holder: string): () => void {
   const workDir = dirname(triagePath);
+  if (!workExists(workDir, triagePath)) throw new ToolError("triage_not_found", `${triagePath} does not exist`);
   return workLock(workDir, join(workDir, LOCK_FILE), holder);
 }
 

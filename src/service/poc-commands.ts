@@ -328,7 +328,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
         triage.review_repo.confirmed_by_user = await confirm(context, `Use ${report.review_repo.repository} at ${report.review_repo.ref} (${report.review_repo.commit_sha.slice(0, 12)})?`);
         const codebasesConfirmed = await confirm(context, `Use the codebases ${report.selected_codebases.join(", ")} at the commits shown?`);
         for (const codebase of triage.codebases) codebase.confirmed_by_user = codebasesConfirmed;
-        triage.threat_model.confirmed_by_user = await confirm(context, `Are ${report.documents.map((document) => document.name).join(", ")} the threat model?`);
+        triage.threat_model.confirmed_by_user = await confirm(context, `Are ${report.documents.map((document) => `${document.name} (${document.source})`).join(", ")} the threat model?`);
         writeTriage(report.triage_path, triage);
         report.confirmed = {
           review_repo: triage.review_repo.confirmed_by_user,

@@ -199,7 +199,7 @@ function contextNext(report: ContextReport, outcome: string[], asking: boolean):
   const otherMissing = report.missing_documents.filter((name) => name !== "testing-configuration.md");
   if (otherMissing.length > 0) steps.push(`The review repository has no ${otherMissing.map((name) => `docs/${name}`).join(" or ")}. Tell the user, because the threat model lacks it.`);
   if (!report.confirmed.threat_model) {
-    const names = report.documents.map((document) => document.name).join(", ") || "no file";
+    const names = report.documents.map((document) => `${document.name} (${document.source})`).join(", ") || "no file";
     if (report.scan?.guidance_present && !triage.threat_model.includes_scan_guidance) {
       steps.push(
         `Scan ${report.scan.scan_id} has guidance. Ask the user whether the threat model is ${names} alone, or with the scan's guidance added as scan-guidance.md, which is with_scan_guidance true.`,
@@ -841,6 +841,10 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
                 next: "Tell the user that no PoC job was started, ask whether to change the selection or show the confirmation again, and end your turn. Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, add dialog_not_shown: true.",
               };
             }
+            gathered = await load();
+            if (listHash(selectionList(gathered), minSeverity) !== hash) {
+              return { status: "not_ready", problems: ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
+            }
             gathered.triage.selection.list_confirmed_by_user = true;
             writeTriage(triagePath, gathered.triage);
             gathered = await load();
@@ -849,18 +853,8 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             if (all.length > 0 || listHash(selectionList(gathered), minSeverity) !== hash) {
               return { status: "not_ready", problems: all.length > 0 ? all : ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
             }
-            const release = lockBatch(triagePath, "secstant_poc_start");
-            let results: Awaited<ReturnType<typeof submitJobs>>;
-            try {
-              const locked = await load();
-              if (listHash(selectionList(locked), minSeverity) !== hash) {
-                return { status: "not_ready", problems: ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
-              }
-              const planned = await planJobs(triagePath, locked, { minSeverity, targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch });
-              results = await submitJobs(triagePath, planned, await context.service());
-            } finally {
-              release();
-            }
+            const planned = await planJobs(triagePath, gathered, { minSeverity, targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch });
+            const results = await submitJobs(triagePath, planned, await context.service());
             const ids = results.map((result) => result.poc_job_id);
             return {
               status: "started",
@@ -869,7 +863,13 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
               next: `Before you call another tool, tell the user that ${plural(results.length, "PoC job")} started on ${results.map((result) => `${result.codebase} (${plural(result.finding_count, "finding")} on ${result.instances === null ? "its" : result.instances} instance${result.instances === 1 ? "" : "s"})`).join(", ")}, and that they keep running on the service if this session ends. Then call secstant_wait with wait_id ${pocWaitId(ids)}.`,
             };
           };
-          const result = await outcome();
+          const release = lockBatch(triagePath, "secstant_poc_start");
+          let result: Awaited<ReturnType<typeof outcome>>;
+          try {
+            result = await outcome();
+          } finally {
+            release();
+          }
           return refreshed.notes.length > 0 ? { ...result, selection_changes: refreshed.notes, next: `${refreshNext(refreshed.notes)}${result.next}` } : result;
         }),
     ),

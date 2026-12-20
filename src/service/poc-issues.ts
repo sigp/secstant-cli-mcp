@@ -743,6 +743,7 @@ export function newIssueProblems(body: string, labels: readonly string[], rating
   const fenced: { line: number; text: string; title: string | null }[] = [];
   let current: string | null = null;
   let fenceTitle: string | null = null;
+  const own = ownRepositories(context.codebases.map((codebase) => codebase.repository));
   const scanned = markdownLines(lines);
   for (const entry of scanned.lines) {
     const { n, raw: line } = entry;
@@ -781,6 +782,7 @@ export function newIssueProblems(body: string, labels: readonly string[], rating
       if (!existsInCodebases(context, match[0])) problems.push(`line ${n}: ${match[0]} refers to the review's own material`);
     }
     for (const match of visible.matchAll(INTERNAL_ID)) problems.push(`line ${n}: ${match[0]} is an internal id`);
+    problems.push(...markupProblems(withoutCodeSpans(visible), `line ${n}`, own));
   }
   if (scanned.openFence) problems.push("a code fence is not closed");
 
@@ -851,8 +853,7 @@ function withoutCodeSpans(text: string): string {
 
 function writeUpTextProblems(comment: string, index: number, marker: string, repositories: readonly string[]): string[] {
   const problems: string[] = [];
-  const allowed = repositories.map((repository) => `https://github.com/${repository.toLowerCase()}/`);
-  const own = (url: string) => allowed.some((prefix) => url.toLowerCase().startsWith(prefix));
+  const own = ownRepositories(repositories);
   for (const line of markdownLines(comment.replace(/\r\n?/g, "\n").split("\n")).lines) {
     if (line.kind !== "text") continue;
     const where = `comment ${index + 1} line ${line.n}`;
@@ -863,22 +864,33 @@ function writeUpTextProblems(comment: string, index: number, marker: string, rep
     const trimmed = visible.trim();
     if (/^ {0,3}#{1,6}(?:\s|$)/.test(visible) && !WRITE_UP_HEADINGS.has(trimmed)) problems.push(`${where}: the heading "${trimmed}" is not a heading of the write-up`);
     if (/^ {0,3}(?:=+|-{2,})\s*$/.test(visible) && trimmed !== "") problems.push(`${where}: a line that turns the text above it into a heading`);
-    if (!WRITE_UP_HTML.test(trimmed) && /<\/?[A-Za-z][^>]*>/.test(visible)) problems.push(`${where}: raw HTML`);
-    for (const match of visible.matchAll(/(?<![\w.@/`-])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9_.-]+)?/g)) {
-      problems.push(`${where}: the mention ${match[0]}, which notifies that account`);
-    }
-    for (const match of visible.matchAll(/!\[[^\]]*\]\s*[([]/g)) problems.push(`${where}: an image ${match[0]}`);
-    for (const match of visible.matchAll(/(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]*)/g)) {
-      if (!own(match[1])) problems.push(`${where}: a link to ${match[1] || "an empty address"}`);
-    }
-    if (/^ {0,3}\[[^\]]+\]:\s*\S/.test(visible)) problems.push(`${where}: a link reference definition`);
-    for (const match of visible.matchAll(/<?\b(?:https?:\/\/|www\.)[^\s<>)\]]+/gi)) {
-      const url = match[0].replace(/^</, "");
-      const inLink = visible.slice(0, match.index).endsWith("(") || visible.slice(0, match.index).endsWith("(<");
-      if (!inLink && !own(url)) problems.push(`${where}: a link to ${url}`);
-    }
+    if (!WRITE_UP_HTML.test(trimmed)) problems.push(...markupProblems(visible, where, own));
   }
   return problems;
+}
+
+function markupProblems(visible: string, where: string, own: (url: string) => boolean): string[] {
+  const problems: string[] = [];
+  if (/<\/?[A-Za-z][^>]*>/.test(visible)) problems.push(`${where}: raw HTML`);
+  for (const match of visible.matchAll(/(?<![\w.@/`-])@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\/[A-Za-z0-9_.-]+)?/g)) {
+    problems.push(`${where}: the mention ${match[0]}, which notifies that account`);
+  }
+  for (const match of visible.matchAll(/!\[[^\]]*\]\s*[([]/g)) problems.push(`${where}: an image ${match[0]}`);
+  for (const match of visible.matchAll(/(?<!!)\[[^\]]*\]\(\s*<?([^)\s>]*)/g)) {
+    if (!own(match[1])) problems.push(`${where}: a link to ${match[1] || "an empty address"}`);
+  }
+  if (/^ {0,3}\[[^\]]+\]:\s*\S/.test(visible)) problems.push(`${where}: a link reference definition`);
+  for (const match of visible.matchAll(/<?\b(?:https?:\/\/|www\.)[^\s<>)\]]+/gi)) {
+    const url = match[0].replace(/^</, "");
+    const inLink = visible.slice(0, match.index).endsWith("(") || visible.slice(0, match.index).endsWith("(<");
+    if (!inLink && !own(url)) problems.push(`${where}: a link to ${url}`);
+  }
+  return problems;
+}
+
+function ownRepositories(repositories: readonly string[]): (url: string) => boolean {
+  const allowed = repositories.map((repository) => `https://github.com/${repository.toLowerCase()}/`);
+  return (url) => allowed.some((prefix) => url.toLowerCase().startsWith(prefix));
 }
 
 export function commentProblems(comments: readonly string[], marker: string, repositories: readonly string[] = []): string[] {
