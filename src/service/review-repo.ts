@@ -84,13 +84,13 @@ export function readCheckout(path: string): Checkout {
   return { top, repository: parsed.repository, ref, commitSha };
 }
 
-export function readSubmodules(checkout: Checkout): Submodule[] {
+export function readSubmodules(checkout: Checkout): { submodules: Submodule[]; skipped: string[] } {
   const listed = git(checkout.top, ["config", "--blob", "HEAD:.gitmodules", "--get-regexp", "^submodule\\..*\\.(path|url)$"]);
   if (!listed.ok) {
     if (git(checkout.top, ["cat-file", "-e", "HEAD:.gitmodules"]).ok) {
       throw new ToolError("checkout_unreadable", `reading .gitmodules at HEAD failed in ${checkout.top}: ${listed.stderr}`);
     }
-    return [];
+    return { submodules: [], skipped: [] };
   }
   const entries = new Map<string, { path?: string; url?: string }>();
   for (const line of listed.stdout.split("\n").filter(Boolean)) {
@@ -102,12 +102,16 @@ export function readSubmodules(checkout: Checkout): Submodule[] {
   }
   const origin = gitOrFail(checkout.top, ["remote", "get-url", "origin"], "reading the origin remote").trim();
   const submodules: Submodule[] = [];
+  const skipped: string[] = [];
   for (const [name, entry] of entries) {
     if (!entry.path || !entry.url) throw new ToolError("checkout_unreadable", `submodule ${name} in .gitmodules has no ${entry.path ? "url" : "path"}`);
     const path = entry.path.replace(/\/+$/, "");
     const tree = gitOrFail(checkout.top, ["ls-tree", "HEAD", "--", path], `reading the recorded commit of ${path}`).trim();
     const recorded = /^160000 commit ([0-9a-f]{40})\t/.exec(tree)?.[1];
-    if (!recorded) continue;
+    if (!recorded) {
+      skipped.push(path);
+      continue;
+    }
     const inner = join(checkout.top, path);
     let worktreeCommitSha: string | null = null;
     if (existsSync(join(inner, ".git"))) {
@@ -132,7 +136,7 @@ export function readSubmodules(checkout: Checkout): Submodule[] {
     if (other) throw new ToolError("duplicate_codebase_key", `submodules ${other} and ${submodule.path} share the key ${submodule.key}`);
     seen.set(submodule.key, submodule.path);
   }
-  return submodules.sort((a, b) => a.path.localeCompare(b.path));
+  return { submodules: submodules.sort((a, b) => a.path.localeCompare(b.path)), skipped: skipped.sort() };
 }
 
 export function readAt(checkout: Checkout, commitSha: string, path: string): string | null {

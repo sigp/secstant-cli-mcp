@@ -149,6 +149,7 @@ export interface ContextReport {
   work_dir_ignored: boolean;
   review_repo: { repository: string; checkout: string; ref: string; commit_sha: string };
   codebases: CodebaseCandidate[];
+  skipped_submodules: string[];
   selected_codebases: string[];
   issue_templates: string[];
   documents: { name: string; sha256: string; source: string }[];
@@ -179,11 +180,14 @@ function codebaseCandidates(submodules: readonly Submodule[], named: ReadonlySet
   }));
 }
 
-export async function inspectCodebases(checkoutPath: string, deps: Pick<PocDeps, "fetch">): Promise<{ checkout: Checkout; codebases: CodebaseCandidate[]; issues: Issue[] }> {
+export async function inspectCodebases(
+  checkoutPath: string,
+  deps: Pick<PocDeps, "fetch">,
+): Promise<{ checkout: Checkout; codebases: CodebaseCandidate[]; skipped: string[]; issues: Issue[] }> {
   const checkout = readCheckout(checkoutPath);
-  const submodules = readSubmodules(checkout);
+  const { submodules, skipped } = readSubmodules(checkout);
   const issues = await readIssues(checkout.repository, "open", deps.fetch);
-  return { checkout, codebases: codebaseCandidates(submodules, issueKeys(issues)), issues };
+  return { checkout, codebases: codebaseCandidates(submodules, issueKeys(issues)), skipped, issues };
 }
 
 const TESTING_CONFIGURATION_LIMIT = 256 * 1024;
@@ -231,7 +235,7 @@ function prepareWorkDir(checkout: Checkout, workDir: string): void {
 }
 
 export async function writeContext(options: ContextOptions, deps: PocDeps): Promise<ContextReport> {
-  const { checkout, codebases } = await inspectCodebases(options.checkout, deps);
+  const { checkout, codebases, skipped } = await inspectCodebases(options.checkout, deps);
   const wanted = options.codebases.length > 0 ? options.codebases : codebases.filter((entry) => entry.preselected).map((entry) => entry.key);
   if (wanted.length === 0) throw new ToolError("no_codebase", "no open issue names a submodule in its Assets paths, name the codebases with --codebase <key>");
   for (const key of Object.keys(options.commits ?? {})) {
@@ -358,6 +362,7 @@ export async function writeContext(options: ContextOptions, deps: PocDeps): Prom
     work_dir_ignored: isIgnored(checkout, relative(checkout.top, workDir) || "."),
     review_repo: { repository: checkout.repository, checkout: checkout.top, ref: checkout.ref, commit_sha: checkout.commitSha },
     codebases,
+    skipped_submodules: skipped,
     selected_codebases: selected.map((entry) => entry.key),
     issue_templates: listAt(checkout, checkout.commitSha, ".github/ISSUE_TEMPLATE").map((path) => basename(path)),
     documents: documents.map((document) => ({ name: document.name, sha256: sha256(document.text), source: document.source })),

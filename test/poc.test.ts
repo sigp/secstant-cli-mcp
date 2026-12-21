@@ -308,6 +308,7 @@ describe("poc context", () => {
       deps,
     );
     expect(report.codebases.map((entry) => entry.key).sort()).toEqual(["alpha", "beta", "exporter", "workbook"]);
+    expect(report.skipped_submodules).toEqual(["manage/retired", "notes"]);
     expect(report.codebases.filter((entry) => entry.preselected).map((entry) => entry.key).sort()).toEqual(["alpha", "beta"]);
     expect(report.selected_codebases.sort()).toEqual(["alpha", "beta"]);
     const alpha = report.codebases.find((entry) => entry.key === "alpha")!;

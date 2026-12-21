@@ -634,6 +634,7 @@ function contextLines(report: Awaited<ReturnType<typeof writeContext>>): string[
       ["threat model", report.documents.map((document) => document.name).join(", ") || "none"],
       ["missing docs", report.missing_documents.join(", ") || null],
       ["templates", report.issue_templates.join(", ") || null],
+      ["not codebases", report.skipped_submodules.length ? `${report.skipped_submodules.join(", ")} (in .gitmodules, but no submodule at HEAD)` : null],
       ["scan", report.scan ? `${report.scan.scan_id} of ${report.scan.repository} @ ${report.scan.commit_sha.slice(0, 12)}${report.scan.commit_differs ? ", a different commit from the codebase" : ""}` : null],
     ]),
     "",
