@@ -6,6 +6,7 @@ import { SecstantApiError } from "../kernel/http";
 import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type StaffScanFindings } from "./api";
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
+import { refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
 import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
@@ -1034,10 +1035,6 @@ function postedEntry(posted: PostedFile, findingKey: string, hash: string): Post
   return posted.posts.find((entry) => entry.finding_key === findingKey && entry.sha256 === hash);
 }
 
-function reviewToken(): string | undefined {
-  return process.env.SECSTANT_REVIEW_GITHUB_TOKEN?.trim() || undefined;
-}
-
 export async function readRepositoryLabels(repository: string, fetchFn: typeof fetch): Promise<Set<string>> {
   const raw = await githubPages<Record<string, unknown>>(`${GITHUB_API}/repos/${repoPath(repository)}/labels?per_page=100`, "the labels", repository, fetchFn);
   return new Set(raw.map((label) => label.name).filter((name): name is string => typeof name === "string"));
@@ -1456,9 +1453,10 @@ interface GithubCreated {
   labels: string[];
 }
 
-async function githubPost(url: string, payload: Record<string, unknown>, what: string, fetchFn: typeof fetch): Promise<Record<string, unknown>> {
-  const token = reviewToken();
-  if (!token) throw new ToolError("review_token_missing", "set SECSTANT_REVIEW_GITHUB_TOKEN to a token that can write issues and comments in the review repository");
+async function githubPost(repository: string, url: string, payload: Record<string, unknown>, what: string, fetchFn: typeof fetch): Promise<Record<string, unknown>> {
+  const resolved = await resolveReviewToken();
+  if (!resolved) throw new ToolError("review_token_missing", reviewTokenMissingMessage(repository));
+  const token = resolved.token;
   let response: Response;
   try {
     response = await fetchFn(url, {
@@ -1483,7 +1481,7 @@ async function githubPost(url: string, payload: Record<string, unknown>, what: s
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
     if (githubRateLimited(response)) throw new ToolError("github_rate_limited", `GitHub rate-limited ${what}, nothing was posted for it, try again later`);
-    if (response.status === 401) throw new ToolError("review_token_rejected", "GitHub refused SECSTANT_REVIEW_GITHUB_TOKEN");
+    if (response.status === 401) throw new ToolError("review_token_rejected", refusedMessage(resolved.source));
     throw new ToolError("github_post_failed", `GitHub answered ${response.status} to ${what}${detail ? `: ${detail.slice(0, 300)}` : ""}`, response.status);
   }
   const parsed = (await response.json().catch(() => null)) as unknown;
@@ -1537,7 +1535,7 @@ export interface Approval {
 
 export async function postDrafts(triagePath: string, approvals: readonly Approval[], deps: PocIssueDeps): Promise<PostReport> {
   if (approvals.length === 0) throw new ToolError("nothing_approved", "no draft is approved, nothing was posted");
-  if (!reviewToken()) throw new ToolError("review_token_missing", "set SECSTANT_REVIEW_GITHUB_TOKEN to a token that can write issues and comments in the review repository");
+  if (!(await resolveReviewToken())) throw new ToolError("review_token_missing", reviewTokenMissingMessage(readTriage(triagePath).review_repo.repository));
   const prepared = await prepare(triagePath, deps, null);
   const { triage, workDir, checkout } = prepared;
   const repository = triage.review_repo.repository;
@@ -1626,7 +1624,7 @@ export async function postDrafts(triagePath: string, approvals: readonly Approva
         outcome.skipped.push(`issue #${found.number} with this title and body exists`);
         save();
       } else {
-        const created = createdOf(await githubPost(`${GITHUB_API}/repos/${repoPath(repository)}/issues`, { title: manifest.title, body: current.body, labels: manifest.labels }, `the new issue for ${manifest.finding_key}`, deps.fetch));
+        const created = createdOf(await githubPost(repository, `${GITHUB_API}/repos/${repoPath(repository)}/issues`, { title: manifest.title, body: current.body, labels: manifest.labels }, `the new issue for ${manifest.finding_key}`, deps.fetch));
         outcome.sent += 1;
         if (created.number === null) throw new ToolError("github_unexpected", `GitHub created the issue for ${manifest.finding_key} but returned no number`, null, { outcomes });
         record.issue = created.number;
@@ -1662,7 +1660,7 @@ export async function postDrafts(triagePath: string, approvals: readonly Approva
         save();
         continue;
       }
-      const created = createdOf(await githubPost(`${GITHUB_API}/repos/${repoPath(repository)}/issues/${issue}/comments`, { body: comment }, `${file} of ${manifest.finding_key} on issue #${issue}`, deps.fetch));
+      const created = createdOf(await githubPost(repository, `${GITHUB_API}/repos/${repoPath(repository)}/issues/${issue}/comments`, { body: comment }, `${file} of ${manifest.finding_key} on issue #${issue}`, deps.fetch));
       outcome.sent += 1;
       record.parts.push({ file, comment_url: created.html_url, found_existing: false });
       save();

@@ -1,4 +1,5 @@
 import { ToolError } from "../kernel/errors";
+import { targetAccessHint } from "./github-token";
 import { estimationFiles, submodulesToPrice } from "./estimation-files";
 import { parseRepository, repositoryLabel, type Repository } from "./github";
 import { fetchRepositoryFile, fetchRepositoryTree, type TreeEntry } from "./github-tree";
@@ -221,13 +222,13 @@ async function listRepository(
       throw new ToolError(tree.code, `GitHub returned an invalid file listing for ${label}, try again shortly`);
     }
     if (tree.code === "github_token_rejected") {
-      throw new ToolError(tree.code, "GitHub rejected the token, use a token with read access to this repository's contents", 401);
+      throw new ToolError(tree.code, `GitHub rejected the token, use a token with read access to this repository's contents. ${targetAccessHint(repository.owner, repository.name)}`, 401);
     }
     throw new ToolError(
       tree.code,
       token
         ? `the GitHub token cannot list the files of ${label} at commit ${commitSha.slice(0, 12)}, check the commit and the token's read access`
-        : `GitHub has no file listing of ${label} at commit ${commitSha.slice(0, 12)} without a token, check the commit, or set SECSTANT_GITHUB_TOKEN for a private repository`,
+        : `GitHub has no file listing of ${label} at commit ${commitSha.slice(0, 12)} without a token, check the commit. For a private repository, ${targetAccessHint(repository.owner, repository.name)}`,
     );
   }
   if (tree.truncated) {

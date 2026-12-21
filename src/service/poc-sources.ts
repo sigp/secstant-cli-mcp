@@ -1,6 +1,7 @@
 import { ToolError } from "../kernel/errors";
 import type { PocCodeReference, PocSource, StaffScanFinding, StaffScanFindings } from "./api";
 import { githubApi, githubRateLimited } from "./github";
+import { refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { readSourceAt, type Checkout, type Submodule } from "./review-repo";
 
 export const FINDING_KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -227,10 +228,6 @@ export function quotesMatch(checks: readonly FenceCheck[]): boolean {
   return checks.every((check) => check.found && check.missingLines.length === 0);
 }
 
-function reviewToken(): string | undefined {
-  return process.env.SECSTANT_REVIEW_GITHUB_TOKEN?.trim() || undefined;
-}
-
 function nextLink(response: Response): string | null {
   const header = response.headers.get("link");
   if (!header) return null;
@@ -242,7 +239,8 @@ function nextLink(response: Response): string | null {
 }
 
 export async function githubPages<T>(firstUrl: string, what: string, repository: string, fetchFn: typeof fetch): Promise<T[]> {
-  const token = reviewToken();
+  const resolved = await resolveReviewToken();
+  const token = resolved?.token;
   const items: T[] = [];
   let url: string | null = firstUrl;
   while (url) {
@@ -251,11 +249,11 @@ export async function githubPages<T>(firstUrl: string, what: string, repository:
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       if (githubRateLimited(response)) throw new ToolError("github_rate_limited", `GitHub rate-limited reading ${what} of ${repository}, try again later`);
-      if (response.status === 401) throw new ToolError("review_token_rejected", "GitHub refused SECSTANT_REVIEW_GITHUB_TOKEN");
+      if (response.status === 401) throw new ToolError("review_token_rejected", refusedMessage(resolved!.source));
       if (response.status === 404 || response.status === 403) {
         throw new ToolError(
           "review_repo_not_readable",
-          `GitHub answered ${response.status} reading ${what} of ${repository}${token ? ", check that SECSTANT_REVIEW_GITHUB_TOKEN can read its issues" : ", set SECSTANT_REVIEW_GITHUB_TOKEN to a token that can read its issues"}`,
+          `GitHub answered ${response.status} reading ${what} of ${repository}${resolved ? `, check that the ${resolved.source === "env" ? "SECSTANT_REVIEW_GITHUB_TOKEN" : "gh login"} can read its issues` : `, ${reviewTokenMissingMessage(repository)}`}`,
         );
       }
       throw new ToolError("github_unavailable", `GitHub answered ${response.status} reading ${what} of ${repository}`);

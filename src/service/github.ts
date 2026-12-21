@@ -1,4 +1,5 @@
 import { ToolError } from "../kernel/errors";
+import { targetAccessHint } from "./github-token";
 
 export interface Repository {
   owner: string;
@@ -231,12 +232,12 @@ export async function readAdvertisement(
     throw token
       ? new ToolError(
           "github_token_rejected",
-          `the GitHub token cannot read ${label}, use a token with read access to this repository's contents`,
+          `the GitHub token cannot read ${label}, use a token with read access to this repository's contents. ${targetAccessHint(repository.owner, repository.name)}`,
           response.status,
         )
       : new ToolError(
           "repository_not_found",
-          `${label} was not found on GitHub without a token, check the name, or set SECSTANT_GITHUB_TOKEN for a private repository`,
+          `${label} was not found on GitHub without a token, check the name. For a private repository, ${targetAccessHint(repository.owner, repository.name)}`,
           response.status,
         );
   }

@@ -79,7 +79,7 @@ export function registerPocIssueTools(server: McpServer, session: ServiceSession
     {
       title: "Post approved PoC issue drafts",
       description:
-        "Post drafts the user approved to the review repository with SECSTANT_REVIEW_GITHUB_TOKEN, which never leaves this computer. Each approval names a draft by finding_key and the sha256 secstant_poc_issue_drafts returned. A draft whose files changed since then is refused and nothing is posted. The tool asks the user to confirm in a dialog first. A client without dialogs gets the command the user runs in a terminal to post, and nothing is posted. Before each comment it reads the issue and skips a comment already there. Results go to issues-posted.json in the work directory.",
+        "Post drafts the user approved to the review repository with SECSTANT_REVIEW_GITHUB_TOKEN, or else the user's gh login, which never leaves this computer. When neither exists the error holds a pre-filled GitHub link that creates a fine-grained token with Issues set to read and write. Hand the user that link or tell them to run gh auth login, and never ask them to paste a token into the conversation. Each approval names a draft by finding_key and the sha256 secstant_poc_issue_drafts returned. A draft whose files changed since then is refused and nothing is posted. The tool asks the user to confirm in a dialog first. A client without dialogs gets the command the user runs in a terminal to post, and nothing is posted. Before each comment it reads the issue and skips a comment already there. Results go to issues-posted.json in the work directory.",
       inputSchema: {
         triage_path: z.string().min(1).describe("Absolute path of the batch's triage.json"),
         approved: z

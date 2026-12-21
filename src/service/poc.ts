@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { ToolError, annotated } from "../kernel/errors";
 import { workExists, workLock, workMkdir, workRead, workWrite } from "./work-files";
 import { parseRepository, readAdvertisement } from "./github";
+import { targetAccessHint } from "./github-token";
 import { SecstantApiError } from "../kernel/http";
 import {
   newIdempotencyKey,
@@ -851,7 +852,7 @@ export async function targetAccess(cloneUrl: string, token: string | null, fetch
     if (!(error instanceof ToolError) || error.code !== "repository_not_found") throw error;
   }
   if (!token) {
-    throw new ToolError("repository_not_accessible", `${repository.owner}/${repository.name} is not public, set SECSTANT_GITHUB_TOKEN or pass --token with read access to it`);
+    throw new ToolError("repository_not_accessible", `${repository.owner}/${repository.name} is not public, ${targetAccessHint(repository.owner, repository.name)}`);
   }
   await readAdvertisement(repository, token, fetchFn);
   return token;

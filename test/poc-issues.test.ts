@@ -15,6 +15,7 @@ import { approvalQuestion, registerPocIssueTools } from "../src/service/poc-issu
 import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
 import { ServiceContext } from "../src/service/context";
+import { setGhRunner } from "../src/service/github-token";
 import {
   COMMENT_LIMIT,
   commentProblems,
@@ -832,10 +833,12 @@ describe("posting", () => {
   test("posting without the review token sends nothing", async () => {
     const { triagePath, deps, state, report } = await drafted([rated({})], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
     delete process.env.SECSTANT_REVIEW_GITHUB_TOKEN;
+    setGhRunner(async () => null);
     try {
       await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: draftOf(report, "issue-1").sha256! }], deps)).rejects.toThrow("SECSTANT_REVIEW_GITHUB_TOKEN");
     } finally {
       process.env.SECSTANT_REVIEW_GITHUB_TOKEN = REVIEW_TOKEN;
+      setGhRunner(null);
     }
     expect(posts(state)).toEqual([]);
   });

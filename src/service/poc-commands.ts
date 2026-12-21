@@ -304,7 +304,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       "Run it in a local checkout of the review repository. Each submodule is a candidate codebase, and the ones named by Assets paths of open issues are chosen by default.",
       "Copies docs/trust-boundaries.md, docs/impact.md and docs/testing-configuration.md at HEAD into the work directory as the threat model.",
       "Asks to confirm the review repository, the codebases and the threat model. --yes confirms all three.",
-      "SECSTANT_REVIEW_GITHUB_TOKEN reads the review repository's issues and never leaves this computer.",
+      "SECSTANT_REVIEW_GITHUB_TOKEN reads the review repository's issues and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token.",
     ].join("\n"),
     staffOnly: true,
     options: {
@@ -450,7 +450,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       "Asks which issues with an existing PoC to regenerate, then confirms the full list. --yes confirms both with the current selection. Without a terminal it starts only with --yes.",
       "--include-covered selects every issue with an existing PoC rated at or above the minimum severity for regeneration.",
       "In a terminal it asks for one confirmation of the default codebases chosen by the majority of Assets paths, and per issue whose triage differs from its labels whether to keep the labels, take the triage rating or drop it. --yes accepts the default codebases and resolves no label difference.",
-      "SECSTANT_GITHUB_TOKEN or --token goes to the service for a private target. SECSTANT_REVIEW_GITHUB_TOKEN never leaves this computer.",
+      "SECSTANT_GITHUB_TOKEN or --token goes to the service for a private target and is never taken from gh. SECSTANT_REVIEW_GITHUB_TOKEN, or else the gh login, never leaves this computer.",
       "Running it again after an interruption resends the same requests and starts no second job.",
       "--abandon <codebase> removes a pending request that keeps failing, after it asks, or at once with --yes. It never removes an entry with a PoC job ID.",
     ].join("\n"),
