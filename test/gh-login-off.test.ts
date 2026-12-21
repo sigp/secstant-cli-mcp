@@ -31,6 +31,11 @@ test("a spawned CLI process inherits SECSTANT_GH_LOGIN=off from the test run and
   expect(existsSync(marker)).toBe(false);
 });
 
+test("0, false, no and any case of off also turn the gh login off", () => {
+  for (const value of ["0", "false", "no", "OFF", " False "]) expect(probe({ SECSTANT_GH_LOGIN: value })).toBe("null");
+  expect(existsSync(marker)).toBe(false);
+});
+
 test("without the switch the same process does run gh, so the check above is meaningful", () => {
   expect(probe({ SECSTANT_GH_LOGIN: undefined })).toBe('"gh"');
   expect(existsSync(marker)).toBe(true);

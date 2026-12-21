@@ -52,7 +52,7 @@ export function ghRunnerWith(exec: GhExec): GhRunner {
   };
 }
 
-const loginOff = (): boolean => process.env.SECSTANT_GH_LOGIN?.trim().toLowerCase() === "off";
+const loginOff = (): boolean => ["off", "0", "false", "no"].includes(process.env.SECSTANT_GH_LOGIN?.trim().toLowerCase() ?? "");
 const realRunner: GhRunner = async () => (loginOff() ? { kind: "disabled" } : ghRunnerWith(execGh)());
 
 let defaultRunner: GhRunner = realRunner;

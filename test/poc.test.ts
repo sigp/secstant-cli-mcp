@@ -756,7 +756,7 @@ describe("staff flag", () => {
     writeFileSync(join(home, "secstant", "credentials.json"), JSON.stringify({ version: 2, service: SERVICE_URL, servers: { [SERVICE_URL]: entry } }));
     const child = Bun.spawn([process.execPath, "--no-env-file", "src/index.ts", ...args], {
       cwd: join(import.meta.dir, ".."),
-      env: { PATH: process.env.PATH ?? "", XDG_CONFIG_HOME: home, SECSTANT_CREDENTIALS_STORE: "file" },
+      env: { PATH: process.env.PATH ?? "", XDG_CONFIG_HOME: home, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_GH_LOGIN: "off" },
       stdout: "pipe",
       stderr: "pipe",
     });

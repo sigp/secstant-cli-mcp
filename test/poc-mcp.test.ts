@@ -397,7 +397,7 @@ describe("staff registration", () => {
         command: process.execPath,
         args: ["--no-env-file", "src/index.ts", "mcp"],
         cwd: join(import.meta.dir, ".."),
-        env: { PATH: process.env.PATH ?? "", XDG_CONFIG_HOME: home, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_SERVICE: url },
+        env: { PATH: process.env.PATH ?? "", XDG_CONFIG_HOME: home, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_SERVICE: url, SECSTANT_GH_LOGIN: "off" },
         stderr: "pipe",
       }),
     );
