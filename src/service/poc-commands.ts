@@ -5,7 +5,7 @@ import type { CommandInput, CommandSpec, OptionSpecs } from "../kernel/framework
 import { SecstantApiError, SecstantConnectionError, delay } from "../kernel/http";
 import { formatDuration, formatTimestamp, renderKeyValues, renderTable } from "../kernel/output";
 import { WAIT_OUTAGE_LIMIT_MS } from "./jobs";
-import { POC_JOB_STATUSES_DONE, type PocJob, type ServiceClient } from "./api";
+import { POC_JOB_STATUSES_DONE, withTargetAccessHint, type PocJob, type ServiceClient } from "./api";
 import { serviceUrlFor, type ServiceContext } from "./context";
 import { readSignIn, writeStaffFlag } from "./credentials";
 import {
@@ -261,7 +261,7 @@ function jobText(job: PocJob): string {
       ["model", job.model ? `${job.model.provider} ${job.model.model} (${job.model.harness})` : null],
       ["findings", `${job.findings.length}${counts ? `: ${counts}` : ""}`],
       ["cost", typeof job.cost_usd === "number" ? `$${job.cost_usd.toFixed(2)}` : null],
-      ["error", job.error ? `${job.error.message} (${job.error.code})` : null],
+      ["error", job.error ? `${withTargetAccessHint(job.error, job.target.repository).message} (${job.error.code})` : null],
     ]),
     "",
     renderTable(job.findings, [

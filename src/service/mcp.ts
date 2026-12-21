@@ -9,6 +9,7 @@ import { errorBody, ToolError } from "../kernel/errors";
 import { cliVersion, type CommandInput } from "../kernel/framework";
 import { McpSessionBase, SIGN_IN_WAIT_MS, USER_ANSWER_MS, askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
+import { setSurface } from "./github-token";
 import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
@@ -156,6 +157,7 @@ export class ServiceSession extends McpSessionBase<ServiceToolContext> {
 
   constructor(input: CommandInput) {
     super();
+    setSurface("mcp");
     this.input = input;
     this.staffGate = new StaffGate(cachedStaff(input));
   }
@@ -194,7 +196,7 @@ function parseJobWaitId(waitId: string, staff: boolean): JobHandle {
   return { kind: match[1] as JobHandle["kind"], id: match[2] };
 }
 
-function estimateResult(estimate: Estimate, dialog: boolean): Record<string, unknown> {
+function estimateResult(estimate: Estimate, dialog: boolean, repository?: string): Record<string, unknown> {
   const processing = estimate.status === "processing";
   return {
     estimate_id: estimate.id,
@@ -203,7 +205,7 @@ function estimateResult(estimate: Estimate, dialog: boolean): Record<string, unk
     estimated_credits: estimate.estimated_credits ?? null,
     estimated_scan_seconds: estimate.estimated_scan_seconds ?? null,
     estimated_completion_seconds: processing ? (estimate.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS) : null,
-    error: withFailureAction(estimate).error ?? null,
+    error: withFailureAction(estimate, repository ? [repository] : undefined).error ?? null,
     ...(estimate.status === "completed"
       ? {
           next: dialog
@@ -400,6 +402,7 @@ async function waitForJob(
               },
             }),
             dialog(),
+            recallEstimate(service.baseUrl, id)?.repository,
           );
     return { wait_id: waitId, ...result };
   } catch (error) {
@@ -700,7 +703,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
       session.run(async (context) => {
         const service = await context.service();
         const id = await resolveEstimateId(service, args.estimate_id, extra.signal);
-        return estimateResult(await service.getEstimate(id, { signal: extra.signal }), showsDialogs(server, session));
+        return estimateResult(await service.getEstimate(id, { signal: extra.signal }), showsDialogs(server, session), recallEstimate(service.baseUrl, id)?.repository);
       }),
   );
 

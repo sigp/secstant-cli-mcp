@@ -3,6 +3,7 @@ import { ToolError, registerErrorMapper, type ErrorMapper } from "../kernel/erro
 import { HttpTransport, SecstantApiError, type RequestOptions } from "../kernel/http";
 import { formatDuration, formatUsd, renderKeyValues } from "../kernel/output";
 import type { SignedInUser } from "./credentials";
+import { repositoryNamesOf, targetAccessHint } from "./github-token";
 
 type AccountRole = "admin" | "member";
 
@@ -612,10 +613,10 @@ const serviceErrorMapper: ErrorMapper = (error) => {
 
 registerErrorMapper(serviceErrorMapper);
 
-function jobFailureAction(code: string): string | null {
+function jobFailureAction(code: string, repositories: readonly string[] = []): string | null {
   switch (code) {
     case "repository_not_accessible":
-      return "The service could not read the repository. A private repository needs a GitHub token.";
+      return `The service could not read the repository. A private repository needs a GitHub token. ${targetAccessHint(repositoryNamesOf(repositories))}`;
     case "invalid_ref":
       return "The branch, tag or commit was not found.";
     case "estimation_failed":
@@ -639,21 +640,21 @@ function jobFailureAction(code: string): string | null {
   }
 }
 
-export function withFailureAction<T extends { error?: JobError }>(job: T): T {
+export function withFailureAction<T extends { error?: JobError; repositories?: readonly JobRepository[] }>(job: T, repositories?: readonly (string | null | undefined)[]): T {
   if (!job.error) return job;
-  const action = jobFailureAction(job.error.code);
+  const action = jobFailureAction(job.error.code, (repositories ?? job.repositories?.map((entry) => entry.clone_url) ?? []).filter((entry): entry is string => typeof entry === "string"));
   return action ? { ...job, error: { ...job.error, action } } : job;
 }
 
-export function jobFailureSentence(error: JobError): string {
-  const action = jobFailureAction(error.code);
+export function jobFailureSentence(error: JobError, repositories: readonly string[] = []): string {
+  const action = error.action ?? jobFailureAction(error.code, repositories);
   const detail = error.message?.trim();
   if (!action) return detail || "it failed";
   return detail && detail !== action ? `${action} Service message: ${detail}` : action;
 }
 
-export function jobFailureText(error: JobError): string {
-  return `${jobFailureSentence(error)} (${error.code})`;
+export function jobFailureText(error: JobError, repositories: readonly string[] = []): string {
+  return `${jobFailureSentence(error, repositories)} (${error.code})`;
 }
 
 function identity(account: AccountResponse, signedIn: SignedInUser | null): { id: string; email: string | null; name: string | null } {
@@ -708,4 +709,8 @@ export function accountText(service: string, account: AccountResponse, teams: re
     ["teams", teams.filter((team) => team.member).map((team) => team.name).join(", ") || "none"],
     ["service", service],
   ]);
+}
+
+export function withTargetAccessHint<T extends { code: string; message: string }>(error: T, repository: string): T {
+  return error.code === "repository_not_accessible" ? { ...error, message: `${error.message} ${targetAccessHint(repositoryNamesOf([repository]))}` } : error;
 }

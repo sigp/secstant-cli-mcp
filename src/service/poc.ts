@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { ToolError, annotated } from "../kernel/errors";
 import { workExists, workLock, workMkdir, workRead, workWrite } from "./work-files";
 import { parseRepository, readAdvertisement } from "./github";
-import { targetAccessHint } from "./github-token";
+import { COLLABORATOR_NOTES, targetAccessHint } from "./github-token";
 import { SecstantApiError } from "../kernel/http";
 import {
   newIdempotencyKey,
@@ -843,19 +843,55 @@ export function listHash(list: ReturnType<typeof selectionList>, minSeverity: Se
 }
 
 
-export async function targetAccess(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<string | null> {
+interface BlockedTarget {
+  owner: string;
+  name: string;
+  tokenReadable: boolean;
+}
+
+async function probeTarget(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<{ token: string | null } | { blocked: BlockedTarget }> {
   const repository = parseRepository(cloneUrl);
   try {
     await readAdvertisement(repository, undefined, fetchFn);
-    return null;
+    return { token: null };
   } catch (error) {
     if (!(error instanceof ToolError) || error.code !== "repository_not_found") throw error;
   }
-  if (!token) {
-    throw new ToolError("repository_not_accessible", `${repository.owner}/${repository.name} is not public, ${targetAccessHint(repository.owner, repository.name)}`);
+  if (!token) return { blocked: { owner: repository.owner, name: repository.name, tokenReadable: false } };
+  try {
+    await readAdvertisement(repository, token, fetchFn);
+  } catch (error) {
+    if (error instanceof ToolError && error.code === "github_token_rejected" && error.status !== 401) {
+      return { blocked: { owner: repository.owner, name: repository.name, tokenReadable: true } };
+    }
+    throw error;
   }
-  await readAdvertisement(repository, token, fetchFn);
-  return token;
+  return { token };
+}
+
+function blockedError(blocked: readonly BlockedTarget[]): ToolError {
+  const names = blocked.map((target) => `${target.owner}/${target.name}`);
+  const refused = blocked.some((target) => target.tokenReadable);
+  const lead = refused ? `the GitHub token cannot read ${names.join(", ")}` : `${names.join(", ")} ${names.length === 1 ? "is" : "are"} not public`;
+  return new ToolError("repository_not_accessible", `${lead}. ${targetAccessHint(blocked, refused ? { notes: COLLABORATOR_NOTES, classic: true } : {})}`);
+}
+
+export async function checkTargets(targets: readonly { key: string; cloneUrl: string }[], token: string | null, fetchFn: typeof fetch): Promise<Map<string, string | null>> {
+  const access = new Map<string, string | null>();
+  const blocked: BlockedTarget[] = [];
+  for (const target of targets) {
+    const probed = await probeTarget(target.cloneUrl, token, fetchFn);
+    if ("blocked" in probed) blocked.push(probed.blocked);
+    else access.set(target.key, probed.token);
+  }
+  if (blocked.length > 0) throw blockedError(blocked);
+  return access;
+}
+
+export async function targetAccess(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<string | null> {
+  const probed = await probeTarget(cloneUrl, token, fetchFn);
+  if ("blocked" in probed) throw blockedError([probed.blocked]);
+  return probed.token;
 }
 
 export async function planJobs(
@@ -888,10 +924,17 @@ export async function planJobs(
     }
   }
   const confirmed = listHash(selectionList(gathered), options.minSeverity);
+  const access = await checkTargets(
+    [...groups.keys()]
+      .filter((key) => !triage.jobs.find((entry) => entry.codebase === key)?.poc_job_id)
+      .map((key) => ({ key, cloneUrl: triage.codebases.find((entry) => entry.key === key)!.clone_url })),
+    options.targetToken,
+    options.fetch,
+  );
   for (const [key, findings] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
-    const token = job?.poc_job_id ? null : await targetAccess(codebase.clone_url, options.targetToken, options.fetch);
+    const token = access.get(key) ?? null;
     const request: PocJobRequest = {
       format: "rust-patch-v1",
       target: {

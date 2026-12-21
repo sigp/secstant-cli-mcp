@@ -6,7 +6,7 @@ import type { CommandInput } from "../kernel/framework";
 import { delay } from "../kernel/http";
 import { askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
-import { POC_JOB_STATUSES_DONE, type PocJob, type ServiceClient, type Severity } from "./api";
+import { POC_JOB_STATUSES_DONE, withTargetAccessHint, type PocJob, type ServiceClient, type Severity } from "./api";
 import { serviceUrlFor, type ServiceContext } from "./context";
 import { readSignIn } from "./credentials";
 import type { ServiceSession } from "./mcp";
@@ -461,7 +461,7 @@ function jobSummary(job: PocJob) {
     finding_count: job.findings.length,
     counts: job.counts,
     estimated_completion_seconds: POC_JOB_STATUSES_DONE.has(job.status) ? null : job.estimated_completion_seconds,
-    error: job.error,
+    error: job.error ? withTargetAccessHint(job.error, job.target.repository) : job.error,
   };
 }
 

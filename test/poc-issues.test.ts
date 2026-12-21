@@ -833,7 +833,7 @@ describe("posting", () => {
   test("posting without the review token sends nothing", async () => {
     const { triagePath, deps, state, report } = await drafted([rated({})], [{ key: "issue-1", status: "confirmed", kind: "issue" }]);
     delete process.env.SECSTANT_REVIEW_GITHUB_TOKEN;
-    setGhRunner(async () => null);
+    setGhRunner(async () => ({ kind: "not_logged_in" }));
     try {
       await expect(postDrafts(triagePath, [{ finding_key: "issue-1", sha256: draftOf(report, "issue-1").sha256! }], deps)).rejects.toThrow("SECSTANT_REVIEW_GITHUB_TOKEN");
     } finally {

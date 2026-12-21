@@ -1,7 +1,7 @@
 import { ToolError } from "../kernel/errors";
 import type { PocCodeReference, PocSource, StaffScanFinding, StaffScanFindings } from "./api";
 import { githubApi, githubRateLimited } from "./github";
-import { refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
+import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { readSourceAt, type Checkout, type Submodule } from "./review-repo";
 
 export const FINDING_KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -239,21 +239,30 @@ function nextLink(response: Response): string | null {
 }
 
 export async function githubPages<T>(firstUrl: string, what: string, repository: string, fetchFn: typeof fetch): Promise<T[]> {
-  const resolved = await resolveReviewToken();
-  const token = resolved?.token;
+  let resolved = await resolveReviewToken();
   const items: T[] = [];
   let url: string | null = firstUrl;
   while (url) {
     if (!url.startsWith(`${GITHUB_API}/`)) throw new ToolError("github_unexpected", `GitHub returned a next page outside its API: ${url}`);
-    const response = await githubApi(url, token, fetchFn);
+    let response = await githubApi(url, resolved?.token, fetchFn);
+    if (response.status === 401 && resolved?.source === "gh") {
+      await response.body?.cancel().catch(() => undefined);
+      invalidateGhToken();
+      response = await githubApi(url, undefined, fetchFn);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ToolError("review_token_rejected", refusedMessage("gh"));
+      }
+      resolved = undefined;
+    }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       if (githubRateLimited(response)) throw new ToolError("github_rate_limited", `GitHub rate-limited reading ${what} of ${repository}, try again later`);
-      if (response.status === 401) throw new ToolError("review_token_rejected", refusedMessage(resolved!.source));
+      if (response.status === 401) throw new ToolError("review_token_rejected", resolved ? refusedMessage(resolved.source) : `GitHub refused the request to read ${what} of ${repository}. ${reviewTokenMissingMessage(repository)}`);
       if (response.status === 404 || response.status === 403) {
         throw new ToolError(
           "review_repo_not_readable",
-          `GitHub answered ${response.status} reading ${what} of ${repository}${resolved ? `, check that the ${resolved.source === "env" ? "SECSTANT_REVIEW_GITHUB_TOKEN" : "gh login"} can read its issues` : `, ${reviewTokenMissingMessage(repository)}`}`,
+          `GitHub answered ${response.status} reading ${what} of ${repository}${resolved ? `, check that the ${resolved.source === "env" ? "SECSTANT_REVIEW_GITHUB_TOKEN" : "gh login"} can read its issues` : `. ${reviewTokenMissingMessage(repository)}`}`,
         );
       }
       throw new ToolError("github_unavailable", `GitHub answered ${response.status} reading ${what} of ${repository}`);

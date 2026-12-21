@@ -160,7 +160,7 @@ export function findingText({ number, finding }: NumberedFinding): string {
 export function completedScan(scan: Scan, waitCommand: string, decisionHint: string): Scan {
   if (scan.status === "completed" && Array.isArray(scan.findings)) return scan;
   if (scan.status === "failed") {
-    throw new ToolError(scan.error?.code ?? "scan_failed", `${scan.id} failed, so it has no findings: ${scan.error ? jobFailureSentence(scan.error) : "no reason was given"}`);
+    throw new ToolError(scan.error?.code ?? "scan_failed", `${scan.id} failed, so it has no findings: ${scan.error ? jobFailureSentence(scan.error, (scan.repositories ?? []).map((entry) => entry.clone_url ?? entry.name)) : "no reason was given"}`);
   }
   // Waiting does not end this state: only an answer to the revised estimate does.
   if (scan.status === "awaiting_approval" && scan.requote?.answer_pending !== true) {

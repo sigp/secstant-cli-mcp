@@ -6,7 +6,7 @@ import { SecstantApiError } from "../kernel/http";
 import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type StaffScanFindings } from "./api";
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
-import { refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
+import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
 import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
 import { git, listAt, readAt, readCheckout, readSourceAt, type Checkout } from "./review-repo";
@@ -1481,7 +1481,10 @@ async function githubPost(repository: string, url: string, payload: Record<strin
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
     if (githubRateLimited(response)) throw new ToolError("github_rate_limited", `GitHub rate-limited ${what}, nothing was posted for it, try again later`);
-    if (response.status === 401) throw new ToolError("review_token_rejected", refusedMessage(resolved.source));
+    if (response.status === 401) {
+      if (resolved.source === "gh") invalidateGhToken();
+      throw new ToolError("review_token_rejected", refusedMessage(resolved.source));
+    }
     throw new ToolError("github_post_failed", `GitHub answered ${response.status} to ${what}${detail ? `: ${detail.slice(0, 300)}` : ""}`, response.status);
   }
   const parsed = (await response.json().catch(() => null)) as unknown;

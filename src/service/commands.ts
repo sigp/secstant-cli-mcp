@@ -697,7 +697,7 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
         return;
       }
       context.info(`Estimate ${shortId(accepted.id)} started for ${jobLabel(job)} (${eta(seconds)}).`);
-      const estimate = withFailureAction(await settledEstimate(context, service, accepted.id, true, resolvedDetails(job)));
+      const estimate = withFailureAction(await settledEstimate(context, service, accepted.id, true, resolvedDetails(job)), [`${job.repository.owner}/${job.repository.name}`]);
       context.output({ ...estimate, scan_command: estimate.status === "completed" ? next : null }, () =>
         [estimateText(estimate), ...(estimate.status === "completed" ? ["", `Start the scan:  ${next}`] : [])].join("\n"),
       );
@@ -728,7 +728,7 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       const remembered = recallEstimate(service.baseUrl, id);
       // Upgrade old entries only when the account and the quote can be read under the same identity.
       const owner = remembered && !remembered.accountId ? await service.bindAccount().catch(() => null) : null;
-      const estimate = withFailureAction(await settledEstimate(context, owner?.client ?? service, id, input.flag("wait")));
+      const estimate = withFailureAction(await settledEstimate(context, owner?.client ?? service, id, input.flag("wait")), [remembered?.repository]);
       let next: string | null = null;
       // A cancelled estimate whose guidance was cleared gets no command: it would silently start the scan without it.
       if (estimate.status === "completed" && remembered && !(remembered.state === "cancelled" && remembered.guidanceCleared)) {
@@ -828,7 +828,7 @@ function scanText(scan: Scan, severities: readonly string[], baseUrl: string, pr
 }
 
 async function requiredEstimate(context: ServiceContext, service: ServiceClient, estimateId: string, resume: string, details: Details): Promise<Estimate> {
-  const estimate = withFailureAction(await settledEstimate(context, service, estimateId, true, details));
+  const estimate = withFailureAction(await settledEstimate(context, service, estimateId, true, details), [details.find(([label]) => label === "Repository")?.[1].split(" @ ")[0]]);
   if (estimate.status !== "completed") {
     throw new ToolError(
       estimate.error?.code ?? "estimation_failed",

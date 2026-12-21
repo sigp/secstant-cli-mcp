@@ -1,5 +1,5 @@
 import { ToolError } from "../kernel/errors";
-import { targetAccessHint } from "./github-token";
+import { COLLABORATOR_NOTES, replaceTokenText, targetAccessHint } from "./github-token";
 
 export interface Repository {
   owner: string;
@@ -198,6 +198,19 @@ export async function readLimited(response: Response, limit: number): Promise<Ui
   return joined;
 }
 
+export async function rejectedTokenError(repository: Repository, fetchFn: typeof fetch = fetch): Promise<ToolError> {
+  const isPublic = await readAdvertisement(repository, undefined, fetchFn).then(
+    () => true,
+    () => false,
+  );
+  const label = repositoryLabel(repository);
+  return new ToolError(
+    "github_token_rejected",
+    `GitHub rejected the token as expired or revoked. ${isPublic ? `${label} is public, so ${replaceTokenText()}.` : `Replace it. ${targetAccessHint([repository])}`}`,
+    401,
+  );
+}
+
 export async function readAdvertisement(
   repository: Repository,
   token: string | undefined,
@@ -229,15 +242,17 @@ export async function readAdvertisement(
     );
   }
   if ([401, 403, 404].includes(response.status)) {
+    await response.body?.cancel().catch(() => undefined);
+    if (token && response.status === 401) throw await rejectedTokenError(repository, fetchFn);
     throw token
       ? new ToolError(
           "github_token_rejected",
-          `the GitHub token cannot read ${label}, use a token with read access to this repository's contents. ${targetAccessHint(repository.owner, repository.name)}`,
+          `the GitHub token cannot read ${label}. ${targetAccessHint([repository], { notes: COLLABORATOR_NOTES, classic: true })}`,
           response.status,
         )
       : new ToolError(
           "repository_not_found",
-          `${label} was not found on GitHub without a token, check the name. For a private repository, ${targetAccessHint(repository.owner, repository.name)}`,
+          `${label} was not found on GitHub without a token, check the name. For a private repository, ${targetAccessHint([repository])}`,
           response.status,
         );
   }
@@ -385,7 +400,7 @@ export async function checkBaseIsAncestor(
   }
   if (response.status === 401) {
     await response.body?.cancel().catch(() => undefined);
-    throw new ToolError("github_token_rejected", "GitHub rejected the token, use a token with read access to this repository's contents", 401);
+    throw await rejectedTokenError(repository, fetchFn);
   }
   if (response.status === 404 || response.status === 422) {
     await response.body?.cancel().catch(() => undefined);
