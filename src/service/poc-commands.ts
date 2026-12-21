@@ -1,4 +1,5 @@
 import { dirname, resolve } from "node:path";
+import { checkedToken } from "./github-token";
 import { createInterface } from "node:readline/promises";
 import { ToolError, UsageError, errorText } from "../kernel/errors";
 import type { CommandInput, CommandSpec, OptionSpecs } from "../kernel/framework";
@@ -165,7 +166,7 @@ async function confirm(context: ServiceContext, question: string): Promise<boole
 }
 
 function targetToken(input: CommandInput): string | null {
-  return input.string("token") ?? (process.env.SECSTANT_GITHUB_TOKEN?.trim() || null);
+  return checkedToken(input.string("token"), "--token") ?? checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN") ?? null;
 }
 
 function candidateRows(candidates: readonly Candidate[], gathered: Gathered) {

@@ -1,7 +1,7 @@
 import { ToolError } from "../kernel/errors";
 import type { PocCodeReference, PocSource, StaffScanFinding, StaffScanFindings } from "./api";
 import { githubApi, githubRateLimited } from "./github";
-import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
+import { invalidateGhToken, rememberRejectedGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { readSourceAt, type Checkout, type Submodule } from "./review-repo";
 
 export const FINDING_KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -253,6 +253,7 @@ export async function githubPages<T>(firstUrl: string, what: string, repository:
         await response.body?.cancel().catch(() => undefined);
         throw new ToolError("review_token_rejected", refusedMessage("gh"));
       }
+      rememberRejectedGhToken(resolved.token);
       resolved = undefined;
     }
     if (!response.ok) {

@@ -843,55 +843,61 @@ export function listHash(list: ReturnType<typeof selectionList>, minSeverity: Se
 }
 
 
-interface BlockedTarget {
+interface PrivateTarget {
   owner: string;
   name: string;
-  tokenReadable: boolean;
+  state: "readable" | "missing" | "cannot_read" | "rejected";
 }
 
-async function probeTarget(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<{ token: string | null } | { blocked: BlockedTarget }> {
+async function probeTarget(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<{ token: null } | { token: string; target: PrivateTarget } | { target: PrivateTarget }> {
   const repository = parseRepository(cloneUrl);
+  const identity = { owner: repository.owner, name: repository.name };
   try {
     await readAdvertisement(repository, undefined, fetchFn);
     return { token: null };
   } catch (error) {
     if (!(error instanceof ToolError) || error.code !== "repository_not_found") throw error;
   }
-  if (!token) return { blocked: { owner: repository.owner, name: repository.name, tokenReadable: false } };
+  if (!token) return { target: { ...identity, state: "missing" } };
   try {
     await readAdvertisement(repository, token, fetchFn);
   } catch (error) {
-    if (error instanceof ToolError && error.code === "github_token_rejected" && error.status !== 401) {
-      return { blocked: { owner: repository.owner, name: repository.name, tokenReadable: true } };
-    }
+    if (error instanceof ToolError && error.code === "github_token_rejected") return { target: { ...identity, state: error.status === 401 ? "rejected" : "cannot_read" } };
     throw error;
   }
-  return { token };
+  return { token, target: { ...identity, state: "readable" } };
 }
 
-function blockedError(blocked: readonly BlockedTarget[]): ToolError {
-  const names = blocked.map((target) => `${target.owner}/${target.name}`);
-  const refused = blocked.some((target) => target.tokenReadable);
-  const lead = refused ? `the GitHub token cannot read ${names.join(", ")}` : `${names.join(", ")} ${names.length === 1 ? "is" : "are"} not public`;
-  return new ToolError("repository_not_accessible", `${lead}. ${targetAccessHint(blocked, refused ? { notes: COLLABORATOR_NOTES, classic: true } : {})}`);
+function blockedError(privateTargets: readonly PrivateTarget[]): ToolError {
+  const names = (states: readonly PrivateTarget["state"][]) => privateTargets.filter((target) => states.includes(target.state)).map((target) => `${target.owner}/${target.name}`);
+  const rejected = privateTargets.some((target) => target.state === "rejected");
+  const cannotRead = names(["cannot_read"]);
+  const all = names(["readable", "missing", "cannot_read", "rejected"]);
+  const lead = rejected
+    ? "GitHub rejected the token as expired or revoked"
+    : cannotRead.length > 0
+      ? `the GitHub token cannot read ${cannotRead.join(", ")}`
+      : `${all.join(", ")} ${all.length === 1 ? "is" : "are"} not public`;
+  const refused = cannotRead.length > 0 && !rejected;
+  return new ToolError("repository_not_accessible", `${lead}. ${targetAccessHint(privateTargets, refused ? { notes: COLLABORATOR_NOTES, classic: true } : {})}`);
 }
 
 export async function checkTargets(targets: readonly { key: string; cloneUrl: string }[], token: string | null, fetchFn: typeof fetch): Promise<Map<string, string | null>> {
   const access = new Map<string, string | null>();
-  const blocked: BlockedTarget[] = [];
+  const privateTargets: PrivateTarget[] = [];
   for (const target of targets) {
     const probed = await probeTarget(target.cloneUrl, token, fetchFn);
-    if ("blocked" in probed) blocked.push(probed.blocked);
-    else access.set(target.key, probed.token);
+    if ("target" in probed) privateTargets.push(probed.target);
+    if (!("target" in probed)) access.set(target.key, null);
+    else if (probed.target.state === "readable" && "token" in probed) access.set(target.key, probed.token);
   }
-  if (blocked.length > 0) throw blockedError(blocked);
+  if (privateTargets.some((target) => target.state !== "readable")) throw blockedError(privateTargets);
   return access;
 }
 
 export async function targetAccess(cloneUrl: string, token: string | null, fetchFn: typeof fetch): Promise<string | null> {
-  const probed = await probeTarget(cloneUrl, token, fetchFn);
-  if ("blocked" in probed) throw blockedError([probed.blocked]);
-  return probed.token;
+  const access = await checkTargets([{ key: "target", cloneUrl }], token, fetchFn);
+  return access.get("target") ?? null;
 }
 
 export async function planJobs(

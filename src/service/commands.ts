@@ -1,4 +1,5 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { checkedToken } from "./github-token";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
 import { errorMessageOf } from "../kernel/http";
@@ -364,7 +365,7 @@ function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidanc
 
 export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: Guidance): JobInput {
   if (input.has("base") && input.flag("base-last-scan")) throw new UsageError("give either --base or --base-last-scan, not both");
-  const token = input.string("token") ?? process.env.SECSTANT_GITHUB_TOKEN;
+  const token = checkedToken(input.string("token"), "--token") ?? checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN");
   if (input.positionals[0] === undefined && remembered) {
     const given = ["ref", "base", "scope", "team"].filter((name) => input.has(name));
     if (given.length > 0 || input.flag("base-last-scan")) {

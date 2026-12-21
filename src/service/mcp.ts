@@ -9,7 +9,7 @@ import { errorBody, ToolError } from "../kernel/errors";
 import { cliVersion, type CommandInput } from "../kernel/framework";
 import { McpSessionBase, SIGN_IN_WAIT_MS, USER_ANSWER_MS, askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
-import { setSurface } from "./github-token";
+import { checkedToken, setSurface } from "./github-token";
 import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
@@ -95,7 +95,7 @@ export const SERVICE_MCP_INSTRUCTIONS = [
   "A paid submission requires an idempotency_key. If secstant_scan_start returns ready_to_start, that call submitted and charged nothing: follow its `next`. After submission_unknown, retry with the returned scan_arguments. After cancellation or a lost response, add recover: true to the original pinned scan_arguments before resubmitting. If the arguments were lost, check scan history before starting again. Use a fresh key for a new scan.",
   "An estimate created on this computer is pending until a scan uses it or secstant_estimate_cancel clears it. While one is pending, secstant_estimate_create and secstant_scan_start for another scan return code pending_estimate. Ask the user whether to start its scan or cancel it.",
   "Long operations return a wait_id (scan:<id> or estimate:<id>). Pass it to secstant_wait until status is no longer running, waiting at least retry_after_seconds between calls when returned. A scan can also end the wait with status awaiting_approval. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.",
-  "A private repository needs a GitHub token with read access to its contents in SECSTANT_GITHUB_TOKEN of this server's environment. The tools take no token. When Secstant cannot read a repository, the error holds a pre-filled GitHub link that creates a fine-grained token with contents read. Give the user that link, tell them to select only the target repository and generate the token, then to set it as SECSTANT_GITHUB_TOKEN in the MCP server's environment and restart the server. The gh login is never used for this token. Never ask the user to paste a token into the conversation.",
+  "A private repository needs a GitHub token with read access to its contents in SECSTANT_GITHUB_TOKEN of this server's environment. The tools take no token. When Secstant cannot read a repository, the error can name several repositories and carry several links, each a pre-filled GitHub link that creates a token with contents read, and a classic token link when the repositories span several owners or the user is an outside collaborator. The classic token's repo scope reads and writes every repository the account can reach, so name that when you offer it. Give the user the links, tell them to select all of the named repositories on the token page and generate the token, then to set it as SECSTANT_GITHUB_TOKEN in the MCP server's environment and restart the server. The gh login is never used for this token. Never ask the user to paste a token into the conversation.",
   "scan_url is the web page of a scan, where the user can follow it and read its findings. Give it to the user as it is. When a result has no scan_url, do not guess an address: the user can ask for the scan by its scan_id. account_page_url manages the account and shows no scans.",
   "Findings have no ids: they are numbered by severity within one scan, and secstant_scan_get takes that number.",
   `A completed scan returns the counts by severity and its ${FINDINGS_PAGE} most severe findings. secstant_scan_get pages through the rest and opens one finding. Give the user the counts and the findings returned, then ask which finding or severity to open. Do not list every finding. To work on several findings, pass their numbers together in \`findings\` of secstant_scan_get instead of one call each. secstant_findings_save writes the findings in full to a file on this computer.`,
@@ -443,7 +443,7 @@ function jobInputOf(args: JobArguments): JobInput {
     base: args.base,
     baseLastScan: args.base_last_scan === true,
     team: args.team,
-    token: process.env.SECSTANT_GITHUB_TOKEN,
+    token: checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN"),
     guidance: validateGuidance(args.guidance),
   };
 }

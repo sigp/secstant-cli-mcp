@@ -1,7 +1,7 @@
 import { ToolError } from "../kernel/errors";
 import { COLLABORATOR_NOTES, targetAccessHint, type RepositoryName } from "./github-token";
 import { estimationFiles, submodulesToPrice } from "./estimation-files";
-import { parseRepository, rejectedTokenError, repositoryLabel, type Repository } from "./github";
+import { parseRepository, readAdvertisement, rejectedTokenError, repositoryLabel, type Repository } from "./github";
 import { fetchRepositoryFile, fetchRepositoryTree, type TreeEntry } from "./github-tree";
 
 const MAX_SUBMODULES = 20;
@@ -321,7 +321,7 @@ export async function collectEstimationFiles(
 
   if (unreadable.length > 0) {
     const named: RepositoryName[] = unreadable.map((entry) => entry.repository);
-    if (token) named.unshift(repository);
+    if (token && (await readAdvertisement(repository, undefined).then(() => false, () => true))) named.unshift(repository);
     throw new ToolError(
       "submodule_not_priced",
       `${unreadable.map((entry) => `submodule ${entry.path} (${entry.repository.key})`).join(", ")} could not be listed, give a scope without ${unreadable.length === 1 ? "it" : "them"} or ${deepHint(deepOption)}. For private submodules, ${targetAccessHint(named)}`,

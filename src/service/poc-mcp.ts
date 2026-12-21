@@ -1,4 +1,5 @@
 import { dirname, isAbsolute, resolve } from "node:path";
+import { checkedToken } from "./github-token";
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ToolError } from "../kernel/errors";
@@ -836,7 +837,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             if (all.length > 0 || listHash(selectionList(gathered), minSeverity) !== hash) {
               return { status: "not_ready", problems: all.length > 0 ? all : ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
             }
-            const planned = await planJobs(triagePath, gathered, { minSeverity, targetToken: process.env.SECSTANT_GITHUB_TOKEN?.trim() || null, fetch });
+            const planned = await planJobs(triagePath, gathered, { minSeverity, targetToken: checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN") ?? null, fetch });
             const results = await submitJobs(triagePath, planned, await context.service());
             const ids = results.map((result) => result.poc_job_id);
             return {
