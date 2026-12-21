@@ -300,7 +300,7 @@ describe("poc fetch", () => {
 });
 
 describe("poc context", () => {
-  test("lists four submodules, preselects the two named by Assets paths and reports a differing checkout", async () => {
+  test("lists the four submodules recorded at HEAD, skips .gitmodules entries with no recorded commit, preselects the two named by Assets paths and reports a differing checkout", async () => {
     const { deps } = harness();
     const dir = join(fixture.root, "context-batch");
     const report = await writeContext(

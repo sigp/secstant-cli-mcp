@@ -69,6 +69,11 @@ export function reviewCheckout(): ReviewCheckout {
     "manage/exporter": "ssh://git@github.com/example/exporter.git",
   };
   for (const [path, url] of Object.entries(urls)) run(top, ["config", "-f", ".gitmodules", `submodule.${path}.url`, url]);
+  for (const path of ["notes", "manage/retired"]) {
+    run(top, ["config", "-f", ".gitmodules", `submodule.${path}.path`, path]);
+    run(top, ["config", "-f", ".gitmodules", `submodule.${path}.url`, `git@github.com:example/${path.split("/").at(-1)}.git`]);
+  }
+  write(top, "notes/README.md", "a plain directory that .gitmodules still lists\n");
   write(top, "docs/trust-boundaries.md", "# Trust boundaries\nPeers are untrusted.\n");
   write(top, "docs/impact.md", "# Impact\nA crash of every node is critical.\n");
   write(top, "pocs/3-covered/README.md", "existing PoC\n");

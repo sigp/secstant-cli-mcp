@@ -107,7 +107,7 @@ export function readSubmodules(checkout: Checkout): Submodule[] {
     const path = entry.path.replace(/\/+$/, "");
     const tree = gitOrFail(checkout.top, ["ls-tree", "HEAD", "--", path], `reading the recorded commit of ${path}`).trim();
     const recorded = /^160000 commit ([0-9a-f]{40})\t/.exec(tree)?.[1];
-    if (!recorded) throw new ToolError("checkout_unreadable", `${path} is listed in .gitmodules but HEAD records no submodule commit for it`);
+    if (!recorded) continue;
     const inner = join(checkout.top, path);
     let worktreeCommitSha: string | null = null;
     if (existsSync(join(inner, ".git"))) {
