@@ -115,7 +115,7 @@ export const pocIssueCommands: CommandSpec<ServiceContext>[] = [
     details: [
       "Asks to approve the drafts, with comments on existing issues and new issues listed apart. --yes approves every ready draft as it is now. --approve <finding key>=<sha256> approves one draft at that hash.",
       "A draft whose files changed after approval is refused. Before each comment it reads the issue and skips a comment already there. Results go to issues-posted.json in the work directory.",
-      "SECSTANT_REVIEW_GITHUB_TOKEN writes the issues and comments and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token.",
+      "SECSTANT_REVIEW_GITHUB_TOKEN writes the issues and comments and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token. SECSTANT_GH_LOGIN=off stops it using gh.",
     ].join("\n"),
     staffOnly: true,
     options: {

@@ -166,7 +166,9 @@ async function confirm(context: ServiceContext, question: string): Promise<boole
 }
 
 function targetToken(input: CommandInput): string | null {
-  return checkedToken(input.string("token"), "--token") ?? checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN") ?? null;
+  const flag = input.string("token");
+  if (flag !== undefined) return checkedToken(flag, "--token") ?? null;
+  return checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN") ?? null;
 }
 
 function candidateRows(candidates: readonly Candidate[], gathered: Gathered) {
@@ -305,7 +307,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       "Run it in a local checkout of the review repository. Each submodule is a candidate codebase, and the ones named by Assets paths of open issues are chosen by default.",
       "Copies docs/trust-boundaries.md, docs/impact.md and docs/testing-configuration.md at HEAD into the work directory as the threat model.",
       "Asks to confirm the review repository, the codebases and the threat model. --yes confirms all three.",
-      "SECSTANT_REVIEW_GITHUB_TOKEN reads the review repository's issues and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token.",
+      "SECSTANT_REVIEW_GITHUB_TOKEN reads the review repository's issues and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token. SECSTANT_GH_LOGIN=off stops it using gh.",
     ].join("\n"),
     staffOnly: true,
     options: {

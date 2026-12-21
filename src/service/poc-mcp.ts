@@ -59,7 +59,7 @@ import {
 } from "./poc-triage";
 
 export const POC_MCP_INSTRUCTIONS =
-  "Staff tools generate proof of concept tests for open issues of a review repository and for the findings of a scan. Run them from a local checkout of the review repository. Start with secstant_poc_context and follow the `next` of each result. Ask the user every question a `next` names and never answer for them. Triage every candidate before secstant_poc_start. Post only through secstant_poc_issues_post after the user approved the drafts. Review repository access uses SECSTANT_REVIEW_GITHUB_TOKEN or else the user's gh login. When neither exists, give the user the pre-filled token link from the error or tell them to run gh auth login. Never ask the user to paste a token into the conversation.";
+  "Staff tools generate proof of concept tests for open issues of a review repository and for the findings of a scan. Run them from a local checkout of the review repository. Start with secstant_poc_context and follow the `next` of each result. Ask the user every question a `next` names and never answer for them. Triage every candidate before secstant_poc_start. Post only through secstant_poc_issues_post after the user approved the drafts. Review repository access uses SECSTANT_REVIEW_GITHUB_TOKEN or else the user's gh login, which SECSTANT_GH_LOGIN=off disables. When neither exists, give the user the pre-filled token link from the error or tell them to run gh auth login. Never ask the user to paste a token into the conversation.";
 
 export const POC_WAIT_TEXT =
   " A wait_id poc:<id> waits for a PoC job, and poc:<id>,<id> for several. It ends when every job has completed, failed or been cancelled. A PoC job takes an hour or more.";

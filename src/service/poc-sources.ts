@@ -1,7 +1,7 @@
 import { ToolError } from "../kernel/errors";
 import type { PocCodeReference, PocSource, StaffScanFinding, StaffScanFindings } from "./api";
 import { githubApi, githubRateLimited } from "./github";
-import { invalidateGhToken, rememberRejectedGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
+import { invalidateGhToken, rejectedGhNote, rememberRejectedGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { readSourceAt, type Checkout, type Submodule } from "./review-repo";
 
 export const FINDING_KEY = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -258,7 +258,7 @@ export async function githubPages<T>(firstUrl: string, what: string, repository:
     }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
-      if (githubRateLimited(response)) throw new ToolError("github_rate_limited", `GitHub rate-limited reading ${what} of ${repository}, try again later`);
+      if (githubRateLimited(response)) throw new ToolError("github_rate_limited", `GitHub rate-limited reading ${what} of ${repository}, try again later.${rejectedGhNote()}`);
       if (response.status === 401) throw new ToolError("review_token_rejected", resolved ? refusedMessage(resolved.source) : `GitHub refused the request to read ${what} of ${repository}. ${reviewTokenMissingMessage(repository)}`);
       if (response.status === 404 || response.status === 403) {
         throw new ToolError(
@@ -266,7 +266,7 @@ export async function githubPages<T>(firstUrl: string, what: string, repository:
           `GitHub answered ${response.status} reading ${what} of ${repository}${resolved ? `, check that the ${resolved.source === "env" ? "SECSTANT_REVIEW_GITHUB_TOKEN" : "gh login"} can read its issues` : `. ${reviewTokenMissingMessage(repository)}`}`,
         );
       }
-      throw new ToolError("github_unavailable", `GitHub answered ${response.status} reading ${what} of ${repository}`);
+      throw new ToolError("github_unavailable", `GitHub answered ${response.status} reading ${what} of ${repository}.${rejectedGhNote()}`);
     }
     const page = (await response.json()) as unknown;
     if (!Array.isArray(page)) throw new ToolError("github_unexpected", `GitHub returned no list reading ${what} of ${repository}`);

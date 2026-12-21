@@ -1,11 +1,17 @@
-import { afterEach } from "bun:test";
-import { setDefaultGhRunner } from "../src/service/github-token";
+import { afterEach, beforeEach } from "bun:test";
+import { resetGhState, setDefaultGhRunner } from "../src/service/github-token";
+
+process.env.SECSTANT_GH_LOGIN = "off";
 
 let calls = 0;
 
 setDefaultGhRunner(async () => {
   calls += 1;
   return { kind: "not_logged_in" };
+});
+
+beforeEach(() => {
+  resetGhState();
 });
 
 afterEach(() => {

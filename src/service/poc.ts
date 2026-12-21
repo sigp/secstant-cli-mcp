@@ -879,7 +879,7 @@ function blockedError(privateTargets: readonly PrivateTarget[]): ToolError {
       ? `the GitHub token cannot read ${cannotRead.join(", ")}`
       : `${all.join(", ")} ${all.length === 1 ? "is" : "are"} not public`;
   const refused = cannotRead.length > 0 && !rejected;
-  return new ToolError("repository_not_accessible", `${lead}. ${targetAccessHint(privateTargets, refused ? { notes: COLLABORATOR_NOTES, classic: true } : {})}`);
+  return new ToolError("repository_not_accessible", `${lead}. ${targetAccessHint(privateTargets, refused ? { notes: COLLABORATOR_NOTES, classic: true, scope: "this batch" } : { scope: "this batch" })}`);
 }
 
 export async function checkTargets(targets: readonly { key: string; cloneUrl: string }[], token: string | null, fetchFn: typeof fetch): Promise<Map<string, string | null>> {

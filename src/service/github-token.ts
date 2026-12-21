@@ -9,7 +9,7 @@ export interface ReviewToken {
   source: TokenSource;
 }
 
-export type GhOutcome = { kind: "token"; token: string } | { kind: "missing" } | { kind: "not_logged_in" } | { kind: "timeout" };
+export type GhOutcome = { kind: "token"; token: string } | { kind: "missing" } | { kind: "not_logged_in" } | { kind: "timeout" } | { kind: "disabled" };
 export type GhRunner = () => Promise<GhOutcome>;
 export type GhExec = (file: string) => Promise<{ missing: boolean; stdout: string | null; timedOut?: boolean }>;
 
@@ -52,12 +52,15 @@ export function ghRunnerWith(exec: GhExec): GhRunner {
   };
 }
 
-let defaultRunner: GhRunner = ghRunnerWith(execGh);
+const loginOff = (): boolean => process.env.SECSTANT_GH_LOGIN?.trim().toLowerCase() === "off";
+const realRunner: GhRunner = async () => (loginOff() ? { kind: "disabled" } : ghRunnerWith(execGh)());
+
+let defaultRunner: GhRunner = realRunner;
 let runner: GhRunner = defaultRunner;
 let pending: Promise<GhOutcome> | null = null;
 let cachedToken: string | null = null;
 let rejectedToken: string | null = null;
-let negative: { kind: GhOutcome["kind"] | "rejected"; until: number } | null = null;
+let negative: { until: number } | null = null;
 let lastOutcome: GhOutcome["kind"] | "rejected" | null = null;
 let surface: Surface = "cli";
 let clock: () => number = () => Date.now();
@@ -69,6 +72,10 @@ export function setDefaultGhRunner(next: GhRunner): void {
 
 export function setGhRunner(next: GhRunner | null): void {
   runner = next ?? defaultRunner;
+  resetGhState();
+}
+
+export function resetGhState(): void {
   invalidateGhToken();
   negative = null;
   rejectedToken = null;
@@ -91,12 +98,17 @@ export function invalidateGhToken(): void {
 
 export function rememberRejectedGhToken(value: string): void {
   rejectedToken = value;
+  lastOutcome = "rejected";
+}
+
+export function rejectedGhNote(): string {
+  return lastOutcome === "rejected" ? " GitHub refused the token from the gh login, run gh auth login to fix it." : "";
 }
 
 export function checkedToken(value: string | undefined | null, name: string): string | undefined {
   const trimmed = value?.trim();
   if (!trimmed) return undefined;
-  if (/\s/.test(trimmed)) throw new ToolError("invalid_token", `${name} contains whitespace inside the value, set it to the token alone with no spaces or line breaks`);
+  if (!/^[\x21-\x7E]+$/.test(trimmed)) throw new ToolError("invalid_token", `${name} must be visible ASCII characters with no spaces or line breaks, set it to the token alone`);
   return trimmed;
 }
 
@@ -104,29 +116,27 @@ export async function resolveReviewToken(): Promise<ReviewToken | undefined> {
   const fromEnv = checkedToken(process.env[REVIEW_ENV], REVIEW_ENV);
   if (fromEnv) return { token: fromEnv, source: "env" };
   if (cachedToken) return { token: cachedToken, source: "gh" };
-  if (negative && (negative.kind === "missing" || clock() < negative.until)) {
-    lastOutcome = negative.kind;
+  if (negative && clock() < negative.until) {
+    lastOutcome = "timeout";
     return undefined;
   }
   pending ??= runner().catch((): GhOutcome => ({ kind: "not_logged_in" }));
   const started = pending;
   const outcome = await started;
-  if (pending !== started) return outcome.kind === "token" && outcome.token !== rejectedToken ? { token: outcome.token, source: "gh" } : undefined;
-  pending = null;
-  if (outcome.kind === "token") {
-    if (outcome.token === rejectedToken) {
-      negative = { kind: "rejected", until: clock() + NEGATIVE_TTL_MS };
-      lastOutcome = "rejected";
-      return undefined;
-    }
-    rejectedToken = null;
-    lastOutcome = "token";
-    cachedToken = outcome.token;
-    return { token: outcome.token, source: "gh" };
+  if (pending === started) pending = null;
+  if (outcome.kind === "timeout") negative = { until: clock() + NEGATIVE_TTL_MS };
+  if (outcome.kind !== "token") {
+    lastOutcome = outcome.kind;
+    return undefined;
   }
-  lastOutcome = outcome.kind;
-  negative = { kind: outcome.kind, until: clock() + NEGATIVE_TTL_MS };
-  return undefined;
+  if (outcome.token === rejectedToken) {
+    lastOutcome = "rejected";
+    return undefined;
+  }
+  rejectedToken = null;
+  lastOutcome = "token";
+  cachedToken = outcome.token;
+  return { token: outcome.token, source: "gh" };
 }
 
 function restartNote(): string {
@@ -199,6 +209,7 @@ export function replaceTokenText(): string {
 }
 
 export interface HintOptions {
+  scope?: string;
   notes?: readonly string[];
   classic?: boolean;
 }
@@ -209,7 +220,7 @@ export function targetAccessHint(repositories: readonly RepositoryName[], option
   const all = names.length === 0 ? "the repository" : names.length === 1 ? names[0] : `all of ${wordList(names)}`;
   const pick = names.length === 0 ? "select the repository" : names.length === 1 ? `select only ${names[0]}` : `select all of ${wordList(names)}`;
   const sentences = [`Create a token with read access to the contents of ${all} with the link in this message, ${pick} on that page, generate it and ${setTokenText()}`];
-  if (owners.length > 1) sentences.push("One token serves the whole batch and a fine-grained token covers one owner, so use the classic token link to cover all of them");
+  if (owners.length > 1) sentences.push(`One token serves ${options.scope ?? "this request"} and a fine-grained token covers one owner, so use the classic token link to cover all of them`);
   for (const note of options.notes ?? []) sentences.push(note);
   const links: string[] = [];
   if (owners.length === 0) links.push(`Fine-grained token ${tokenLink({ name: stampedName("Secstant read ", "access"), description: `Read private repositories ${USE}`, permissions: { contents: "read" } })}`);
@@ -230,10 +241,12 @@ export const COLLABORATOR_NOTES = [
 
 export function reviewTokenMissingMessage(repository: string | null): string {
   const fix =
-    lastOutcome === "missing"
+    lastOutcome === "disabled"
+      ? `SECSTANT_GH_LOGIN=off stops Secstant using gh, so set ${REVIEW_ENV}`
+      : lastOutcome === "missing"
       ? `install the GitHub CLI and run gh auth login, or set ${REVIEW_ENV}`
       : lastOutcome === "timeout"
-        ? `gh did not answer within ${GH_TIMEOUT_MS / 1000} seconds, run gh auth status to check it, or set ${REVIEW_ENV}`
+        ? `gh did not answer within ${GH_TIMEOUT_MS / 1000} seconds and Secstant tries gh again after ${NEGATIVE_TTL_MS / 1000} seconds, run gh auth status to check it, or set ${REVIEW_ENV}`
         : lastOutcome === "rejected"
           ? `the gh login's token was refused by GitHub, run gh auth login again, or set ${REVIEW_ENV}`
           : `run gh auth login, or set ${REVIEW_ENV}`;

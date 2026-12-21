@@ -324,7 +324,7 @@ export async function collectEstimationFiles(
     if (token && (await readAdvertisement(repository, undefined).then(() => false, () => true))) named.unshift(repository);
     throw new ToolError(
       "submodule_not_priced",
-      `${unreadable.map((entry) => `submodule ${entry.path} (${entry.repository.key})`).join(", ")} could not be listed, give a scope without ${unreadable.length === 1 ? "it" : "them"} or ${deepHint(deepOption)}. For private submodules, ${targetAccessHint(named)}`,
+      `${unreadable.map((entry) => `submodule ${entry.path} (${entry.repository.key})`).join(", ")} could not be listed, give a scope without ${unreadable.length === 1 ? "it" : "them"} or ${deepHint(deepOption)}. For private submodules, ${targetAccessHint(named, { scope: "this estimate" })}`,
     );
   }
 

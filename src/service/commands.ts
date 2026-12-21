@@ -365,7 +365,8 @@ function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidanc
 
 export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: Guidance): JobInput {
   if (input.has("base") && input.flag("base-last-scan")) throw new UsageError("give either --base or --base-last-scan, not both");
-  const token = checkedToken(input.string("token"), "--token") ?? checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN");
+  const tokenFlag = input.string("token");
+  const token = tokenFlag !== undefined ? (checkedToken(tokenFlag, "--token") ?? "") : checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN");
   if (input.positionals[0] === undefined && remembered) {
     const given = ["ref", "base", "scope", "team"].filter((name) => input.has(name));
     if (given.length > 0 || input.flag("base-last-scan")) {

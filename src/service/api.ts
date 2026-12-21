@@ -616,7 +616,7 @@ registerErrorMapper(serviceErrorMapper);
 function jobFailureAction(code: string, repositories: readonly string[] = []): string | null {
   switch (code) {
     case "repository_not_accessible":
-      return `The service could not read the repository. A private repository needs a GitHub token. ${targetAccessHint(repositoryNamesOf(repositories))}`;
+      return `The service could not read the repository. A private repository needs a GitHub token. ${targetAccessHint(repositoryNamesOf(repositories), { scope: "this scan or estimate" })}`;
     case "invalid_ref":
       return "The branch, tag or commit was not found.";
     case "estimation_failed":

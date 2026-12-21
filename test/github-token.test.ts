@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { ToolError } from "../src/kernel/errors";
+import { CommandInput } from "../src/kernel/framework";
+import { jobInput } from "../src/service/commands";
 import { jobFailureSentence, withFailureAction, withTargetAccessHint } from "../src/service/api";
 import { checkBaseIsAncestor, parseRepository, readAdvertisement } from "../src/service/github";
 import {
@@ -71,77 +73,93 @@ describe("review token resolution", () => {
     expect(calls).toBe(1);
   });
 
-  test("not logged in is cached for 30 seconds and read again after", async () => {
-    let now = 1_000_000;
-    setClock(() => now);
-    const outcomes: GhOutcome[] = [{ kind: "not_logged_in" }, token("gh_late")];
+  test("a fresh gh login and a fresh install are picked up on the next read", async () => {
+    const outcomes: GhOutcome[] = [{ kind: "missing" }, { kind: "not_logged_in" }, token("gh_new")];
     let calls = 0;
     setGhRunner(async () => {
       calls += 1;
       return outcomes.shift()!;
     });
     expect(await resolveReviewToken()).toBeUndefined();
-    now += 29_000;
     expect(await resolveReviewToken()).toBeUndefined();
-    expect(calls).toBe(1);
-    now += 2_000;
-    expect(await resolveReviewToken()).toEqual({ token: "gh_late", source: "gh" });
-    expect(calls).toBe(2);
+    expect(await resolveReviewToken()).toEqual({ token: "gh_new", source: "gh" });
+    expect(calls).toBe(3);
   });
 
-  test("a missing gh is cached for the process and a timeout for 30 seconds with its own message", async () => {
+  test("only a timeout is held back, for 30 seconds, and the message says gh is tried again", async () => {
     let now = 1_000_000;
     setClock(() => now);
     let calls = 0;
     setGhRunner(async () => {
       calls += 1;
-      return { kind: "missing" };
+      return calls === 1 ? { kind: "timeout" } : token("gh_after");
     });
-    await resolveReviewToken();
-    now += 3_600_000;
-    await resolveReviewToken();
+    expect(await resolveReviewToken()).toBeUndefined();
+    expect(reviewTokenMissingMessage("sigp/review")).toContain("gh did not answer within 5 seconds and Secstant tries gh again after 30 seconds");
+    now += 29_000;
+    expect(await resolveReviewToken()).toBeUndefined();
     expect(calls).toBe(1);
-    setGhRunner(async () => ({ kind: "timeout" }));
-    await resolveReviewToken();
-    expect(reviewTokenMissingMessage("sigp/review")).toContain("gh did not answer within 5 seconds");
+    now += 2_000;
+    expect(await resolveReviewToken()).toEqual({ token: "gh_after", source: "gh" });
   });
 
-  test("a token whose anonymous retry succeeded is remembered as rejected, with no further gh run or 401", async () => {
-    let now = 1_000_000;
-    setClock(() => now);
+  test("a rejected gh token is held back by value only", async () => {
+    const values = ["gho_stale", "gho_stale", "gho_fresh"];
     let runs = 0;
     setGhRunner(async () => {
       runs += 1;
-      return token("gho_stale");
+      return token(values.shift()!);
     });
     const { fetch, calls } = pageFetch((authorization) => (authorization ? new Response("", { status: 401 }) : Response.json([])));
     await githubPages(`${A}/repos/o/r/labels`, "the labels", "o/r", fetch);
     await githubPages(`${A}/repos/o/r/labels`, "the labels", "o/r", fetch);
-    await githubPages(`${A}/repos/o/r/labels`, "the labels", "o/r", fetch);
-    expect(calls).toEqual(["Bearer gho_stale", null, null, null]);
-    expect(runs).toBe(2);
-  });
-
-  test("a different gh token after the rejected one is used", async () => {
-    let now = 1_000_000;
-    setClock(() => now);
-    const values = ["gho_stale", "gho_fresh"];
-    setGhRunner(async () => token(values.shift() ?? "gho_fresh"));
-    rememberRejectedGhToken("gho_stale");
-    expect(await resolveReviewToken()).toBeUndefined();
-    now += 31_000;
+    expect(calls).toEqual(["Bearer gho_stale", null, null]);
     expect(await resolveReviewToken()).toEqual({ token: "gho_fresh", source: "gh" });
+    expect(runs).toBe(3);
   });
 
-  test("a value with whitespace inside is refused without echoing it", async () => {
+  test("an anonymous failure after a rejected gh token says GitHub refused the gh login", async () => {
+    setGhRunner(async () => token("gho_stale"));
+    const first = pageFetch((authorization) => (authorization ? new Response("", { status: 401 }) : Response.json([])));
+    await githubPages(`${A}/repos/o/r/labels`, "the labels", "o/r", first.fetch);
+    const limited = pageFetch(() => new Response("", { status: 429, headers: { "retry-after": "5" } }));
+    const rate = await githubPages(`${A}/repos/o/r/labels`, "the labels", "o/r", limited.fetch).catch((caught) => caught as ToolError);
+    expect(rate.message).toContain("GitHub refused the token from the gh login, run gh auth login");
+    const missing = pageFetch(() => new Response("", { status: 404 }));
+    const notFound = await githubPages(`${A}/repos/o/r/labels`, "the labels", "o/r", missing.fetch).catch((caught) => caught as ToolError);
+    expect(notFound.message).toContain("refused by GitHub, run gh auth login again");
+  });
+
+  test("a value that is not visible ASCII is refused without echoing it", async () => {
     process.env.SECSTANT_REVIEW_GITHUB_TOKEN = "ghp_abc def";
     const error = await resolveReviewToken().catch((caught) => caught as ToolError);
     expect(error.code).toBe("invalid_token");
     expect(error.message).toContain("SECSTANT_REVIEW_GITHUB_TOKEN");
     expect(error.message).not.toContain("ghp_abc");
+    for (const value of ["tok\u201Cen", "tok\0en", "tok\u00e9", "a\nb"]) {
+      const refused = (() => {
+        try {
+          return checkedToken(value, "SECSTANT_GITHUB_TOKEN");
+        } catch (caught) {
+          return caught as ToolError;
+        }
+      })();
+      expect(refused).toBeInstanceOf(ToolError);
+      expect((refused as ToolError).message).not.toContain(value);
+    }
     expect(checkedToken("  tok  ", "X")).toBe("tok");
     expect(checkedToken("   ", "X")).toBeUndefined();
-    expect(() => checkedToken("a\nb", "SECSTANT_GITHUB_TOKEN")).toThrow("SECSTANT_GITHUB_TOKEN contains whitespace");
+  });
+
+  test("an explicit empty --token means no token and suppresses the environment variable", () => {
+    process.env.SECSTANT_GITHUB_TOKEN = "env-target";
+    try {
+      expect(jobInput(new CommandInput(["acme/a"], { token: "" })).token).toBeFalsy();
+      expect(jobInput(new CommandInput(["acme/a"], {})).token).toBe("env-target");
+      expect(jobInput(new CommandInput(["acme/a"], { token: "flag-target" })).token).toBe("flag-target");
+    } finally {
+      delete process.env.SECSTANT_GITHUB_TOKEN;
+    }
   });
 
   test("a throwing runner gives no token", async () => {
@@ -311,7 +329,9 @@ describe("target access hints", () => {
     expect(hint).toContain("target_name=acme");
     expect(hint).toContain("target_name=other");
     expect(hint).toMatch(/https:\/\/github\.com\/settings\/tokens\/new\?scopes=repo&description=\S+$/);
-    expect(hint).toContain("fine-grained token covers one owner");
+    expect(hint).toContain("One token serves this request and a fine-grained token covers one owner");
+    expect(targetAccessHint([...many, { owner: "other", name: "c" }], { scope: "this batch" })).toContain("One token serves this batch and");
+    expect(targetAccessHint([...many, { owner: "other", name: "c" }], { scope: "this scan or estimate" })).toContain("serves this scan or estimate and");
     expect(hint).toContain("read and write every repository the account can reach and the CLI sends it to Secstant with the job");
     expect(hint).not.toContain("one per owner");
   });
