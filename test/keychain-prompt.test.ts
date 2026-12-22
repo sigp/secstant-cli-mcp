@@ -14,6 +14,8 @@ const LINUX_NOTICE =
   "Waiting for the system keyring. If a keyring prompt is open, unlock the keyring. On a machine with no desktop session, set SECSTANT_CREDENTIALS_STORE=file and then run: secstant login";
 const WINDOWS_NOTICE = "Waiting for the Windows credential store. If a Windows prompt is open, answer it.";
 const READ_FAILED = "reading the sign-in from the OS keychain failed: ";
+const BUSY = "an earlier request to the OS keychain is still waiting, answer the open prompt and try again, or in an MCP server, restart the server";
+const LOCK_NOTICE = "Waiting for another secstant command to finish.";
 const EXPIRED = "did not answer within 1 seconds, try again";
 const root = mkdtempSync(join(tmpdir(), "secstant-keychain-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -36,7 +38,7 @@ const REFRESH_READ = "get refresh-token";
 const slowReads = (answer: Answer) => ({ [ACCESS_READ]: [answer], [REFRESH_READ]: [answer] });
 const occurrences = (text: string, part: string) => text.split(part).length - 1;
 
-function setup(stub: Stub = {}, tokens: "keychain" | "file" = "keychain") {
+function setup(stub: Stub = {}, tokens: "keychain" | "file" = "keychain", account = "Acme") {
   const seen: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -47,7 +49,7 @@ function setup(stub: Stub = {}, tokens: "keychain" | "file" = "keychain") {
       if (url.pathname === "/portal/v1/company") {
         return Response.json({
           user: {},
-          company: { id: "account-a", workosOrganisationId: "org_1", name: "Acme", portalUrl: "", billingUrl: "", accountRole: "member", permissions: [], scanEstimateCostLimitUsd: null, credits: null },
+          company: { id: "account-a", workosOrganisationId: "org_1", name: account, portalUrl: "", billingUrl: "", accountRole: "member", permissions: [], scanEstimateCostLimitUsd: null, credits: null },
         });
       }
       if (url.pathname === "/user_management/authorize/device") {
@@ -238,18 +240,23 @@ describe("keychain prompt", () => {
     expect(result.seconds).toBeLessThan(4);
   });
 
-  test("the process exits only after a slow reader has all of the output", async () => {
-    const fixture = setup();
-    try {
-      const process = spawnBun([CHILD, "output"], fixture.env);
-      await Bun.sleep(700);
-      const { stdout, code } = await finished(process);
-      expect(stdout.length).toBe(3_000_000);
-      expect(code).toBe(3);
-    } finally {
-      await fixture.stop();
-    }
-  });
+  for (const [streams, redirect] of [["stdout", "2>/dev/null"], ["stdout and stderr on one pipe", "2>&1"]]) {
+    test(`a late reader of ${streams} gets every byte before the process exits`, async () => {
+      const fixture = setup({}, "keychain", "x".repeat(600_000));
+      const run = (script: string) => finished(Bun.spawn(["/bin/sh", "-c", script, process.execPath, "--no-env-file", "--preload", STUB, ENTRY, "whoami", "--json"], { env: fixture.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 20_000, killSignal: "SIGKILL" }));
+      const file = join(fixture.env.XDG_CONFIG_HOME, "output");
+      try {
+        await run(`"$0" "$@" >"${file}" ${redirect}`);
+        const expected = readFileSync(file, "utf-8");
+        expect(expected.length).toBeGreaterThan(600_000);
+        const late = await run(`"$0" "$@" ${redirect} | (sleep 1; cat)`);
+        expect(late.stdout.length).toBe(expected.length);
+        expect(late.stdout === expected).toBe(true);
+      } finally {
+        await fixture.stop();
+      }
+    });
+  }
 });
 
 describe("keychain calls", () => {
@@ -267,28 +274,39 @@ describe("keychain calls", () => {
     expect(result.started.filter((call) => call.endsWith("access-token"))).toEqual([ACCESS_READ, "set access-token", ACCESS_READ]);
   });
 
-  test("a read repeated while its expired dialog is open joins that dialog", async () => {
-    const result = await child(["twice"], { promptMs: 1_000, answers: { [ACCESS_READ]: [1_500] } });
-    expect(result.value).toEqual([expect.stringContaining(EXPIRED), "ok"]);
-    expect(result.started).toEqual([PROBE, ACCESS_READ, REFRESH_READ]);
-  });
-
-  test("a probe that expired is not remembered, and the next read uses the keychain", async () => {
-    const result = await child(["twice"], { promptMs: 1_000, answers: { [PROBE]: [1_300] } });
-    expect(result.value).toEqual([expect.stringContaining(EXPIRED), "ok"]);
-  });
+  for (const [item, call, value] of [["read", ACCESS_READ, [PROBE, ACCESS_READ, ACCESS_READ, REFRESH_READ]], ["probe", PROBE, [PROBE, PROBE, ACCESS_READ, REFRESH_READ]]] as const) {
+    test(`behind an expired ${item} the next call fails at once, and the keychain is used again after the late answer`, async () => {
+      const result = await child(["repeat", "1200"], { promptMs: 1_000, noticeMs: 5_000, answers: { [call]: [1_700, 0] } });
+      expect(result.value).toEqual({ first: expect.stringContaining(EXPIRED), second: `${READ_FAILED}${BUSY}`, waited: expect.any(Number), third: "ok" });
+      expect(result.value.waited).toBeLessThan(500);
+      expect(result.started).toEqual([...value]);
+    });
+  }
 
   test("a probe with a definite answer is remembered", async () => {
-    const refused = await child(["twice"], { answers: { [PROBE]: ["reject"] } });
+    const refused = await child(["repeat", "0"], { answers: { [PROBE]: ["reject"] } });
     expect(refused.started).toEqual([PROBE]);
-    const available = await child(["twice"], {});
+    const available = await child(["repeat", "0"], {});
     expect(available.started.filter((call) => call === PROBE)).toHaveLength(1);
   });
 
-  test("an unanswered keychain write expires and the sign-in goes to the file", async () => {
-    const result = await child(["write"], { promptMs: 300, noticeMs: 5_000, answers: { "set refresh-token": [null] } });
-    expect(result.value).toBe("file");
-    expect(result.seconds).toBeLessThan(5);
+  test("a read asked for after a delete does not share the read from before it", async () => {
+    const result = await child(["replaced"], { answers: { [ACCESS_READ]: [400, 0] } });
+    expect(result.value).toEqual(["ok", "ok", true]);
+    expect(result.started.filter((call) => call.endsWith("access-token"))).toEqual([ACCESS_READ, "delete access-token", ACCESS_READ]);
+  });
+
+  test("an unanswered write costs one bound, its cleanup never starts later, and the next write uses the keychain", async () => {
+    const result = await child(["write", "1200"], { promptMs: 1_000, noticeMs: 5_000, answers: { "set refresh-token": [1_700, 0] } });
+    expect(result.value).toEqual([{ tokens: "file", waited: expect.any(Number) }, "keychain"]);
+    expect(result.value[0].waited).toBeLessThan(1_800);
+    expect(result.started).toEqual([PROBE, "set refresh-token", "set refresh-token", "set access-token"]);
+  });
+
+  test("a write whose probe is never answered keeps the sign-in in the file", async () => {
+    const result = await child(["write", "0"], { promptMs: 500, noticeMs: 5_000, answers: { [PROBE]: [null] } });
+    expect(result.value).toEqual([{ tokens: "file", waited: expect.any(Number) }, "file"]);
+    expect(result.started).toEqual([PROBE]);
   });
 
   test("an unanswered keychain delete expires and is reported", async () => {
@@ -337,9 +355,28 @@ describe("keychain notice in an MCP server", () => {
   }, 20_000);
 });
 
+describe("an MCP server behind an unanswered keychain call", () => {
+  test("three tool calls fail at once, and a tool call after the late answer succeeds", async () => {
+    const server = await mcp({ promptMs: 1_000, answers: { [ACCESS_READ]: [3_000, 0] } });
+    try {
+      await untilTrue(() => server.started().includes(ACCESS_READ));
+      await Bun.sleep(1_300);
+      const since = Date.now();
+      const results = await Promise.all([server.account(), server.account(), server.account()]);
+      expect(Date.now() - since).toBeLessThan(700);
+      for (const result of results) expect(result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining(BUSY) }] });
+      expect(server.started()).toEqual([PROBE, ACCESS_READ]);
+      await untilTrue(() => server.calls().includes(`end ${ACCESS_READ}`));
+      expect((await server.account()).isError).toBeFalsy();
+    } finally {
+      await server.stop();
+    }
+  }, 20_000);
+});
+
 describe("credentials lock", () => {
-  async function contend(holdMs: number, timing: Partial<typeof lockTiming>) {
-    const fixture = setup();
+  async function contend(holdMs: number, timing: Partial<typeof lockTiming>, stub: Stub = {}) {
+    const fixture = setup(stub);
     const env = { ...fixture.env, SECSTANT_TEST_LOCK: JSON.stringify(timing) };
     try {
       const holder = finished(spawnBun([CHILD, "hold", String(holdMs)], env));
@@ -347,7 +384,7 @@ describe("credentials lock", () => {
       const waiter = finished(spawnBun([CHILD, "wait"], env));
       const [held, waited] = await Promise.all([holder, waiter]);
       expect([held.code, waited.code]).toEqual([0, 0]);
-      return { held: lines(held.stdout), waited: lines(waited.stdout) };
+      return { held: lines(held.stdout), waited: lines(waited.stdout), stderr: [held.stderr, waited.stderr] };
     } finally {
       await fixture.stop();
     }
@@ -366,6 +403,35 @@ describe("credentials lock", () => {
     expect(waited).toEqual([{ result: expect.stringContaining("stayed locked"), waited: expect.any(Number) }]);
     expect(Number(waited[0].waited)).toBeGreaterThanOrEqual(500);
     expect(Number(waited[0].waited)).toBeLessThan(2_500);
+  }, 20_000);
+
+  test("a waiter says once on stderr that it waits, and a later keychain wait has its own notice", async () => {
+    const { waited, stderr } = await contend(1_500, {}, { noticeMs: 200, answers: slowReads(500) });
+    expect(waited.at(-1)).toMatchObject({ result: "ok" });
+    expect(stderr).toEqual(["", `${LOCK_NOTICE}\n${NOTICE}\n`]);
+  }, 20_000);
+
+  test("a waiter that gets the lock before the notice delay prints nothing", async () => {
+    const { stderr } = await contend(500, {}, { noticeMs: 5_000 });
+    expect(stderr).toEqual(["", ""]);
+  }, 20_000);
+
+  test("a waiter takes over the lock of a process that died", async () => {
+    const fixture = setup();
+    const lock = join(fixture.env.XDG_CONFIG_HOME, "secstant", "credentials.json.lock");
+    const env = { ...fixture.env, SECSTANT_TEST_LOCK: JSON.stringify({ staleMs: 1_000, heartbeatMs: 100, waitMs: 6_000 }) };
+    try {
+      const holder = spawnBun([CHILD, "hold", "15000"], env);
+      await untilTrue(() => existsSync(lock));
+      holder.kill("SIGKILL");
+      await holder.exited;
+      expect(existsSync(lock)).toBe(true);
+      const waiter = await finished(spawnBun([CHILD, "wait"], env));
+      expect(lines(waiter.stdout).at(-1)).toMatchObject({ result: "ok" });
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      await fixture.stop();
+    }
   }, 20_000);
 
   test("the wait limit outlasts a holder whose every keychain call is answered at the last moment", () => {

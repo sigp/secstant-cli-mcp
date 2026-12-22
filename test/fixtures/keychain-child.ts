@@ -1,5 +1,4 @@
-import { mkdirSync, rmdirSync } from "node:fs";
-import { flushOutput } from "../../src/kernel/output";
+import { copyFileSync, mkdirSync, rmdirSync } from "node:fs";
 import { ServiceAuth } from "../../src/service/auth";
 import { credentialsPath, lockTiming, readCredentials, readSignIn, removeCredentials, withCredentialsLock, writeCredentials } from "../../src/service/credentials";
 
@@ -40,12 +39,20 @@ const scenarios: Record<string, () => Promise<void>> = {
   },
   async wait() {
     const started = Date.now();
-    const result = await outcome(withCredentialsLock(async () => report({ entered: Date.now() })));
+    const result = await outcome(withCredentialsLock(async () => {
+      report({ entered: Date.now() });
+      await readCredentials(SERVICE);
+    }));
     report({ result, waited: Date.now() - started });
+    process.exit();
   },
   async write() {
+    const started = Date.now();
     await writeCredentials(SERVICE, credentials);
-    report(readSignIn(SERVICE)?.tokens);
+    const first = { tokens: readSignIn(SERVICE)?.tokens, waited: Date.now() - started };
+    await Bun.sleep(Number(args[0]));
+    await writeCredentials(SERVICE, credentials);
+    report([first, readSignIn(SERVICE)?.tokens]);
     process.exit();
   },
   async remove() {
@@ -56,8 +63,24 @@ const scenarios: Record<string, () => Promise<void>> = {
     report(await Promise.all([1, 2, 3].map(() => outcome(readCredentials(SERVICE)))));
     process.exit();
   },
-  async twice() {
-    report([await outcome(readCredentials(SERVICE)), await outcome(readCredentials(SERVICE))]);
+  async repeat() {
+    const first = await outcome(readCredentials(SERVICE));
+    const started = Date.now();
+    const second = await outcome(readCredentials(SERVICE));
+    const waited = Date.now() - started;
+    await Bun.sleep(Number(args[0]));
+    report({ first, second, waited, third: await outcome(readCredentials(SERVICE)) });
+    process.exit();
+  },
+  async replaced() {
+    const kept = `${credentialsPath()}.kept`;
+    copyFileSync(credentialsPath(), kept);
+    const before = outcome(readCredentials(SERVICE));
+    await Bun.sleep(50);
+    const removed = removeCredentials(SERVICE);
+    await Bun.sleep(50);
+    copyFileSync(kept, credentialsPath());
+    report([await outcome(readCredentials(SERVICE)), await before, await removed]);
     process.exit();
   },
   async rewrite() {
@@ -81,12 +104,6 @@ const scenarios: Record<string, () => Promise<void>> = {
     });
     report([await auth.recover({ Authorization: `Bearer ${args[0]}` }), retries, readSignIn(SERVICE)?.tokens]);
     process.exit();
-  },
-  async output() {
-    process.stdout.write("x".repeat(3_000_000));
-    setInterval(() => {}, 60_000);
-    await flushOutput();
-    process.exit(3);
   },
 };
 

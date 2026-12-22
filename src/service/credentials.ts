@@ -70,23 +70,18 @@ export const lockTiming = {
 const FILE_STORE_HINT = "set SECSTANT_CREDENTIALS_STORE=file and then run: secstant login";
 const PROBE_NAME = "availability-check";
 
-interface NoticeScope {
-  shown: boolean;
-}
+const KEYCHAIN_BUSY =
+  "an earlier request to the OS keychain is still waiting, answer the open prompt and try again, or in an MCP server, restart the server";
+const LOCK_NOTICE = "Waiting for another secstant command to finish.";
 
-const noticeScopes = new AsyncLocalStorage<NoticeScope>();
-const processNotice: NoticeScope = { shown: false };
+const shownNotices = new AsyncLocalStorage<Set<string>>();
+const processNotices = new Set<string>();
 let keychainNotice: (text: string) => void = (text) => process.stderr.write(`${text}\n`);
 
 let availability: Promise<boolean> | null = null;
 let unavailableReason: string | null = null;
 
-interface OpenCall {
-  read: string | null;
-  work: Promise<unknown>;
-}
-
-let openCall: OpenCall | null = null;
+let unanswered: Promise<unknown> | null = null;
 let lastTurn: Promise<unknown> = Promise.resolve();
 const sharedReads = new Map<string, Promise<string | null>>();
 
@@ -104,8 +99,8 @@ export class SignInError extends Error {
   }
 }
 
-class KeychainExpired extends Error {
-  override name = "KeychainExpired";
+class KeychainUnanswered extends Error {
+  override name = "KeychainUnanswered";
 }
 
 registerErrorMapper((error) => (error instanceof SignInError ? { status: null, code: error.code, message: error.message } : null));
@@ -130,7 +125,7 @@ export function setKeychainNotice(notice: (text: string) => void): void {
 }
 
 export function withOwnKeychainNotice<T>(work: () => Promise<T>): Promise<T> {
-  return noticeScopes.run({ shown: false }, work);
+  return shownNotices.run(new Set(), work);
 }
 
 function keychainNoticeText(): string {
@@ -152,44 +147,35 @@ function keychainExpiry(): string {
   return `the system keyring did not answer ${within}, try again, and if a keyring prompt is open, unlock the keyring, or on a machine with no desktop session, ${FILE_STORE_HINT}`;
 }
 
-function noticed<T>(answer: Promise<T>): Promise<T> {
-  const scope = noticeScopes.getStore() ?? processNotice;
+function noticed<T>(answer: Promise<T>, text = keychainNoticeText()): Promise<T> {
+  const shown = shownNotices.getStore() ?? processNotices;
   const timer = setTimeout(() => {
-    if (scope.shown) return;
-    scope.shown = true;
-    keychainNotice(keychainNoticeText());
+    if (shown.has(text)) return;
+    shown.add(text);
+    keychainNotice(text);
   }, keychainTiming.noticeMs);
   return answer.finally(() => clearTimeout(timer));
 }
 
-// A call that expired can still have its dialog open. The next call waits for it, and a repeated read joins it.
-async function startCall<T>(read: string | null, start: () => Promise<T>, expired: () => boolean): Promise<T> {
-  if (openCall && read !== null && openCall.read === read) return openCall.work as Promise<T>;
-  await openCall?.work.catch(() => undefined);
-  if (expired()) throw new KeychainExpired(keychainExpiry());
-  const call = { read, work: start() };
-  openCall = call;
-  const close = () => {
-    if (openCall === call) openCall = null;
-  };
-  call.work.then(close, close);
-  return call.work;
-}
-
-function bounded<T>(read: string | null, start: () => Promise<T>): Promise<T> {
-  let expired = false;
+async function bounded<T>(start: () => Promise<T>): Promise<T> {
+  if (unanswered) throw new KeychainUnanswered(KEYCHAIN_BUSY);
+  const work = start();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expiry = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
-      expired = true;
-      reject(new KeychainExpired(keychainExpiry()));
+      unanswered = work;
+      const settled = () => {
+        unanswered = null;
+      };
+      work.then(settled, settled);
+      reject(new KeychainUnanswered(keychainExpiry()));
     }, keychainTiming.promptMs);
   });
-  return Promise.race([startCall(read, start, () => expired), expiry]).finally(() => clearTimeout(timer));
+  return Promise.race([work, expiry]).finally(() => clearTimeout(timer));
 }
 
-function inTurn<T>(read: string | null, start: () => Promise<T>): Promise<T> {
-  const turn = lastTurn.then(() => bounded(read, start));
+function inTurn<T>(start: () => Promise<T>): Promise<T> {
+  const turn = lastTurn.then(() => bounded(start));
   lastTurn = turn.catch(() => undefined);
   return turn;
 }
@@ -203,7 +189,7 @@ function required(): SecretsApi {
 function keychainGet(name: string): Promise<string | null> {
   let read = sharedReads.get(name);
   if (!read) {
-    const started = inTurn(name, async () => required().get({ service: KEYCHAIN_SERVICE, name }));
+    const started = inTurn(async () => required().get({ service: KEYCHAIN_SERVICE, name }));
     const settled = () => {
       if (sharedReads.get(name) === started) sharedReads.delete(name);
     };
@@ -216,12 +202,12 @@ function keychainGet(name: string): Promise<string | null> {
 
 async function keychainSet(name: string, value: string): Promise<void> {
   sharedReads.delete(name);
-  await noticed(inTurn(null, async () => required().set({ service: KEYCHAIN_SERVICE, name, value, persist: "local" })));
+  await noticed(inTurn(async () => required().set({ service: KEYCHAIN_SERVICE, name, value, persist: "local" })));
 }
 
 async function keychainDelete(name: string): Promise<void> {
   sharedReads.delete(name);
-  await noticed(inTurn(null, async () => required().delete({ service: KEYCHAIN_SERVICE, name })));
+  await noticed(inTurn(async () => required().delete({ service: KEYCHAIN_SERVICE, name })));
 }
 
 async function probe(): Promise<boolean> {
@@ -230,7 +216,7 @@ async function probe(): Promise<boolean> {
     await keychainGet(PROBE_NAME);
     return true;
   } catch (error) {
-    if (error instanceof KeychainExpired) throw error;
+    if (error instanceof KeychainUnanswered) throw error;
     unavailableReason = errorMessageOf(error);
     return false;
   }
@@ -370,7 +356,7 @@ async function storeInKeychain(baseUrl: string, credentials: StoredCredentials):
     await keychainSet(keychainName(baseUrl, "access-token"), credentials.accessToken);
     return "stored";
   } catch (error) {
-    if (!(error instanceof KeychainExpired)) disableKeychain();
+    if (!(error instanceof KeychainUnanswered)) disableKeychain();
     return "failed";
   }
 }
@@ -520,15 +506,11 @@ function holdsLock(lock: string, owner: string): boolean {
   }
 }
 
-export async function withCredentialsLock<T>(work: () => Promise<T>): Promise<T> {
-  mkdirSync(configDir(), { recursive: true, mode: 0o700 });
-  const lock = `${credentialsPath()}.lock`;
-  const owner = `${process.pid}.${randomUUID()}`;
+async function takeLock(lock: string, owner: string): Promise<void> {
   const started = Date.now();
   for (;;) {
     try {
-      writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
-      break;
+      return writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
     } catch (error) {
       if (codeOf(error) !== "EEXIST") throw error;
       if (Date.now() - started > lockTiming.waitMs) {
@@ -538,6 +520,13 @@ export async function withCredentialsLock<T>(work: () => Promise<T>): Promise<T>
     if (lockAge(lock) > lockTiming.staleMs) removeQuietly(lock);
     await delay(LOCK_RETRY_MS);
   }
+}
+
+export async function withCredentialsLock<T>(work: () => Promise<T>): Promise<T> {
+  mkdirSync(configDir(), { recursive: true, mode: 0o700 });
+  const lock = `${credentialsPath()}.lock`;
+  const owner = `${process.pid}.${randomUUID()}`;
+  await noticed(takeLock(lock, owner), LOCK_NOTICE);
   const heartbeat = setInterval(() => {
     if (!holdsLock(lock, owner)) return;
     try {
