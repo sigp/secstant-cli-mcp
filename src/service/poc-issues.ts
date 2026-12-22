@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { ToolError } from "../kernel/errors";
 import { SecstantApiError } from "../kernel/http";
-import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type PocScanFindings } from "./api";
+import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocLanguage, type PocJob, type ServiceClient, type PocScanFindings } from "./api";
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
 import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
@@ -115,14 +115,31 @@ interface RootCauseStep {
   symbol: string | null;
 }
 
-interface PocDetails {
-  pinned_exit: number;
-  fixed_exit: number;
+interface RustPoc {
+  language?: "rust";
   package: string;
   test_target: string;
   test_filter: string;
   cargo_flags: string;
 }
+
+interface GoPoc {
+  language: "go";
+  module_dir: string;
+  package: string;
+  test_filter: string;
+  go_flags: string;
+}
+
+type PocDetails = (RustPoc | GoPoc) & { pinned_exit: number; fixed_exit: number };
+
+const POC_FIELDS: Record<PocLanguage, readonly string[]> = {
+  rust: ["package", "test_target", "test_filter", "cargo_flags"],
+  go: ["module_dir", "package", "test_filter", "go_flags"],
+};
+const MAY_BE_EMPTY: ReadonlySet<string> = new Set(["cargo_flags", "go_flags"]);
+const GO_FLAG = /^(?:-race|-tags=[^\s,]+(?:,[^\s,]+)*)$/;
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
 
 interface IssueText {
   trigger: string;
@@ -201,7 +218,14 @@ function shellWord(value: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function reproduceCommand(poc: Pick<PocDetails, "package" | "test_target" | "test_filter" | "cargo_flags">): string {
+function goCommand(poc: GoPoc): string {
+  const directory = poc.module_dir.startsWith("-") ? `./${poc.module_dir}` : poc.module_dir;
+  const words = ["go", "test", "-count=1", "-v", "-run", shellWord(poc.test_filter), ...poc.go_flags.split(/\s+/).filter(Boolean).map(shellWord), shellWord(poc.package)];
+  return `${directory === "." ? "" : `cd ${shellWord(directory)} && `}${words.join(" ")}`;
+}
+
+export function reproduceCommand(poc: RustPoc | GoPoc): string {
+  if (poc.language === "go") return goCommand(poc);
   const words = ["cargo", "nextest", "run"];
   words.push(...poc.cargo_flags.split(/\s+/).filter(Boolean).map(shellWord));
   words.push("-p", shellWord(poc.package));
@@ -216,19 +240,39 @@ function githubBlob(repository: string, commit: string, file: string, start: num
   return `https://github.com/${repository}/blob/${commit}/${path}#L${start}${end > start ? `-L${end}` : ""}`;
 }
 
-function parsePoc(value: unknown): PocDetails | string {
+function goProblem(poc: GoPoc, findingKey: string): string | null {
+  const climbs = (path: string) => path.split("/").includes("..");
+  if (poc.module_dir.startsWith("/") || climbs(poc.module_dir)) return "poc.module_dir is not a relative path inside the repository";
+  if (!poc.package.startsWith("./") || poc.package.includes("...") || climbs(poc.package)) return "poc.package does not name one package below ./";
+  const test = `^TestPoc_${findingKey.replace(/-/g, "_")}$`;
+  if (poc.test_filter !== test) return `poc.test_filter is not ${test}`;
+  if (!poc.go_flags.split(/\s+/).filter(Boolean).every((flag) => GO_FLAG.test(flag))) return "poc.go_flags holds a flag other than -tags=<list> and -race";
+  for (const field of ["module_dir", "package", "go_flags"] as const) {
+    if (CONTROL_CHARACTER.test(poc[field])) return `poc.${field} holds a control character`;
+  }
+  return null;
+}
+
+export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage | undefined): PocDetails | string {
   if (!isObject(value)) return "the service result has no poc";
+  const language = sent ?? "rust";
+  if (value.language !== sent && !(sent === undefined && value.language === "rust")) {
+    return value.language === undefined ? "the service result has no poc.language" : `the service result has poc.language ${JSON.stringify(value.language)} for a ${language} finding`;
+  }
+  const foreign = [...POC_FIELDS.rust, ...POC_FIELDS.go].find((field) => !POC_FIELDS[language].includes(field) && field in value);
+  if (foreign) return `the service result has poc.${foreign}, which is not a field of a ${language} finding`;
   for (const field of ["pinned_exit", "fixed_exit"] as const) {
     if (!Number.isInteger(value[field])) return `the service result has no poc.${field}`;
   }
-  for (const field of ["package", "test_target", "test_filter"] as const) {
-    if (!text(value[field])) return `the service result has no poc.${field}`;
+  for (const field of POC_FIELDS[language]) {
+    if (MAY_BE_EMPTY.has(field) ? typeof value[field] !== "string" : !text(value[field])) return `the service result has no poc.${field}`;
   }
-  if (typeof value.cargo_flags !== "string") return "the service result has no poc.cargo_flags";
   if (value.pinned_exit !== 0 || value.fixed_exit !== 100) {
     return `the service reports confirmed with pinned exit ${String(value.pinned_exit)} and fixed exit ${String(value.fixed_exit)}, a confirmed PoC has 0 and 100`;
   }
-  return value as unknown as PocDetails;
+  const poc = value as unknown as PocDetails;
+  const problem = poc.language === "go" ? goProblem(poc, findingKey) : null;
+  return problem ? `the service result is refused, ${problem}` : poc;
 }
 
 function parseIssueText(value: unknown, scan: boolean): IssueText | string[] {
@@ -324,7 +368,8 @@ async function loadResults(triage: TriageFile, workDir: string, service: Service
       }
       const issues: string[] = [];
       if (result.status !== "confirmed") issues.push(`the finding result is ${result.status}, the job lists it as confirmed`);
-      const poc = parsePoc(result.poc);
+      const sent = entry.request.findings.find((candidate) => candidate.finding_key === finding.finding_key);
+      const poc = parsePoc(result.poc, finding.finding_key, sent?.language);
       if (typeof poc === "string") issues.push(poc);
       const issue = parseIssueText(result.issue, result.source.kind === "scan_finding");
       if (Array.isArray(issue)) issues.push(...issue);
@@ -520,6 +565,7 @@ function sameRating(a: Rating, b: Rating): boolean {
 
 export function renderWriteUp(parts: CommentParts): { full: string; first: string; second: string; testBlock: string; fixBlock: string } {
   const short = parts.commit.slice(0, 12);
+  const go = parts.poc.language === "go";
   const testBlock = collapsed("test.patch", parts.testPatch);
   const fixBlock = collapsed("fix.patch", parts.fixPatch);
   const head: string[] = [
@@ -527,7 +573,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "",
     "## Verdict",
     "",
-    `Confirmed on \`${parts.repository}\` at \`${parts.commit}\`. The test passes on that commit (exit 0) and fails with the fix applied (exit 100).`,
+    `Confirmed on \`${parts.repository}\` at \`${parts.commit}\`. The test passes on that commit${go ? "" : " (exit 0)"} and fails with the fix applied${go ? "" : " (exit 100)"}.`,
   ];
   if (parts.summary) head.push("", "## Summary", "", parts.summary.trim());
   head.push("", "## Severity", "", `${ratingText(parts.rating)}.`);
@@ -558,7 +604,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "",
     backtickFence(reproduceCommand(parts.poc), ""),
     "",
-    "The test passes on the pinned commit. With `fix.patch` also applied it fails with exit code 100.",
+    `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${go ? "" : " with exit code 100"}.`,
     "",
     testBlock,
     "",

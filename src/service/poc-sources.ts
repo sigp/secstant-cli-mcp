@@ -1,5 +1,5 @@
 import { ToolError } from "../kernel/errors";
-import type { PocCodeReference, PocSource, PocScanFinding, PocScanFindings } from "./api";
+import type { PocCodeReference, PocLanguage, PocSource, PocScanFinding, PocScanFindings } from "./api";
 import { githubApi, githubRateLimited } from "./github";
 import { invalidateGhToken, rejectedGhNote, rememberRejectedGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { readSourceAt, type Checkout, type Submodule } from "./review-repo";
@@ -188,6 +188,14 @@ export function issueReferences(parsed: ParsedIssue, codebase: string, codebaseK
     references.push({ file, symbol: null, line: null, snippet: null, in_target: inTarget });
   }
   return references;
+}
+
+const LANGUAGE_EXTENSIONS: readonly [string, PocLanguage][] = [[".rs", "rust"], [".go", "go"]];
+
+export function findingLanguage(references: readonly PocCodeReference[]): PocLanguage | "both" | null {
+  const files = references.filter((reference) => reference.in_target).map((reference) => reference.file);
+  const found = LANGUAGE_EXTENSIONS.filter(([extension]) => files.some((file) => file.endsWith(extension))).map(([, language]) => language);
+  return found.length > 1 ? "both" : (found[0] ?? null);
 }
 
 function normalisedLines(text: string): string[] {

@@ -252,8 +252,11 @@ export interface PocTriage {
   requirements: string[];
 }
 
+export type PocLanguage = "rust" | "go";
+
 export interface PocFindingRequest {
   finding_key: string;
+  language?: PocLanguage;
   source: PocSource;
   title: string;
   body: string;
@@ -262,8 +265,10 @@ export interface PocFindingRequest {
   triage: PocTriage;
 }
 
+export type PocFormat = "rust-patch-v1" | "patch-v2";
+
 export interface PocJobRequest {
-  format: "rust-patch-v1";
+  format: PocFormat;
   target: {
     label: string;
     repository: { clone_url: string };

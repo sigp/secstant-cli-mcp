@@ -21,6 +21,7 @@ import {
 import {
   FINDING_KEY,
   checkFences,
+  findingLanguage,
   issueKey,
   issueReferences,
   mapIssue,
@@ -779,6 +780,9 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
     }
     if (!candidate.code_references.some((reference) => reference.in_target)) {
       blocking.push(`${candidate.finding_key}: no_target_reference, no code reference lies in codebase ${finding.codebase ?? "none"}`);
+    } else if (!held(triage, finding.codebase)) {
+      const problem = languageProblem(candidate.finding_key, candidate.code_references);
+      if (problem) blocking.push(problem);
     }
     if (typeof finding.severity === "string" && severityRank(finding.severity) >= 0 && severityRank(finding.severity) < severityRank(options.minSeverity)) {
       blocking.push(`${candidate.finding_key}: selected with severity ${finding.severity}, below the minimum ${options.minSeverity}`);
@@ -791,6 +795,20 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
   }
   blocking.push(...requestConflicts(triage).map((conflict) => conflict.text));
   return { blocking, selection };
+}
+
+const LANGUAGE_UNCLEAR = "poc_language_unclear";
+
+function languageProblem(findingKey: string, references: readonly PocCodeReference[]): string | null {
+  const language = findingLanguage(references);
+  if (language === "rust" || language === "go") return null;
+  const files = [...new Set(references.filter((reference) => reference.in_target).map((reference) => reference.file))].join(", ");
+  const found = language === "both" ? "both .rs and .go files" : "no .rs or .go file";
+  return `${findingKey}: ${LANGUAGE_UNCLEAR}, its code references in the codebase name ${found} (${files}). An issue can name files of one language in its Assets. Otherwise set selected false`;
+}
+
+export function notReadyCode(problems: readonly string[]): string {
+  return problems.length > 0 && problems.every((problem) => problem.includes(`: ${LANGUAGE_UNCLEAR}, `)) ? LANGUAGE_UNCLEAR : "triage_incomplete";
 }
 
 export function selectedFindings(gathered: Gathered): { finding: TriageFinding; candidate: Candidate }[] {
@@ -905,6 +923,11 @@ export async function targetAccess(cloneUrl: string, token: string | null, fetch
   return access.get("target") ?? null;
 }
 
+function withLanguage({ finding_key, ...rest }: PocFindingRequest): PocFindingRequest {
+  const language = findingLanguage(rest.code_references);
+  return { finding_key, ...(language === "rust" || language === "go" ? { language } : {}), ...rest };
+}
+
 export async function planJobs(
   triagePath: string,
   gathered: Gathered,
@@ -934,6 +957,10 @@ export async function planJobs(
       throw new ToolError("request_changed", `the PoC job request of ${job.codebase} is pending but no finding of ${job.codebase} is selected, check secstant poc list for a job it may have started and run secstant poc start --abandon ${job.codebase}`);
     }
   }
+  const unclear = [...groups]
+    .filter(([key]) => !held(triage, key))
+    .flatMap(([, findings]) => findings.flatMap((finding) => languageProblem(finding.finding_key, finding.code_references) ?? []));
+  if (unclear.length > 0) throw new ToolError(LANGUAGE_UNCLEAR, `nothing was started:\n- ${unclear.join("\n- ")}`, null, { problems: unclear });
   const confirmed = listHash(selectionList(gathered), options.minSeverity);
   const access = await checkTargets(
     [...groups.keys()]
@@ -942,12 +969,14 @@ export async function planJobs(
     options.targetToken,
     options.fetch,
   );
-  for (const [key, findings] of groups) {
+  for (const [key, group] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
+    const format = job?.request.format ?? (group.every((finding) => findingLanguage(finding.code_references) === "rust") ? "rust-patch-v1" : "patch-v2");
+    const findings = format === "patch-v2" ? group.map(withLanguage) : group;
     const token = access.get(key) ?? null;
     const request: PocJobRequest = {
-      format: "rust-patch-v1",
+      format,
       target: {
         label: key,
         repository: { clone_url: codebase.clone_url },
@@ -1028,6 +1057,22 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
         notes.push(`already started: ${done.map((result) => `${result.codebase} as ${result.poc_job_id}`).join(", ")}, run poc start again to retry the rest`);
         fields.started = done.map((result) => ({ codebase: result.codebase, poc_job_id: result.poc_job_id }));
       }
+      if (refusedFormat(job.request, error)) {
+        const go = job.request.findings.filter((finding) => finding.language === "go").map((finding) => finding.finding_key);
+        const outcome = resent.has(job.codebase)
+          ? `The pending request of ${job.codebase} was removed. Check secstant poc list --repository ${repositoryName(job.request)} for a job it may have started`
+          : `No job was started for ${job.codebase} and nothing was charged`;
+        throw new ToolError(
+          "poc_format_unsupported",
+          [
+            `the service does not accept Go findings yet, it refused the request of ${job.codebase} with the Go findings ${go.join(", ")}. ${outcome}`,
+            "Try again after the service is updated, or set selected false for the Go findings to start the Rust findings",
+            ...notes,
+          ].join(". "),
+          (error as SecstantApiError).status,
+          fields,
+        );
+      }
       if (notes.length === 0) throw error;
       throw annotated(error, notes.join(". "), fields);
     }
@@ -1075,6 +1120,11 @@ export function removePending(triagePath: string, codebase: string, idempotencyK
   if (triage.jobs.length === before) throw new ToolError("triage_changed", `the pending entry of ${codebase} changed while you confirmed, nothing was removed`);
   triage.selection = { regenerate_existing_confirmed_by_user: false, list_confirmed_by_user: false };
   writeTriage(triagePath, triage);
+}
+
+function refusedFormat(request: PocJobRequest, error: unknown): boolean {
+  if (request.format !== "patch-v2" || !(error instanceof SecstantApiError) || error.status !== 400 || error.code !== "invalid_request") return false;
+  return (error.body as { error?: { details?: { field?: unknown } } } | null)?.error?.details?.field === "format";
 }
 
 function refusedOnResend(error: unknown): boolean {
