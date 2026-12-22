@@ -265,7 +265,7 @@ describe("a PoC result", () => {
     const parsed = [parsePoc(go, "issue-7", "go"), parsePoc(rust, "issue-35", "rust")];
     expect(parsed).toEqual([go, rust] as unknown as typeof parsed);
     expect(parsed.map((poc) => (typeof poc === "string" ? poc : reproduceCommand(poc)))).toEqual([
-      "go test -count=1 -v -run '^TestPoc_issue_7$' -race ./node/blockchain",
+      "go test -count=1 -timeout=0 -vet=off -v -run '^TestPoc_issue_7$' -race ./node/blockchain",
       "cargo nextest run -p target_state --lib -E 'test(poc_issue_35)' --no-fail-fast --no-tests=fail --no-capture",
     ]);
   });
@@ -276,13 +276,33 @@ describe("a PoC result", () => {
       expect(parsePoc(rest, "issue-7", "go")).toBe(`the service result has no poc.${field}`);
       if (field !== "language") expect(parsePoc({ ...go, [field]: null }, "issue-7", "go")).toBe(`the service result has no poc.${field}`);
     }
-    expect(parsePoc({ ...rust, module_dir: "." }, "issue-35", "rust")).toBe("the service result has poc.module_dir, which is not a field of a rust finding");
     expect(parsePoc({ ...go, cargo_flags: "" }, "issue-7", "go")).toBe("the service result has poc.cargo_flags, which is not a field of a go finding");
     expect(parsePoc(go, "issue-7", "rust")).toBe('the service result has poc.language "go" for a rust finding');
     const { language: _language, ...old } = rust;
     expect(parsePoc(old, "issue-35", undefined)).toEqual(old);
     expect(parsePoc({ ...old, go_flags: "" }, "issue-35", undefined)).toBe("the service result has poc.go_flags, which is not a field of a rust finding");
     expect(parsePoc(go, "issue-7", undefined)).toBe('the service result has poc.language "go" for a rust finding');
+  });
+
+  test("a Rust result in either format may name its module directory, and without one the command is today's", () => {
+    const command = "cargo nextest run -p target_state --lib -E 'test(poc_issue_35)' --no-fail-fast --no-tests=fail --no-capture";
+    const { language: _language, ...v1 } = rust;
+    for (const [base, language] of [[v1, undefined], [rust, "rust"]] as const) {
+      const print = (extra: object) => {
+        const poc = parsePoc({ ...base, ...extra }, "issue-35", language);
+        return typeof poc === "string" ? poc : reproduceCommand(poc);
+      };
+      expect(print({})).toBe(command);
+      expect(print({ module_dir: "." })).toBe(`cd . && ${command}`);
+      expect(print({ module_dir: "crates/node" })).toBe(`cd crates/node && ${command}`);
+      expect(print({ module_dir: "-dash" })).toBe(`cd ./-dash && ${command}`);
+      expect(print({ module_dir: "a'b;touch hit $(touch hit)" })).toBe(`cd 'a'\\''b;touch hit $(touch hit)' && ${command}`);
+      for (const module_dir of ["/abs", "..", "a/../../b"]) {
+        expect(print({ module_dir })).toBe("the service result is refused, poc.module_dir is not a relative path inside the repository");
+      }
+      expect(print({ module_dir: "a\nb" })).toBe("the service result is refused, poc.module_dir holds a control character");
+      for (const module_dir of ["", null]) expect(print({ module_dir })).toBe("the service result has no poc.module_dir");
+    }
   });
 
   test("Go values outside the contract are refused by name", () => {
@@ -313,7 +333,7 @@ describe("a PoC result", () => {
         const run = spawnSync("sh", ["-c", reproduceCommand(poc)], { cwd: join(root, "work"), encoding: "utf-8", env: { PATH: `${bin}:/usr/bin:/bin` } });
         const [cwd, ...args] = run.stdout.trimEnd().split("\n");
         expect(cwd).toEndWith(`/work/${directory}`);
-        expect(args).toEqual(["test", "-count=1", "-v", "-run", "^TestPoc_issue_7$", "-tags=a;b,$(touch${IFS}hit)", "-race", "./p q/$(touch hit)`touch hit`'"]);
+        expect(args).toEqual(["test", "-count=1", "-timeout=0", "-vet=off", "-v", "-run", "^TestPoc_issue_7$", "-tags=a;b,$(touch${IFS}hit)", "-race", "./p q/$(touch hit)`touch hit`'"]);
       }
       expect(spawnSync("find", [root, "-name", "hit"], { encoding: "utf-8" }).stdout).toBe("");
     } finally {
@@ -326,7 +346,7 @@ describe("a PoC result", () => {
     const triagePath = await triaged(tools, "drafts", ["issue-1", "issue-20", "issue-24"]);
     await start(tools, triagePath);
     const goResult = (key: string) => ({ ...go, module_dir: "sub/mod", test_filter: `^TestPoc_${key.replace("-", "_")}$` });
-    const pocs: Record<string, unknown> = { "issue-1": { ...rust, test_filter: "test(poc_issue_1)" }, "issue-20": goResult("issue-20"), "issue-24": rust };
+    const pocs: Record<string, unknown> = { "issue-1": { ...rust, module_dir: "crates/node", test_filter: "test(poc_issue_1)" }, "issue-20": goResult("issue-20"), "issue-24": rust };
     const files = ["test.patch", "fix.patch"].map((name) => ({ name, text: `${name}\n`, sha256: createHash("sha256").update(`${name}\n`).digest("hex"), bytes: name.length + 1 }));
     const findings = Object.keys(pocs).map((key) => ({
       finding_key: key,
@@ -347,10 +367,10 @@ describe("a PoC result", () => {
     const report = await draftIssues(triagePath, tools.deps);
     expect(report.problems.map((problem) => [problem.finding_key, problem.problems])).toEqual([["issue-24", ['the service result has poc.language "rust" for a go finding']]]);
     const text = (key: string) => readFileSync(report.drafts.find((draft) => draft.finding_key === key)!.files[0], "utf-8");
-    expect(text("issue-20")).toContain("cd sub/mod && go test -count=1 -v -run '^TestPoc_issue_20$' -race ./node/blockchain");
+    expect(text("issue-20")).toContain("cd sub/mod && go test -count=1 -timeout=0 -vet=off -v -run '^TestPoc_issue_20$' -race ./node/blockchain");
     expect(text("issue-20")).not.toMatch(/exit (code )?\d/);
     expect(text("issue-20")).toContain("With `fix.patch` also applied it fails.");
-    expect(text("issue-1")).toContain("cargo nextest run -p target_state --lib -E 'test(poc_issue_1)'");
+    expect(text("issue-1")).toContain("cd crates/node && cargo nextest run -p target_state --lib -E 'test(poc_issue_1)'");
     expect(text("issue-1")).toContain("(exit 0) and fails with the fix applied (exit 100).");
   });
 });
