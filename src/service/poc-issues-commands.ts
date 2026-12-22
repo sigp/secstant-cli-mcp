@@ -96,7 +96,7 @@ export const pocIssueCommands: CommandSpec<ServiceContext>[] = [
       "Only confirmed findings of finished jobs get a draft. Drafts go to drafts/<finding key>/ in the work directory. A draft file edited after drafting is kept and checked again while the draft keeps its target. A blocked finding's files stay for editing and cannot be posted.",
       "New issues use the triage file's issue template. It is chosen by itself only when exactly one template in the checkout has the Assets, Description, Recommendation and Resolution headings. Otherwise name it with --template <path>.",
     ].join("\n"),
-    staffOnly: true,
+    pocOnly: true,
     options: {
       ...TRIAGE_OPTION,
       template: { type: "string", description: "Issue template for new issues, a path under .github/ISSUE_TEMPLATE/ (recorded in the triage file)", valueName: "path" },
@@ -117,7 +117,7 @@ export const pocIssueCommands: CommandSpec<ServiceContext>[] = [
       "A draft whose files changed after approval is refused. Before each comment it reads the issue and skips a comment already there. Results go to issues-posted.json in the work directory.",
       "SECSTANT_REVIEW_GITHUB_TOKEN writes the issues and comments and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token. SECSTANT_GH_LOGIN=off stops it using gh.",
     ].join("\n"),
-    staffOnly: true,
+    pocOnly: true,
     options: {
       ...TRIAGE_OPTION,
       approve: { type: "string", multiple: true, description: "Approve one draft at its sha256 (repeatable)", valueName: "key=sha256" },

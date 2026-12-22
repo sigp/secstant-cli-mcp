@@ -40,7 +40,7 @@ export function approvalQuestion(triagePath: string, approvals: readonly Approva
 }
 
 export function registerPocIssueTools(server: McpServer, session: ServiceSession, fetchFn: typeof fetch = globalThis.fetch): void {
-  session.staffGate.add(server.registerTool(
+  session.pocGate.add(server.registerTool(
     "secstant_poc_issue_drafts",
     {
       title: "Render PoC issue drafts",
@@ -74,7 +74,7 @@ export function registerPocIssueTools(server: McpServer, session: ServiceSession
       }),
   ));
 
-  session.staffGate.add(server.registerTool(
+  session.pocGate.add(server.registerTool(
     "secstant_poc_issues_post",
     {
       title: "Post approved PoC issue drafts",

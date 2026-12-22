@@ -21,7 +21,7 @@ export interface CommandSpec<C extends BaseContext = BaseContext> {
   details?: string;
   options?: OptionSpecs;
   positionals?: { min?: number; max?: number };
-  staffOnly?: boolean;
+  pocOnly?: boolean;
   run(context: C, input: CommandInput): Promise<number | void>;
 }
 
@@ -32,7 +32,7 @@ export interface CommandGroup<C extends BaseContext = BaseContext> {
   context(input: CommandInput): C;
   commands: CommandSpec<C>[];
   welcome?(input: CommandInput): readonly PanelLine[];
-  staff?(argv: readonly string[]): boolean;
+  pocAccess?(argv: readonly string[]): boolean;
 }
 
 type RawValue = string | boolean | (string | boolean)[] | undefined;
@@ -133,19 +133,19 @@ function mountedCommands(groups: readonly CommandGroup[]): MountedCommand[] {
 type Visible = (group: CommandGroup, command: CommandSpec) => boolean;
 
 function visibility(argv: readonly string[]): Visible {
-  const staff = new Map<CommandGroup, boolean>();
+  const access = new Map<CommandGroup, boolean>();
   return (group, command) => {
-    if (!command.staffOnly) return true;
-    if (!staff.has(group)) {
+    if (!command.pocOnly) return true;
+    if (!access.has(group)) {
       let shown = false;
       try {
-        shown = group.staff?.(argv) === true;
+        shown = group.pocAccess?.(argv) === true;
       } catch {
         shown = false;
       }
-      staff.set(group, shown);
+      access.set(group, shown);
     }
-    return staff.get(group) === true;
+    return access.get(group) === true;
   };
 }
 

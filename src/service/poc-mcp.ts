@@ -68,16 +68,16 @@ const FINDINGS_PAGE = 50;
 const MAX_FINDINGS_PAGE = 200;
 export const POC_POLL_MS = 15_000;
 
-export class StaffGate {
+export class PocGate {
   private readonly tools: RegisteredTool[] = [];
-  private readonly listeners: ((staff: boolean) => void)[] = [];
+  private readonly listeners: ((open: boolean) => void)[] = [];
   private current: boolean;
 
   constructor(initial: boolean) {
     this.current = initial;
   }
 
-  get staff(): boolean {
+  get open(): boolean {
     return this.current;
   }
 
@@ -87,23 +87,23 @@ export class StaffGate {
     return tool;
   }
 
-  onChange(listener: (staff: boolean) => void): void {
+  onChange(listener: (open: boolean) => void): void {
     this.listeners.push(listener);
     listener(this.current);
   }
 
-  sync(staff: boolean): void {
-    if (staff === this.current) return;
-    this.current = staff;
+  sync(open: boolean): void {
+    if (open === this.current) return;
+    this.current = open;
     for (const tool of this.tools) {
-      if (staff) tool.enable();
+      if (open) tool.enable();
       else tool.disable();
     }
-    for (const listener of this.listeners) listener(staff);
+    for (const listener of this.listeners) listener(open);
   }
 }
 
-export function cachedStaff(input: CommandInput): boolean {
+export function cachedPocAccess(input: CommandInput): boolean {
   try {
     return pocAccess(readSignIn(serviceUrlFor(input.string("service"))));
   } catch {
@@ -511,7 +511,7 @@ export async function waitForPocJobs(
 
 
 export function registerPocTools(server: McpServer, session: ServiceSession): void {
-  const gate = session.staffGate;
+  const gate = session.pocGate;
 
   gate.add(
     server.registerTool(

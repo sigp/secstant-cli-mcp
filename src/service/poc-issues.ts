@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { ToolError } from "../kernel/errors";
 import { SecstantApiError } from "../kernel/http";
-import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type StaffScanFindings } from "./api";
+import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocJob, type ServiceClient, type PocScanFindings } from "./api";
 import { githubRateLimited } from "./github";
 import { POC_FILE_NAMES } from "./poc";
 import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
@@ -1280,7 +1280,7 @@ interface Prepared {
   template: IssueTemplate | null;
   templateProblem: string | null;
   allIssues: () => Promise<Issue[]>;
-  scanFiles: (scanId: string) => Promise<StaffScanFindings>;
+  scanFiles: (scanId: string) => Promise<PocScanFindings>;
   posted: PostedFile;
 }
 
@@ -1317,7 +1317,7 @@ async function prepare(triagePath: string, deps: PocIssueDeps, chooseFor: DraftO
       templateProblem = error.message;
     }
   }
-  const scanFiles = memoByKey((scanId: string) => deps.service().then((service) => service.staffScanFindings(scanId)));
+  const scanFiles = memoByKey((scanId: string) => deps.service().then((service) => service.pocScanFindings(scanId)));
   return { triage, workDir, checkout, loaded, problems, planned, template, templateProblem, allIssues, scanFiles, posted: readPosted(workDir) };
 }
 

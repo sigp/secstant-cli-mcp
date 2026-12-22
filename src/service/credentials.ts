@@ -364,7 +364,7 @@ export async function writeCredentials(baseUrl: string, credentials: StoredCrede
   if (leftover) await dropFromKeychain(baseUrl);
 }
 
-export async function writeStaffFlag(baseUrl: string, signedIn: Pick<StoredSignIn, "user" | "organizationId">, flags: AccessFlags): Promise<boolean> {
+export async function writeAccessFlags(baseUrl: string, signedIn: Pick<StoredSignIn, "user" | "organizationId">, flags: AccessFlags): Promise<boolean> {
   let written = false;
   await withCredentialsLock(() =>
     update((file) => {

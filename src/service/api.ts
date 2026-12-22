@@ -196,7 +196,7 @@ export interface Me {
   poc?: boolean;
 }
 
-export interface StaffScanFinding {
+export interface PocScanFinding {
   finding_id: string;
   canonical_id: string | null;
   title: string;
@@ -215,13 +215,13 @@ export interface StaffScanFinding {
   fork_gate: unknown;
 }
 
-export interface StaffScanFindings {
+export interface PocScanFindings {
   scan_id: string;
   status: string;
   organisation: { id: string; name: string };
   repository: { name: string; clone_url: string; commit_sha: string };
   guidance: string | null;
-  findings: StaffScanFinding[];
+  findings: PocScanFinding[];
 }
 
 export type PocSource =
@@ -356,7 +356,7 @@ export const POC_JOB_STATUSES_DONE: ReadonlySet<string> = new Set(["completed", 
 
 const BASE = "/portal/v1";
 
-const STAFF = `${BASE}/poc`;
+const POC = `${BASE}/poc`;
 
 const SERVICE_PATH = "/portal/v1";
 
@@ -477,31 +477,31 @@ export class ServiceClient {
     return this.transport.get<Me>(`${BASE}/me`, { signal });
   }
 
-  staffScanFindings(scanId: string, signal?: AbortSignal): Promise<StaffScanFindings> {
-    return this.transport.get<StaffScanFindings>(`${STAFF}/scans/${segment(scanId)}/findings`, { signal });
+  pocScanFindings(scanId: string, signal?: AbortSignal): Promise<PocScanFindings> {
+    return this.transport.get<PocScanFindings>(`${POC}/scans/${segment(scanId)}/findings`, { signal });
   }
 
   createPocJob(body: PocJobRequest, idempotencyKey: string, signal?: AbortSignal): Promise<PocJobAccepted> {
-    return this.transport.post<PocJobAccepted>(`${STAFF}/jobs`, body, { headers: { "Idempotency-Key": idempotencyKey }, signal });
+    return this.transport.post<PocJobAccepted>(`${POC}/jobs`, body, { headers: { "Idempotency-Key": idempotencyKey }, signal });
   }
 
   listPocJobs(query: { createdBy: "me" | "any"; repository?: string; limit?: number; offset?: number }, signal?: AbortSignal): Promise<PocJobList> {
-    return this.transport.get<PocJobList>(`${STAFF}/jobs`, {
+    return this.transport.get<PocJobList>(`${POC}/jobs`, {
       query: { created_by: query.createdBy, repository: query.repository, limit: query.limit, offset: query.offset },
       signal,
     });
   }
 
   getPocJob(id: string, options: RequestOptions = {}): Promise<PocJob> {
-    return this.transport.get<PocJob>(`${STAFF}/jobs/${segment(id)}`, options);
+    return this.transport.get<PocJob>(`${POC}/jobs/${segment(id)}`, options);
   }
 
   getPocFinding(id: string, findingKey: string, signal?: AbortSignal): Promise<PocFindingResult> {
-    return this.transport.get<PocFindingResult>(`${STAFF}/jobs/${segment(id)}/findings/${segment(findingKey)}`, { signal });
+    return this.transport.get<PocFindingResult>(`${POC}/jobs/${segment(id)}/findings/${segment(findingKey)}`, { signal });
   }
 
   cancelPocJob(id: string): Promise<{ id: string; status: string }> {
-    return this.transport.post<{ id: string; status: string }>(`${STAFF}/jobs/${segment(id)}/cancel`);
+    return this.transport.post<{ id: string; status: string }>(`${POC}/jobs/${segment(id)}/cancel`);
   }
 }
 
@@ -568,7 +568,7 @@ function serviceFailureMessage(error: SecstantApiError): string | null {
   }
 }
 
-function staffFailureMessage(error: SecstantApiError): string | null {
+function pocFailureMessage(error: SecstantApiError): string | null {
   const details = (errorRecord(error.body).details ?? {}) as Record<string, unknown>;
   switch (error.code) {
     case "not_found":
@@ -608,7 +608,7 @@ function staffFailureMessage(error: SecstantApiError): string | null {
 
 const serviceErrorMapper: ErrorMapper = (error) => {
   if (!(error instanceof SecstantApiError) || !error.path.startsWith(SERVICE_PATH)) return null;
-  const message = error.path.startsWith(`${STAFF}/`) || error.path === `${BASE}/me` ? staffFailureMessage(error) ?? serviceFailureMessage(error) : serviceFailureMessage(error);
+  const message = error.path.startsWith(`${POC}/`) || error.path === `${BASE}/me` ? pocFailureMessage(error) ?? serviceFailureMessage(error) : serviceFailureMessage(error);
   return message ? { status: error.status, code: error.code, message } : null;
 };
 

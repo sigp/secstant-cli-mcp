@@ -13,9 +13,9 @@ import { checkedToken, setSurface } from "./github-token";
 import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
-import { SignInError, accessFlagsOf, readSignIn, writeStaffFlag } from "./credentials";
+import { SignInError, accessFlagsOf, readSignIn, writeAccessFlags } from "./credentials";
 import { registerPocIssueTools } from "./poc-issues-mcp";
-import { POC_POLL_MS, POC_WAIT_TEXT, StaffGate, cachedStaff, parsePocWaitId, registerPocTools, waitForPocJobs } from "./poc-mcp";
+import { POC_POLL_MS, POC_WAIT_TEXT, PocGate, cachedPocAccess, parsePocWaitId, registerPocTools, waitForPocJobs } from "./poc-mcp";
 import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, repositoriesText, selectFindings, severityCounts, type NumberedFinding } from "./findings";
 import { isObjectId, repositoryLabel } from "./github";
 import {
@@ -141,7 +141,7 @@ class ServiceToolContext extends ServiceContext {
 export class ServiceSession extends McpSessionBase<ServiceToolContext> {
   readonly input: CommandInput;
   readonly unconfirmedKeys = new Map<string, "declined" | "closed" | "timeout">();
-  readonly staffGate: StaffGate;
+  readonly pocGate: PocGate;
   dialogsWork = true;
   answerMs = USER_ANSWER_MS;
   pocPollMs = POC_POLL_MS;
@@ -159,30 +159,30 @@ export class ServiceSession extends McpSessionBase<ServiceToolContext> {
     super();
     setSurface("mcp");
     this.input = input;
-    this.staffGate = new StaffGate(cachedStaff(input));
+    this.pocGate = new PocGate(cachedPocAccess(input));
   }
 
   context(): ServiceToolContext {
     return new ServiceToolContext(this);
   }
 
-  // A tool call can complete a sign-in or switch the signed-in user, which rewrites the cached staff flag.
+  // A tool call can complete a sign-in or switch the signed-in user, which rewrites the cached PoC access.
   override async run(work: (context: ServiceToolContext) => Promise<unknown>): Promise<CallToolResult> {
     try {
       return await super.run(work);
     } finally {
-      this.staffGate.sync(cachedStaff(this.input));
+      this.pocGate.sync(cachedPocAccess(this.input));
     }
   }
 
-  async refreshStaff(): Promise<void> {
+  async refreshPocAccess(): Promise<void> {
     const context = this.context();
     const { baseUrl } = context.resolveService();
     const signedIn = readSignIn(baseUrl);
     if (!signedIn) return;
     const me = await context.storedSignInOnly().client.me();
-    await writeStaffFlag(baseUrl, signedIn, accessFlagsOf(me) ?? { staff: false });
-    this.staffGate.sync(cachedStaff(this.input));
+    await writeAccessFlags(baseUrl, signedIn, accessFlagsOf(me) ?? { staff: false });
+    this.pocGate.sync(cachedPocAccess(this.input));
   }
 }
 
@@ -190,9 +190,9 @@ function jobWaitId(handle: JobHandle): string {
   return `${handle.kind}:${handle.id}`;
 }
 
-function parseJobWaitId(waitId: string, staff: boolean): JobHandle {
+function parseJobWaitId(waitId: string, poc: boolean): JobHandle {
   const match = /^(scan|estimate):(.+)$/.exec(waitId);
-  if (!match) throw new ToolError("invalid_argument", `${waitId} is not a wait_id, expected scan:<id>${staff ? ", estimate:<id> or poc:<id>" : " or estimate:<id>"}`);
+  if (!match) throw new ToolError("invalid_argument", `${waitId} is not a wait_id, expected scan:<id>${poc ? ", estimate:<id> or poc:<id>" : " or estimate:<id>"}`);
   return { kind: match[1] as JobHandle["kind"], id: match[2] };
 }
 
@@ -993,8 +993,8 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
   );
 
   const waitDescription = `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends, a scan is paused for a decision on its revised estimate (status awaiting_approval), or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.`;
-  const waitInput = (staff: boolean) => ({
-    wait_id: z.string().min(1).describe(`scan:<id> or estimate:<id>, with a full ID or a unique prefix from recent history${staff ? ", or poc:<id> with one or more full PoC job ids separated by commas" : ""}`),
+  const waitInput = (poc: boolean) => ({
+    wait_id: z.string().min(1).describe(`scan:<id> or estimate:<id>, with a full ID or a unique prefix from recent history${poc ? ", or poc:<id> with one or more full PoC job ids separated by commas" : ""}`),
     timeout_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).optional().describe(`Wait limit in seconds (default ${DEFAULT_WAIT_SECONDS})`),
   });
   const waitTool = server.registerTool(
@@ -1012,10 +1012,10 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
           const seconds = Math.min(args.timeout_seconds ?? DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS);
           return waitForPocJobs(await context.service(), poc, seconds, extra.signal, session.pocPollMs);
         }
-        return waitForJob(await context.service(), parseJobWaitId(args.wait_id, session.staffGate.staff), args.timeout_seconds, extra.signal, (scanId) => showsDialogs(server, session, scanId));
+        return waitForJob(await context.service(), parseJobWaitId(args.wait_id, session.pocGate.open), args.timeout_seconds, extra.signal, (scanId) => showsDialogs(server, session, scanId));
       }),
   );
-  session.staffGate.onChange((staff) => waitTool.update({ description: staff ? waitDescription + POC_WAIT_TEXT : waitDescription, paramsSchema: waitInput(staff) }));
+  session.pocGate.onChange((open) => waitTool.update({ description: open ? waitDescription + POC_WAIT_TEXT : waitDescription, paramsSchema: waitInput(open) }));
 
   registerPocTools(server, session);
   registerPocIssueTools(server, session);

@@ -99,7 +99,7 @@ import {
 import { configDir, storedServices } from "./credentials";
 import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
 import { requireMinimumVersion, update } from "./update";
-import { pocCommands, refreshStaffFlag, staffFlag } from "./poc-commands";
+import { pocCommands, refreshAccessFlags, pocFlag } from "./poc-commands";
 import { pocIssueCommands } from "./poc-issues-commands";
 
 type CheckStatus = "ok" | "warn" | "fail";
@@ -166,7 +166,7 @@ const authCommands: CommandSpec<ServiceContext>[] = [
       await context
         .serviceAuth(baseUrl)
         .signIn(context.terminalSignIn({ openBrowser: !input.flag("no-browser"), completed: undefined }));
-      await refreshStaffFlag(context).catch((error) => context.warn(`could not check the PoC access of this sign-in (${errorText(error)}), the PoC commands keep their stored visibility`));
+      await refreshAccessFlags(context).catch((error) => context.warn(`could not check the PoC access of this sign-in (${errorText(error)}), the PoC commands keep their stored visibility`));
       await showAccount(context);
     },
   },
@@ -1236,7 +1236,7 @@ export const mcpCommands: CommandSpec<ServiceContext>[] = [
         instructions: SERVICE_MCP_INSTRUCTIONS,
         register: (server) => registerServiceTools(server, session),
         initialized: () =>
-          void session.refreshStaff().catch((error) => process.stderr.write(`secstant mcp: could not check the PoC access of the stored sign-in (${errorText(error)}), the PoC tools keep their stored visibility\n`)),
+          void session.refreshPocAccess().catch((error) => process.stderr.write(`secstant mcp: could not check the PoC access of the stored sign-in (${errorText(error)}), the PoC tools keep their stored visibility\n`)),
       });
     },
   },
@@ -1366,5 +1366,5 @@ export const customerGroup: CommandGroup<ServiceContext> = {
   context: (input) => new ServiceContext(input),
   commands: [...authCommands, ...statusCommands, ...estimateCommands, ...scanCommands, ...pocCommands, ...pocIssueCommands, ...mcpCommands, mcpUninstallCommand, updateCommand, ...uninstallCommands],
   welcome,
-  staff: staffFlag,
+  pocAccess: pocFlag,
 };

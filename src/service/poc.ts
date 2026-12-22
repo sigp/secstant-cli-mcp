@@ -16,7 +16,7 @@ import {
   type PocSource,
   type ServiceClient,
   type Severity,
-  type StaffScanFindings,
+  type PocScanFindings,
 } from "./api";
 import {
   FINDING_KEY,
@@ -265,10 +265,10 @@ export async function writeContext(options: ContextOptions, deps: PocDeps): Prom
     throw new ToolError("batch_started", `the batch in ${workDir} has started or is submitting jobs, run poc context without --dir to start a new batch`);
   }
 
-  let scan: StaffScanFindings | null = null;
+  let scan: PocScanFindings | null = null;
   let scanReport: ContextReport["scan"] = null;
   if (options.scanId) {
-    scan = await (await deps.service()).staffScanFindings(options.scanId);
+    scan = await (await deps.service()).pocScanFindings(options.scanId);
     const codebase = selected.find((entry) => entry.repository.toLowerCase() === scan!.repository.name.toLowerCase());
     if (!codebase) {
       throw new ToolError("scan_not_a_codebase", `scan ${scan.scan_id} is of ${scan.repository.name}, which is not one of the chosen codebases (${selected.map((entry) => entry.repository).join(", ")})`);
@@ -459,7 +459,7 @@ export async function gather(triagePath: string, deps: PocDeps, options: GatherO
     const service = await deps.service();
     const reviewIssues = await readIssues(triage.review_repo.repository, "all", deps.fetch);
     for (const input of triage.inputs.scans) {
-      const scan = await service.staffScanFindings(input.scan_id);
+      const scan = await service.pocScanFindings(input.scan_id);
       for (const finding of scan.findings) {
         const candidate = scanCandidate(scan, finding);
         candidates.push({

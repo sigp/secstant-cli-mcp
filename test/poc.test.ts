@@ -730,7 +730,7 @@ describe("poc start", () => {
   });
 });
 
-describe("staff flag", () => {
+describe("poc access flag", () => {
   const SERVICE_URL = "https://scan.example.com";
   const credentials = { clientId: "client_1", apiUrl: "https://api.workos.example", accessToken: "a", refreshToken: "r", organizationId: null };
 
@@ -836,7 +836,7 @@ describe("poc service paths and messages", () => {
       () => client.getPocJob("poc_1"),
       () => client.getPocFinding("poc_1", "issue-1"),
       () => client.cancelPocJob("poc_1"),
-      () => client.staffScanFindings("scan_1"),
+      () => client.pocScanFindings("scan_1"),
     ]) {
       await call().catch(() => undefined);
     }
@@ -853,7 +853,7 @@ describe("poc service paths and messages", () => {
   test("a refused PoC call names a sign-in with PoC access, an unknown scan and an unchecked access", async () => {
     const notFound = await message(refusing(404, "not_found").client.listPocJobs({ createdBy: "me" }));
     expect(notFound).toContain("a sign-in with PoC access");
-    const scan = await message(refusing(404, "scan_not_found").client.staffScanFindings("scan_9"));
+    const scan = await message(refusing(404, "scan_not_found").client.pocScanFindings("scan_9"));
     expect(scan).toContain("The scan is not in the signed-in account or does not exist.");
     const unavailable = await message(refusing(503, "portal_unavailable").client.getPocJob("poc_1"));
     expect(unavailable).toContain("PoC access could not be checked");

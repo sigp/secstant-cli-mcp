@@ -8,7 +8,7 @@ import {
   removeCredentials,
   withCredentialsLock,
   writeCredentials,
-  writeStaffFlag,
+  writeAccessFlags,
   type AccessFlags,
   type SignedInUser,
   type StoredCredentials,
@@ -490,8 +490,8 @@ export class ServiceAuth implements RequestAuth {
       return;
     }
     if (!switched.moved) return;
-    const flags = await this.staff(switched.moved);
-    if (flags) await writeStaffFlag(this.baseUrl, switched.moved, flags);
+    const flags = await this.accessFlags(switched.moved);
+    if (flags) await writeAccessFlags(this.baseUrl, switched.moved, flags);
   }
 
   async signOut(): Promise<SignOutResult> {
@@ -677,12 +677,12 @@ export class ServiceAuth implements RequestAuth {
       };
       throw new SignInError(code, hints[code] ?? `${serviceLabel(this.baseUrl)} did not accept the sign-in: ${detail}`);
     }
-    const staff = await this.staff(credentials);
-    await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true, staff));
+    const flags = await this.accessFlags(credentials);
+    await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true, flags));
   }
 
   // Display only: a failed read keeps staff for the same user and poc for the same user and organisation.
-  private async staff(credentials: StoredCredentials): Promise<AccessFlags | undefined> {
+  private async accessFlags(credentials: StoredCredentials): Promise<AccessFlags | undefined> {
     try {
       const response = await this.deps.fetch(`${this.baseUrl}${ME_PATH}`, {
         headers: { Accept: "application/json", Authorization: `${BEARER_PREFIX}${credentials.accessToken}` },

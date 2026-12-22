@@ -294,7 +294,7 @@ async function triagedBatch(mcp: Connected, selected: string[]): Promise<string>
   return triagePath;
 }
 
-describe("staff registration", () => {
+describe("poc tool registration", () => {
   const WORKOS = "https://api.workos.invalid";
 
   function signingIn() {
@@ -363,7 +363,7 @@ describe("staff registration", () => {
       const context = mcp.session.context();
       spyOn(context, "storedSignInOnly").mockReturnValue({ auth: staff.auth, client: staff.service });
       mcp.session.context = () => context;
-      await mcp.session.refreshStaff();
+      await mcp.session.refreshPocAccess();
     } finally {
       network.mockRestore();
     }

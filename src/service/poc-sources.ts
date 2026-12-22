@@ -1,5 +1,5 @@
 import { ToolError } from "../kernel/errors";
-import type { PocCodeReference, PocSource, StaffScanFinding, StaffScanFindings } from "./api";
+import type { PocCodeReference, PocSource, PocScanFinding, PocScanFindings } from "./api";
 import { githubApi, githubRateLimited } from "./github";
 import { invalidateGhToken, rejectedGhNote, rememberRejectedGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { readSourceAt, type Checkout, type Submodule } from "./review-repo";
@@ -401,7 +401,7 @@ export interface ScanCandidate {
   details: Record<string, unknown>;
 }
 
-export function scanCandidate(scan: StaffScanFindings, finding: StaffScanFinding): ScanCandidate {
+export function scanCandidate(scan: PocScanFindings, finding: PocScanFinding): ScanCandidate {
   const section = (heading: string, text: string | null) => `## ${heading}\n${text?.trim() ?? ""}`;
   return {
     findingKey: scanFindingKey(finding.finding_id),

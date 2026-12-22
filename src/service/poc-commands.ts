@@ -8,7 +8,7 @@ import { formatDuration, formatTimestamp, renderKeyValues, renderTable } from ".
 import { WAIT_OUTAGE_LIMIT_MS } from "./jobs";
 import { POC_JOB_STATUSES_DONE, withTargetAccessHint, type PocJob, type ServiceClient } from "./api";
 import { serviceUrlFor, type ServiceContext } from "./context";
-import { accessFlagsOf, pocAccess, readSignIn, writeStaffFlag } from "./credentials";
+import { accessFlagsOf, pocAccess, readSignIn, writeAccessFlags } from "./credentials";
 import {
   confirmMajorityDefaults,
   coveredFindings,
@@ -43,16 +43,16 @@ import { readTriage, writeTriage, type TriageFile } from "./poc-triage";
 
 const SHOW_POLL_MS = 15_000;
 
-export async function refreshStaffFlag(context: ServiceContext): Promise<boolean> {
+export async function refreshAccessFlags(context: ServiceContext): Promise<boolean> {
   const service = await context.service();
   const signedIn = readSignIn(service.baseUrl);
   if (!signedIn) return false;
   const flags = accessFlagsOf(await service.me()) ?? { staff: false };
-  await writeStaffFlag(service.baseUrl, signedIn, flags);
+  await writeAccessFlags(service.baseUrl, signedIn, flags);
   return flags.poc ?? flags.staff;
 }
 
-export function staffFlag(argv: readonly string[]): boolean {
+export function pocFlag(argv: readonly string[]): boolean {
   const index = argv.findIndex((token) => token === "--service" || token.startsWith("--service="));
   const option = index < 0 ? undefined : argv[index].includes("=") ? argv[index].slice("--service=".length) : argv[index + 1];
   return pocAccess(readSignIn(serviceUrlFor(option)));
@@ -309,7 +309,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       "Asks to confirm the review repository, the codebases and the threat model. --yes confirms all three.",
       "SECSTANT_REVIEW_GITHUB_TOKEN reads the review repository's issues and never leaves this computer. Without it the command uses the gh login (gh auth token), and with neither it prints a pre-filled link that creates a fine-grained token. SECSTANT_GH_LOGIN=off stops it using gh.",
     ].join("\n"),
-    staffOnly: true,
+    pocOnly: true,
     options: {
       checkout: { type: "string", description: "Review checkout (default: the current directory)", valueName: "path" },
       codebase: { type: "string", multiple: true, description: "Codebase key to use (repeatable, default: the submodules named by Assets paths)", valueName: "key" },
@@ -367,7 +367,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       "An issue with a pocs/<number>-* directory or an earlier PoC comment is skipped unless --include-covered is given.",
       "--issues and --label change the batch's issue filter. --json prints the full text of each candidate.",
     ].join("\n"),
-    staffOnly: true,
+    pocOnly: true,
     options: {
       ...TRIAGE_OPTION,
       issues: { type: "string", multiple: true, description: "Only these issue numbers (repeatable or comma-separated)", valueName: "n" },
@@ -419,7 +419,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     summary: "Check a triage file against the checkout, the issues and the scan",
     usage: "<triage.json>",
     details: "Lists every problem `poc start` would refuse on. Exit code: 0 when there is none, 1 otherwise.",
-    staffOnly: true,
+    pocOnly: true,
     options: {
       "min-severity": { type: "string", description: "Lowest severity to start (default: the triage file's min_severity)", valueName: "level" },
       "include-covered": { type: "boolean", description: "Treat issues that already have a PoC as candidates" },
@@ -457,7 +457,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
       "Running it again after an interruption resends the same requests and starts no second job.",
       "--abandon <codebase> removes a pending request that keeps failing, after it asks, or at once with --yes. It never removes an entry with a PoC job ID.",
     ].join("\n"),
-    staffOnly: true,
+    pocOnly: true,
     options: {
       ...TRIAGE_OPTION,
       "min-severity": { type: "string", description: "Lowest severity to start (default: the triage file's min_severity)", valueName: "level" },
@@ -483,7 +483,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
   {
     path: ["poc", "list"],
     summary: "List PoC jobs",
-    staffOnly: true,
+    pocOnly: true,
     options: {
       all: { type: "boolean", description: "Every job this sign-in can read (default: your own)" },
       repository: { type: "string", description: "Only jobs on this repository (owner/name)", valueName: "repo" },
@@ -516,7 +516,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     path: ["poc", "show"],
     summary: "Show a PoC job: status and the verdict of each finding",
     usage: "<poc-id>",
-    staffOnly: true,
+    pocOnly: true,
     options: { wait: { type: "boolean", description: "Wait until the job ends" } },
     positionals: { min: 1, max: 1 },
     async run(context, input) {
@@ -530,7 +530,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     path: ["poc", "cancel"],
     summary: "Cancel a PoC job",
     usage: "<poc-id>",
-    staffOnly: true,
+    pocOnly: true,
     positionals: { min: 1, max: 1 },
     async run(context, input) {
       const service = await context.service();
@@ -543,7 +543,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     summary: "Save the PoC files of a job to its work directory",
     usage: "<poc-id>",
     details: "Writes pocs/<finding key>/ under the work directory of the batch that started the job, or under --dir.",
-    staffOnly: true,
+    pocOnly: true,
     options: { dir: { type: "string", description: "Work directory to write pocs/ into", valueName: "path" } },
     positionals: { min: 1, max: 1 },
     async run(context, input) {
