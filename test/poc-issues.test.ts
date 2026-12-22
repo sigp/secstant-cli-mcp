@@ -288,9 +288,10 @@ function harness(findings: ServedFinding[], state: Fake = fake(), jobStatus = "c
   const fetchStub = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     const method = init?.method ?? "GET";
+    if (url.pathname.startsWith("/portal/v1/staff")) throw new Error(`Request to a removed staff path: ${url.href}`);
     if (url.origin === SERVICE) {
-      if (url.pathname === "/portal/v1/staff/poc-jobs/poc_1") return Response.json(job);
-      if (url.pathname === "/portal/v1/staff/scans/scan_1/findings") {
+      if (url.pathname === "/portal/v1/poc/jobs/poc_1") return Response.json(job);
+      if (url.pathname === "/portal/v1/poc/scans/scan_1/findings") {
         return Response.json({
           scan_id: "scan_1",
           status: "completed",
@@ -300,7 +301,7 @@ function harness(findings: ServedFinding[], state: Fake = fake(), jobStatus = "c
           findings: [{ finding_id: "fnd_7", canonical_id: "F-007", title: "Length prefix is trusted when parsing frames", severity: "high", code_references: [{ file: "src/lib.rs", line: 3, snippet: null }] }],
         });
       }
-      const finding = /^\/portal\/v1\/staff\/poc-jobs\/poc_1\/findings\/([^/]+)$/.exec(url.pathname)?.[1];
+      const finding = /^\/portal\/v1\/poc\/jobs\/poc_1\/findings\/([^/]+)$/.exec(url.pathname)?.[1];
       const served = findings.find((entry) => entry.key === finding && entry.status === "confirmed");
       if (served) return Response.json(result(served));
       throw new Error(`Unexpected service request: ${url.href}`);

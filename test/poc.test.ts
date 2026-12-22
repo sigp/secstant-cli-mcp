@@ -8,8 +8,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HttpTransport } from "../src/kernel/http";
+import { errorText } from "../src/kernel/errors";
 import { ServiceClient, type PocJobRequest } from "../src/service/api";
-import { readSignIn, writeCredentials } from "../src/service/credentials";
+import { pocAccess, readSignIn, writeCredentials } from "../src/service/credentials";
 import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, gather, includeCovered, planJobs, resolveDisagreement, seedFindings, submitJobs, triageProblems, writeContext, type PocDeps } from "../src/service/poc";
 import { githubRepositoryOf } from "../src/service/review-repo";
 import { issueReferences, mapIssue, parseIssueBody, scanCandidate } from "../src/service/poc-sources";
@@ -49,14 +50,14 @@ function harness(github: GithubOptions = {}, refuse: number | null = null) {
   const stub = githubAndService(
     SERVICE,
     async (url, init) => {
-      if (url.pathname === "/portal/v1/staff/poc-jobs" && init?.method === "POST") {
+      if (url.pathname === "/portal/v1/poc/jobs" && init?.method === "POST") {
         const key = new Headers(init.headers).get("Idempotency-Key");
         const body = JSON.parse(String(init.body)) as PocJobRequest;
         posted.push({ body, key });
         if (control.refuse !== null && (control.refuseCodebase === null || control.refuseCodebase === body.target.label)) return Response.json({ error: { code: REFUSALS[control.refuse], message: "refused" } }, { status: control.refuse });
         return Response.json({ id: control.jobId ?? `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 1, replayed: false }, { status: 202 });
       }
-      if (url.pathname === "/portal/v1/staff/poc-jobs/poc_old") {
+      if (url.pathname === "/portal/v1/poc/jobs/poc_old") {
         return Response.json({
           id: "poc_old",
           status: "running",
@@ -202,8 +203,8 @@ describe("scan findings", () => {
 describe("scan input", () => {
   test("poc context records a scan of a codebase and its findings join the candidates", async () => {
     const stub = githubAndService(SERVICE, (url) => {
-      if (url.pathname === "/portal/v1/staff/scans/scan_1/findings") return Response.json(SCAN);
-      if (url.pathname === "/portal/v1/staff/scans/scan_missing/findings") return Response.json({ error: { code: "scan_not_found", message: "no scan" } }, { status: 404 });
+      if (url.pathname === "/portal/v1/poc/scans/scan_1/findings") return Response.json(SCAN);
+      if (url.pathname === "/portal/v1/poc/scans/scan_missing/findings") return Response.json({ error: { code: "scan_not_found", message: "no scan" } }, { status: 404 });
       throw new Error(`Unexpected service request: ${url.href}`);
     });
     const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
@@ -223,7 +224,7 @@ describe("scan input", () => {
   });
   test("a selected scan finding on a file an issue lists in Assets blocks start until each overlap has a decision", async () => {
     const stub = githubAndService(SERVICE, (url) => {
-      if (url.pathname === "/portal/v1/staff/scans/scan_1/findings") return Response.json(SCAN);
+      if (url.pathname === "/portal/v1/poc/scans/scan_1/findings") return Response.json(SCAN);
       throw new Error(`Unexpected service request: ${url.href}`);
     });
     const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
@@ -261,10 +262,10 @@ describe("scan input", () => {
 describe("poc fetch", () => {
   function fetchHarness(files: { name: string; text: string; sha256?: string; bytes?: number }[], key = "issue-1") {
     const stub = githubAndService(SERVICE, (url) => {
-      if (url.pathname === "/portal/v1/staff/poc-jobs/poc_1") {
+      if (url.pathname === "/portal/v1/poc/jobs/poc_1") {
         return Response.json({ id: "poc_1", status: "completed", findings: [{ finding_key: key, status: "confirmed", files: files.map((file) => file.name) }] });
       }
-      if (url.pathname === `/portal/v1/staff/poc-jobs/poc_1/findings/${encodeURIComponent(key)}`) {
+      if (url.pathname === `/portal/v1/poc/jobs/poc_1/findings/${encodeURIComponent(key)}`) {
         return Response.json({
           finding_key: key,
           status: "confirmed",
@@ -750,10 +751,27 @@ describe("staff flag", () => {
     expect(readSignIn(SERVICE_URL)?.staff).toBe(false);
   });
 
-  async function help(staff: boolean | null, args: string[] = ["--help"]): Promise<{ out: string; code: number }> {
+  test("the cached poc value is kept for the same user and organisation and dropped for another of either", async () => {
+    mkdirSync(join(configHome, "secstant"), { recursive: true });
+    const user = { id: "user_1", email: null, name: null };
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_a", user }, true, { staff: false, poc: true });
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_a", accessToken: "b", user });
+    expect(readSignIn(SERVICE_URL)?.poc).toBe(true);
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_b", user });
+    expect(readSignIn(SERVICE_URL)?.poc).toBeUndefined();
+    expect(pocAccess(readSignIn(SERVICE_URL))).toBe(false);
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_b", user }, true, { staff: false, poc: true });
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_b", user: { ...user, id: "user_2" } });
+    expect(readSignIn(SERVICE_URL)?.poc).toBeUndefined();
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_b", user }, true, { staff: true, poc: false });
+    expect(readSignIn(SERVICE_URL)).toMatchObject({ staff: true, poc: false });
+    expect(pocAccess(readSignIn(SERVICE_URL))).toBe(false);
+  });
+
+  async function help(staff: boolean | null, args: string[] = ["--help"], poc?: boolean): Promise<{ out: string; code: number }> {
     const home = mkdtempSync(join(tmpdir(), "secstant-help-"));
     mkdirSync(join(home, "secstant"));
-    const entry = { ...credentials, user: { id: "user_1" }, tokens: "file", ...(staff === null ? {} : { staff }) };
+    const entry = { ...credentials, user: { id: "user_1" }, tokens: "file", ...(staff === null ? {} : { staff }), ...(poc === undefined ? {} : { poc }) };
     writeFileSync(join(home, "secstant", "credentials.json"), JSON.stringify({ version: 2, service: SERVICE_URL, servers: { [SERVICE_URL]: entry } }));
     const child = Bun.spawn([process.execPath, "--no-env-file", "src/index.ts", ...args], {
       cwd: join(import.meta.dir, ".."),
@@ -776,6 +794,17 @@ describe("staff flag", () => {
     }
   });
 
+  test("a cached poc value decides the help and a sign-in without one falls back to staff", async () => {
+    const member = await help(false, ["--help"], true);
+    expect(member.out).toContain("secstant poc start");
+    expect(member.out.toLowerCase()).not.toContain("staff");
+    expect((await help(true, ["--help"], false)).out).not.toContain("poc");
+    expect((await help(null, ["--help"], false)).out).not.toContain("poc");
+    const list = await help(false, ["poc", "list", "--help"], true);
+    expect(list.out).toContain("Every job this sign-in can read");
+    expect(list.out.toLowerCase()).not.toContain("staff");
+  });
+
   test("a non-staff user sees poc as an unknown command, and a typed command still has its help", async () => {
     const bare = await help(false, ["poc"]);
     expect(bare.code).toBe(2);
@@ -783,6 +812,54 @@ describe("staff flag", () => {
     const typed = await help(false, ["poc", "start", "--help"]);
     expect(typed.code).toBe(0);
     expect(typed.out).toContain("Usage: secstant poc start");
+  });
+});
+
+describe("poc service paths and messages", () => {
+  function refusing(status: number, code: string) {
+    const stub = githubAndService(SERVICE, () => Response.json({ error: { code, message: "refused" } }, { status }));
+    return { client: new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 })), captured: stub.captured };
+  }
+
+  async function message(work: Promise<unknown>): Promise<string> {
+    const error = await work.then(() => null, (caught: unknown) => caught);
+    expect(error).not.toBeNull();
+    return errorText(error);
+  }
+
+  test("every PoC call uses the poc paths of the service", async () => {
+    const { client, captured } = refusing(404, "not_found");
+    const body = { findings: [] } as unknown as PocJobRequest;
+    for (const call of [
+      () => client.createPocJob(body, "key_1"),
+      () => client.listPocJobs({ createdBy: "any" }),
+      () => client.getPocJob("poc_1"),
+      () => client.getPocFinding("poc_1", "issue-1"),
+      () => client.cancelPocJob("poc_1"),
+      () => client.staffScanFindings("scan_1"),
+    ]) {
+      await call().catch(() => undefined);
+    }
+    expect(captured.map((request) => `${request.method} ${new URL(request.url).pathname}`)).toEqual([
+      "POST /portal/v1/poc/jobs",
+      "GET /portal/v1/poc/jobs",
+      "GET /portal/v1/poc/jobs/poc_1",
+      "GET /portal/v1/poc/jobs/poc_1/findings/issue-1",
+      "POST /portal/v1/poc/jobs/poc_1/cancel",
+      "GET /portal/v1/poc/scans/scan_1/findings",
+    ]);
+  });
+
+  test("a refused PoC call names a sign-in with PoC access, an unknown scan and an unchecked access", async () => {
+    const notFound = await message(refusing(404, "not_found").client.listPocJobs({ createdBy: "me" }));
+    expect(notFound).toContain("a sign-in with PoC access");
+    const scan = await message(refusing(404, "scan_not_found").client.staffScanFindings("scan_9"));
+    expect(scan).toContain("The scan is not in the signed-in account or does not exist.");
+    const unavailable = await message(refusing(503, "portal_unavailable").client.getPocJob("poc_1"));
+    expect(unavailable).toContain("PoC access could not be checked");
+    const me = await message(refusing(503, "portal_unavailable").client.me());
+    expect(me).toContain("PoC access could not be checked");
+    for (const text of [notFound, scan, unavailable, me]) expect(text.toLowerCase()).not.toContain("staff");
   });
 });
 

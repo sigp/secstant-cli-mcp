@@ -156,6 +156,7 @@ export function githubAndService(serviceUrl: string, service: (url: URL, init: R
   const captured: Captured[] = [];
   const fetchStub = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
+    if (url.pathname.startsWith("/portal/v1/staff")) throw new Error(`Request to a removed staff path: ${url.href}`);
     captured.push({
       url: url.href,
       method: init?.method ?? "GET",

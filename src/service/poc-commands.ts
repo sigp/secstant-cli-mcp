@@ -8,7 +8,7 @@ import { formatDuration, formatTimestamp, renderKeyValues, renderTable } from ".
 import { WAIT_OUTAGE_LIMIT_MS } from "./jobs";
 import { POC_JOB_STATUSES_DONE, withTargetAccessHint, type PocJob, type ServiceClient } from "./api";
 import { serviceUrlFor, type ServiceContext } from "./context";
-import { readSignIn, writeStaffFlag } from "./credentials";
+import { accessFlagsOf, pocAccess, readSignIn, writeStaffFlag } from "./credentials";
 import {
   confirmMajorityDefaults,
   coveredFindings,
@@ -47,15 +47,15 @@ export async function refreshStaffFlag(context: ServiceContext): Promise<boolean
   const service = await context.service();
   const signedIn = readSignIn(service.baseUrl);
   if (!signedIn) return false;
-  const me = await service.me();
-  await writeStaffFlag(service.baseUrl, signedIn.user.id, me.staff === true);
-  return me.staff === true;
+  const flags = accessFlagsOf(await service.me()) ?? { staff: false };
+  await writeStaffFlag(service.baseUrl, signedIn, flags);
+  return flags.poc ?? flags.staff;
 }
 
 export function staffFlag(argv: readonly string[]): boolean {
   const index = argv.findIndex((token) => token === "--service" || token.startsWith("--service="));
   const option = index < 0 ? undefined : argv[index].includes("=") ? argv[index].slice("--service=".length) : argv[index + 1];
-  return readSignIn(serviceUrlFor(option))?.staff === true;
+  return pocAccess(readSignIn(serviceUrlFor(option)));
 }
 
 function deps(context: ServiceContext): PocDeps {
@@ -485,7 +485,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     summary: "List PoC jobs",
     staffOnly: true,
     options: {
-      all: { type: "boolean", description: "Jobs of every staff user (default: your own)" },
+      all: { type: "boolean", description: "Every job this sign-in can read (default: your own)" },
       repository: { type: "string", description: "Only jobs on this repository (owner/name)", valueName: "repo" },
       limit: { type: "string", description: "Number of rows (default 20, at most 100)", valueName: "n" },
       offset: { type: "string", description: "Skip this many rows", valueName: "n" },

@@ -2,11 +2,14 @@ import { delay, errorMessageOf, isSecureUrl, normalizeBaseUrl, type RequestAuth 
 import { openBrowser } from "../kernel/output";
 import {
   SignInError,
+  accessFlagsOf,
   readCredentials,
   readSignIn,
   removeCredentials,
   withCredentialsLock,
   writeCredentials,
+  writeStaffFlag,
+  type AccessFlags,
   type SignedInUser,
   type StoredCredentials,
   type StoredSignIn,
@@ -471,18 +474,24 @@ export class ServiceAuth implements RequestAuth {
 
   async useAccount(account: string): Promise<void> {
     await this.authorization();
-    const moved = await withCredentialsLock(async () => {
+    const switched = await withCredentialsLock(async () => {
       const stored = await this.credentials();
-      if (!stored) return false;
+      if (!stored) return null;
       const accounts = await this.accounts(stored.accessToken);
       if (!accounts) throw new SignInError("accounts_unavailable", `${serviceLabel(this.baseUrl)} does not list accounts`);
       const chosen = this.named(accounts, account);
-      if (chosen.workosOrganisationId !== stored.organizationId) {
-        await writeCredentials(this.baseUrl, { ...stored, ...(await this.move(stored, chosen)) }, true);
-      }
-      return true;
+      if (chosen.workosOrganisationId === stored.organizationId) return { moved: null };
+      const moved = { ...stored, ...(await this.move(stored, chosen)) };
+      await writeCredentials(this.baseUrl, moved, true);
+      return { moved };
     });
-    if (!moved) await this.signIn(this.interactive(), account);
+    if (!switched) {
+      await this.signIn(this.interactive(), account);
+      return;
+    }
+    if (!switched.moved) return;
+    const flags = await this.staff(switched.moved);
+    if (flags) await writeStaffFlag(this.baseUrl, switched.moved, flags);
   }
 
   async signOut(): Promise<SignOutResult> {
@@ -672,8 +681,8 @@ export class ServiceAuth implements RequestAuth {
     await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true, staff));
   }
 
-  // Display only: a failed read keeps the flag cached for the same user.
-  private async staff(credentials: StoredCredentials): Promise<boolean | undefined> {
+  // Display only: a failed read keeps staff for the same user and poc for the same user and organisation.
+  private async staff(credentials: StoredCredentials): Promise<AccessFlags | undefined> {
     try {
       const response = await this.deps.fetch(`${this.baseUrl}${ME_PATH}`, {
         headers: { Accept: "application/json", Authorization: `${BEARER_PREFIX}${credentials.accessToken}` },
@@ -683,8 +692,7 @@ export class ServiceAuth implements RequestAuth {
         await response.body?.cancel().catch(() => undefined);
         return undefined;
       }
-      const body = (await response.json()) as { staff?: unknown } | null;
-      return typeof body?.staff === "boolean" ? body.staff : undefined;
+      return accessFlagsOf(await response.json());
     } catch {
       return undefined;
     }

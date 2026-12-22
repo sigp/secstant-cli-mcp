@@ -9,7 +9,7 @@ import { askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
 import { POC_JOB_STATUSES_DONE, withTargetAccessHint, type PocJob, type ServiceClient, type Severity } from "./api";
 import { serviceUrlFor, type ServiceContext } from "./context";
-import { readSignIn } from "./credentials";
+import { pocAccess, readSignIn } from "./credentials";
 import type { ServiceSession } from "./mcp";
 import { retryableWaitError } from "./jobs";
 import {
@@ -59,7 +59,7 @@ import {
 } from "./poc-triage";
 
 export const POC_MCP_INSTRUCTIONS =
-  "Staff tools generate proof of concept tests for open issues of a review repository and for the findings of a scan. Run them from a local checkout of the review repository. Start with secstant_poc_context and follow the `next` of each result. Ask the user every question a `next` names and never answer for them. Triage every candidate before secstant_poc_start. Post only through secstant_poc_issues_post after the user approved the drafts. Review repository access uses SECSTANT_REVIEW_GITHUB_TOKEN or else the user's gh login, which SECSTANT_GH_LOGIN=off disables. When neither exists, give the user the pre-filled token link from the error or tell them to run gh auth login. Never ask the user to paste a token into the conversation.";
+  "PoC tools generate proof of concept tests for open issues of a review repository and for the findings of a scan. Run them from a local checkout of the review repository. Start with secstant_poc_context and follow the `next` of each result. Ask the user every question a `next` names and never answer for them. Triage every candidate before secstant_poc_start. Post only through secstant_poc_issues_post after the user approved the drafts. Review repository access uses SECSTANT_REVIEW_GITHUB_TOKEN or else the user's gh login, which SECSTANT_GH_LOGIN=off disables. When neither exists, give the user the pre-filled token link from the error or tell them to run gh auth login. Never ask the user to paste a token into the conversation.";
 
 export const POC_WAIT_TEXT =
   " A wait_id poc:<id> waits for a PoC job, and poc:<id>,<id> for several. It ends when every job has completed, failed or been cancelled. A PoC job takes an hour or more.";
@@ -105,7 +105,7 @@ export class StaffGate {
 
 export function cachedStaff(input: CommandInput): boolean {
   try {
-    return readSignIn(serviceUrlFor(input.string("service")))?.staff === true;
+    return pocAccess(readSignIn(serviceUrlFor(input.string("service"))));
   } catch {
     return false;
   }
@@ -519,7 +519,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       {
         title: "Start a PoC batch from a review checkout",
         description:
-          "Staff only. Reads a local checkout of a review repository: its origin, branch and commit, its submodules as candidate codebases with repository and recorded commit, its issue templates and the threat-model documents docs/trust-boundaries.md, docs/impact.md and docs/testing-configuration.md at HEAD. Writes the work directory of a PoC batch with its triage.json and returns triage_path, which every later PoC tool takes. " +
+          "Needs a sign-in with PoC access. Reads a local checkout of a review repository: its origin, branch and commit, its submodules as candidate codebases with repository and recorded commit, its issue templates and the threat-model documents docs/trust-boundaries.md, docs/impact.md and docs/testing-configuration.md at HEAD. Writes the work directory of a PoC batch with its triage.json and returns triage_path, which every later PoC tool takes. " +
           "Codebases named by the Assets paths of open issues are chosen by default. Takes an optional completed scan as a second input. new_scan returns the repository and commit to scan first, without writing anything. " +
           "The user confirms the review repository, the codebases and the threat model. When the client shows dialogs, the tool asks them. Otherwise secstant poc start asks them when the user runs it in a terminal. Follow the `next` of the result. " +
           POC_MCP_INSTRUCTIONS,
@@ -605,7 +605,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       {
         title: "List the candidates of a PoC batch",
         description:
-          "Staff only. Lists the candidates of a PoC batch: the open issues of the review repository that pass the batch's issue filter, and the findings of the batch's scan. Adds new candidates to triage.json with their codebase mapping, existing PoCs and open questions. " +
+          "Needs a sign-in with PoC access. Lists the candidates of a PoC batch: the open issues of the review repository that pass the batch's issue filter, and the findings of the batch's scan. Adds new candidates to triage.json with their codebase mapping, existing PoCs and open questions. " +
           `An issue with a pocs/<number>-* directory or an earlier Secstant PoC comment is excluded by default and needs no triage. Pages ${FINDINGS_PAGE} at a time. Pass keys to read the full text of those candidates, which triage needs. issues and labels change the batch's issue filter. With a scan input it also returns review_issues, every issue of the review repository open or closed, for the overlap check.`,
         inputSchema: {
           triage_path: z.string().min(1).describe("triage_path from secstant_poc_context"),
@@ -677,7 +677,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       {
         title: "Record the triage of PoC candidates",
         description:
-          "Staff only. Records the triage of candidates in triage.json, a batch at a time, and checks every value against its enumeration. Fields left out keep their value. " +
+          "Needs a sign-in with PoC access. Records the triage of candidates in triage.json, a batch at a time, and checks every value against its enumeration. Fields left out keep their value. " +
           "Returns the candidates left to triage, open questions, undecided overlaps and the issues whose triage differs from their labels, each with the question to ask the user. Any change sends the selection back to the user for confirmation at secstant_poc_start. After the jobs started, only overlap decisions can change, as the drafts ask for them.",
         inputSchema: {
           triage_path: z.string().min(1).describe("triage_path from secstant_poc_context"),
@@ -711,7 +711,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       {
         title: "Start PoC jobs for a triaged batch",
         description:
-          "Staff only. Starts the PoC jobs of a triaged batch, one job per codebase. Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no code reference in its codebase, and returns the problems. " +
+          "Needs a sign-in with PoC access. Starts the PoC jobs of a triaged batch, one job per codebase. Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no code reference in its codebase, and returns the problems. " +
           "First asks, through `next`, which issues with an existing PoC to regenerate: pass the keys the user chose in regenerate, [] for none. Then returns the full list of PoCs with list_sha256. Calling it with list_sha256 asks the user to confirm the list in a dialog and submits only when they accept. A client without dialogs gets the command the user runs in a terminal to start the jobs, and nothing is submitted. " +
           "PoC jobs are internal and take no credit. Returns wait_id poc:<id> for secstant_wait.",
         inputSchema: {
@@ -865,7 +865,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
       {
         title: "Show the PoC results of a batch",
         description:
-          "Staff only. Reads the PoC jobs of a batch, returns the status and verdict of each finding, and saves the PoC files of every finding that has them to pocs/<finding key>/ in the work directory. Also returns each rating the user changed from an issue's labels, for the summary.",
+          "Needs a sign-in with PoC access. Reads the PoC jobs of a batch, returns the status and verdict of each finding, and saves the PoC files of every finding that has them to pocs/<finding key>/ in the work directory. Also returns each rating the user changed from an issue's labels, for the summary.",
         inputSchema: {
           triage_path: z.string().min(1).describe("triage_path from secstant_poc_context"),
         },

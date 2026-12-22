@@ -13,7 +13,7 @@ import { checkedToken, setSurface } from "./github-token";
 import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
-import { SignInError, readSignIn, writeStaffFlag } from "./credentials";
+import { SignInError, accessFlagsOf, readSignIn, writeStaffFlag } from "./credentials";
 import { registerPocIssueTools } from "./poc-issues-mcp";
 import { POC_POLL_MS, POC_WAIT_TEXT, StaffGate, cachedStaff, parsePocWaitId, registerPocTools, waitForPocJobs } from "./poc-mcp";
 import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, repositoriesText, selectFindings, severityCounts, type NumberedFinding } from "./findings";
@@ -181,7 +181,7 @@ export class ServiceSession extends McpSessionBase<ServiceToolContext> {
     const signedIn = readSignIn(baseUrl);
     if (!signedIn) return;
     const me = await context.storedSignInOnly().client.me();
-    await writeStaffFlag(baseUrl, signedIn.user.id, me.staff === true);
+    await writeStaffFlag(baseUrl, signedIn, accessFlagsOf(me) ?? { staff: false });
     this.staffGate.sync(cachedStaff(this.input));
   }
 }

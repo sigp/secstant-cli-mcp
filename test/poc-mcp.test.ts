@@ -51,9 +51,9 @@ afterAll(() => {
   rmSync(fixture.root, { recursive: true, force: true });
 });
 
-function storeSignIn(staff: boolean, userId = "user_1"): void {
+function storeSignIn(staff: boolean, userId = "user_1", poc?: boolean): void {
   mkdirSync(join(configHome, "secstant"), { recursive: true });
-  const entry = { clientId: "client_1", apiUrl: "https://api.workos.example", organizationId: null, user: { id: userId }, tokens: "file", accessToken: "a", refreshToken: "r", staff };
+  const entry = { clientId: "client_1", apiUrl: "https://api.workos.example", organizationId: null, user: { id: userId }, tokens: "file", accessToken: "a", refreshToken: "r", staff, ...(poc === undefined ? {} : { poc }) };
   writeFileSync(join(configHome, "secstant", "credentials.json"), JSON.stringify({ version: 2, service: SERVICE, servers: { [SERVICE]: entry } }));
 }
 
@@ -130,13 +130,13 @@ function harness() {
   const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN) };
   let next = 1;
   const stub = githubAndService(SERVICE, (url, init) => {
-    if (url.pathname === "/portal/v1/staff/poc-jobs" && init?.method === "POST") {
+    if (url.pathname === "/portal/v1/poc/jobs" && init?.method === "POST") {
       const body = JSON.parse(String(init.body)) as PocJobRequest;
       world.posted.push({ body, key: new Headers(init.headers).get("Idempotency-Key") });
       return Response.json({ id: `poc_${next++}`, status: "pending", finding_count: body.findings.length, instances: 2, replayed: false }, { status: 202 });
     }
-    if (url.pathname === "/portal/v1/staff/scans/scan_1/findings") return Response.json(world.scan);
-    const job = /^\/portal\/v1\/staff\/poc-jobs\/(poc_[0-9]+)$/.exec(url.pathname);
+    if (url.pathname === "/portal/v1/poc/scans/scan_1/findings") return Response.json(world.scan);
+    const job = /^\/portal\/v1\/poc\/jobs\/(poc_[0-9]+)$/.exec(url.pathname);
     if (job) {
       world.jobReads.push(job[1]);
       const statuses = world.jobStatus.get(job[1]) ?? ["completed"];
@@ -149,7 +149,7 @@ function harness() {
             : [{ finding_key: "issue-1", status: "running" }];
       return Response.json(pocJob(job[1], status, findings));
     }
-    const finding = /^\/portal\/v1\/staff\/poc-jobs\/(poc_[0-9]+)\/findings\/issue-1$/.exec(url.pathname);
+    const finding = /^\/portal\/v1\/poc\/jobs\/(poc_[0-9]+)\/findings\/issue-1$/.exec(url.pathname);
     if (finding) {
       return Response.json({
         finding_key: "issue-1",
@@ -188,9 +188,9 @@ afterEach(async () => {
   for (const restore of restores.splice(0)) restore();
 });
 
-async function connect(options: { staff: boolean | null; dialogs?: boolean; service?: ServiceClient }): Promise<Connected> {
+async function connect(options: { staff: boolean | null; poc?: boolean; dialogs?: boolean; service?: ServiceClient }): Promise<Connected> {
   if (options.staff === null) rmSync(join(configHome, "secstant"), { recursive: true, force: true });
-  else storeSignIn(options.staff);
+  else storeSignIn(options.staff, "user_1", options.poc);
   const { world, stub, service: stubbed } = harness();
   const service = options.service ?? stubbed;
   const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
@@ -300,7 +300,7 @@ describe("staff registration", () => {
   function signingIn() {
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const access = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: "session_1", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
-    const state = { staff: true, meReads: 0 };
+    const state: { staff: boolean; poc?: boolean; meReads: number } = { staff: true, meReads: 0 };
     const fetchStub = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
       if (url.origin === WORKOS) {
@@ -315,7 +315,7 @@ describe("staff registration", () => {
       if (url.pathname === "/portal/v1/company") return Response.json({ user: {}, company: { id: "account-a", name: "Acme" } });
       if (url.pathname === "/portal/v1/me") {
         state.meReads += 1;
-        return Response.json({ workosUserId: "user_1", staff: state.staff });
+        return Response.json({ workosUserId: "user_1", staff: state.staff, ...(state.poc === undefined ? {} : { poc: state.poc }) });
       }
       if (url.pathname === "/portal/v1/company/scans") return Response.json({ scans: [], limit: 20, offset: 0 });
       throw new Error(`Unexpected service request: ${url.href}`);
@@ -369,6 +369,32 @@ describe("staff registration", () => {
     }
     expect(staff.state.meReads).toBe(2);
     expect((await mcp.tools()).filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
+  });
+
+  test("a /me answer with poc true adds the tools for a non-staff sign-in, and poc false keeps them away from staff", async () => {
+    const member = signingIn();
+    member.state.staff = false;
+    member.state.poc = true;
+    const mcp = await connect({ staff: null, service: member.service });
+    await mcp.call("secstant_scan_list", {});
+    expect(member.state.meReads).toBe(1);
+    const listed = await mcp.client.listTools();
+    expect(listed.tools.map((tool) => tool.name)).toContain("secstant_poc_start");
+    expect(JSON.stringify(listed).toLowerCase()).not.toContain("staff");
+
+    const off = signingIn();
+    off.state.poc = false;
+    const staff = await connect({ staff: null, service: off.service });
+    await staff.call("secstant_scan_list", {});
+    expect(off.state.meReads).toBe(1);
+    expect((await staff.tools()).filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
+  });
+
+  test("a stored sign-in decides the tools before any /me read, with poc first and staff when poc is absent", async () => {
+    for (const [staff, poc, shown] of [[true, undefined, true], [false, true, true], [true, false, false], [false, undefined, false]] as const) {
+      const mcp = await connect({ staff, poc });
+      expect((await mcp.tools()).includes("secstant_poc_start")).toBe(shown);
+    }
   });
 
   async function stdio(staffCached: boolean, staffNow: boolean) {

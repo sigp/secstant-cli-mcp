@@ -193,6 +193,7 @@ export type TrustBoundary = "trusted" | "semi_trusted" | "untrusted";
 export interface Me {
   workosUserId: string;
   staff: boolean;
+  poc?: boolean;
 }
 
 export interface StaffScanFinding {
@@ -355,7 +356,7 @@ export const POC_JOB_STATUSES_DONE: ReadonlySet<string> = new Set(["completed", 
 
 const BASE = "/portal/v1";
 
-const STAFF = `${BASE}/staff`;
+const STAFF = `${BASE}/poc`;
 
 const SERVICE_PATH = "/portal/v1";
 
@@ -481,26 +482,26 @@ export class ServiceClient {
   }
 
   createPocJob(body: PocJobRequest, idempotencyKey: string, signal?: AbortSignal): Promise<PocJobAccepted> {
-    return this.transport.post<PocJobAccepted>(`${STAFF}/poc-jobs`, body, { headers: { "Idempotency-Key": idempotencyKey }, signal });
+    return this.transport.post<PocJobAccepted>(`${STAFF}/jobs`, body, { headers: { "Idempotency-Key": idempotencyKey }, signal });
   }
 
   listPocJobs(query: { createdBy: "me" | "any"; repository?: string; limit?: number; offset?: number }, signal?: AbortSignal): Promise<PocJobList> {
-    return this.transport.get<PocJobList>(`${STAFF}/poc-jobs`, {
+    return this.transport.get<PocJobList>(`${STAFF}/jobs`, {
       query: { created_by: query.createdBy, repository: query.repository, limit: query.limit, offset: query.offset },
       signal,
     });
   }
 
   getPocJob(id: string, options: RequestOptions = {}): Promise<PocJob> {
-    return this.transport.get<PocJob>(`${STAFF}/poc-jobs/${segment(id)}`, options);
+    return this.transport.get<PocJob>(`${STAFF}/jobs/${segment(id)}`, options);
   }
 
   getPocFinding(id: string, findingKey: string, signal?: AbortSignal): Promise<PocFindingResult> {
-    return this.transport.get<PocFindingResult>(`${STAFF}/poc-jobs/${segment(id)}/findings/${segment(findingKey)}`, { signal });
+    return this.transport.get<PocFindingResult>(`${STAFF}/jobs/${segment(id)}/findings/${segment(findingKey)}`, { signal });
   }
 
   cancelPocJob(id: string): Promise<{ id: string; status: string }> {
-    return this.transport.post<{ id: string; status: string }>(`${STAFF}/poc-jobs/${segment(id)}/cancel`);
+    return this.transport.post<{ id: string; status: string }>(`${STAFF}/jobs/${segment(id)}/cancel`);
   }
 }
 
@@ -571,11 +572,11 @@ function staffFailureMessage(error: SecstantApiError): string | null {
   const details = (errorRecord(error.body).details ?? {}) as Record<string, unknown>;
   switch (error.code) {
     case "not_found":
-      return "Not found. PoC commands need a staff sign-in, and the service may not offer them yet.";
+      return "Not found. PoC commands need a sign-in with PoC access, and the service may not offer them yet.";
     case "portal_unavailable":
-      return "The Sigma Prime Portal is not responding, so staff access could not be checked. Try again shortly.";
+      return "The Sigma Prime Portal is not responding, so PoC access could not be checked. Try again shortly.";
     case "scan_not_found":
-      return "No scan with this id.";
+      return "The scan is not in the signed-in account or does not exist.";
     case "scan_not_completed":
       return "The scan has not completed.";
     case "multi_repository_scan":
@@ -607,7 +608,7 @@ function staffFailureMessage(error: SecstantApiError): string | null {
 
 const serviceErrorMapper: ErrorMapper = (error) => {
   if (!(error instanceof SecstantApiError) || !error.path.startsWith(SERVICE_PATH)) return null;
-  const message = error.path.startsWith(STAFF) || error.path === `${BASE}/me` ? staffFailureMessage(error) ?? serviceFailureMessage(error) : serviceFailureMessage(error);
+  const message = error.path.startsWith(`${STAFF}/`) || error.path === `${BASE}/me` ? staffFailureMessage(error) ?? serviceFailureMessage(error) : serviceFailureMessage(error);
   return message ? { status: error.status, code: error.code, message } : null;
 };
 

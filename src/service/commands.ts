@@ -166,7 +166,7 @@ const authCommands: CommandSpec<ServiceContext>[] = [
       await context
         .serviceAuth(baseUrl)
         .signIn(context.terminalSignIn({ openBrowser: !input.flag("no-browser"), completed: undefined }));
-      await refreshStaffFlag(context).catch((error) => context.warn(`could not read the staff status of this sign-in (${errorText(error)}), the cached staff flag is unchanged`));
+      await refreshStaffFlag(context).catch((error) => context.warn(`could not check the PoC access of this sign-in (${errorText(error)}), the PoC commands keep their stored visibility`));
       await showAccount(context);
     },
   },
@@ -1236,7 +1236,7 @@ export const mcpCommands: CommandSpec<ServiceContext>[] = [
         instructions: SERVICE_MCP_INSTRUCTIONS,
         register: (server) => registerServiceTools(server, session),
         initialized: () =>
-          void session.refreshStaff().catch((error) => process.stderr.write(`secstant mcp: could not read the staff status of the stored sign-in (${errorText(error)}), the cached staff flag is unchanged\n`)),
+          void session.refreshStaff().catch((error) => process.stderr.write(`secstant mcp: could not check the PoC access of the stored sign-in (${errorText(error)}), the PoC tools keep their stored visibility\n`)),
       });
     },
   },

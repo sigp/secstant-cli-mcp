@@ -2,7 +2,7 @@ import { afterAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SignInError, credentialsPath, readCredentials, readSignIn, storedService, writeCredentials, type StoredCredentials } from "../src/service/credentials";
+import { SignInError, credentialsPath, pocAccess, readCredentials, readSignIn, storedService, writeCredentials, type StoredCredentials } from "../src/service/credentials";
 import { signInConfigFrom } from "../src/service/context";
 import { ServiceAuth, type SignInOptions, type SignInPrompt } from "../src/service/auth";
 import { HttpTransport } from "../src/kernel/http";
@@ -56,7 +56,8 @@ interface World {
   accounts: { id: string; name: string; workosOrganisationId: string }[] | null;
   accountOrganizations: Set<string> | null;
   organizationOf: Map<string, string>;
-  me: () => Response;
+  me: (organizationId: string | undefined) => Response;
+  meReads: number;
 }
 
 function world(workos = WORKOS): World {
@@ -73,6 +74,7 @@ function world(workos = WORKOS): World {
     accountOrganizations: null,
     organizationOf: new Map(),
     me: () => json(200, { workosUserId: "user_1", staff: false }),
+    meReads: 0,
     fetch: (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
       const bearer = new Headers(init?.headers).get("Authorization")?.replace(/^Bearer /, "") ?? null;
@@ -112,7 +114,10 @@ function world(workos = WORKOS): World {
       }
       if (url.pathname === "/portal/v1/company") return state.accountRefusal ?? json(200, { user: {}, company: { id: "account-a", name: "Acme" } });
       if (url.pathname === "/portal/v1/company/units") return json(200, { units: state.teams });
-      if (url.pathname === "/portal/v1/me") return state.me();
+      if (url.pathname === "/portal/v1/me") {
+        state.meReads += 1;
+        return state.me(state.organizationOf.get(bearer));
+      }
       state.seen.push(bearer);
       return json(200, { scans: [], limit: 20, offset: 0 });
     }) as typeof fetch,
@@ -226,6 +231,84 @@ describe("sign-in", () => {
     await auth.signIn(terminal([]));
     expect(readSignIn(SERVICE)?.staff).toBe(false);
   });
+
+  test("a sign-in caches poc from the service, keeps it on renewal and on a failed read, and falls back to staff without it", async () => {
+    const state = world();
+    state.me = () => json(200, { workosUserId: "user_1", staff: false, poc: true });
+    state.devicePolls.push(grant(state, token("member"), "refresh-1"));
+    const { auth, service } = client(state, terminal([]));
+    await service.listScans();
+    expect(readSignIn(SERVICE)).toMatchObject({ staff: false, poc: true });
+    expect(pocAccess(readSignIn(SERVICE))).toBe(true);
+    state.refreshReply = grant(state, token("renewed"), "refresh-2");
+    expect(await auth.renew()).toBe(true);
+    expect(readSignIn(SERVICE)?.poc).toBe(true);
+    state.me = () => json(503, { error: { code: "portal_unavailable", message: "down" } });
+    state.devicePolls.push(grant(state, token("again"), "refresh-3"));
+    await auth.signIn(terminal([]));
+    expect(readSignIn(SERVICE)?.poc).toBe(true);
+    state.me = () => json(200, { workosUserId: "user_1", staff: true });
+    state.devicePolls.push(grant(state, token("older"), "refresh-4"));
+    await auth.signIn(terminal([]));
+    expect(readSignIn(SERVICE)?.poc).toBeUndefined();
+    expect(pocAccess(readSignIn(SERVICE))).toBe(true);
+    state.me = () => json(200, { workosUserId: "user_1", staff: true, poc: false });
+    state.devicePolls.push(grant(state, token("off"), "refresh-5"));
+    await auth.signIn(terminal([]));
+    expect(pocAccess(readSignIn(SERVICE))).toBe(false);
+    state.me = () => json(200, { workosUserId: "user_1", staff: false });
+    state.devicePolls.push(grant(state, token("customer"), "refresh-6"));
+    await auth.signIn(terminal([]));
+    expect(pocAccess(readSignIn(SERVICE))).toBe(false);
+  });
+
+  for (const switching of ["useAccount", "login --account"] as const) {
+    test(`an account switch through ${switching} reads /me again and never carries poc to the other organisation`, async () => {
+      const acme = "org_account";
+      const beta = "org_01ABCDEFGHJKMNPQRSTVWXYZ02";
+      const state = world();
+      state.accounts = [
+        { id: "account-1", name: "Acme", workosOrganisationId: acme },
+        { id: "account-2", name: "Beta", workosOrganisationId: beta },
+      ];
+      state.accountOrganizations = new Set([acme, beta]);
+      const reachable = new Set([acme, beta]);
+      state.me = (organizationId) =>
+        organizationId && reachable.has(organizationId)
+          ? json(200, { workosUserId: "user_1", staff: false, poc: organizationId === acme })
+          : json(503, { error: { code: "portal_unavailable", message: "down" } });
+      const first = token("acme");
+      state.accepted.add(first);
+      state.organizationOf.set(first, acme);
+      await writeCredentials(SERVICE, stored(first, "refresh-1"), true, { staff: false, poc: true });
+      const { auth } = client(state, terminal([]));
+      let step = 1;
+      const move = async (name: string, organizationId: string) => {
+        step += 1;
+        state.refreshReply = refreshInto(state, {
+          "": grant(state, token(`same-${step}`), `refresh-same-${step}`, readSignIn(SERVICE)!.organizationId!),
+          [organizationId]: grant(state, token(`${name}-${step}`), `refresh-${step}`, organizationId),
+        });
+        const before = state.meReads;
+        if (switching === "useAccount") await auth.useAccount(name);
+        else {
+          state.devicePolls.push(grant(state, token(`device-${step}`), `refresh-device-${step}`, acme));
+          await auth.signIn(terminal([]), name);
+        }
+        expect(state.meReads).toBeGreaterThan(before);
+        expect(readSignIn(SERVICE)?.organizationId).toBe(organizationId);
+      };
+
+      await move("Beta", beta);
+      expect(readSignIn(SERVICE)).toMatchObject({ staff: false, poc: false });
+      await move("Acme", acme);
+      expect(readSignIn(SERVICE)?.poc).toBe(true);
+      reachable.delete(beta);
+      await move("Beta", beta);
+      expect(readSignIn(SERVICE)?.poc).toBeUndefined();
+      expect(pocAccess(readSignIn(SERVICE))).toBe(false);
+    });
+  }
 
   test("an expiring token is renewed once for concurrent requests and the rotated refresh token is kept", async () => {
     const state = world();
