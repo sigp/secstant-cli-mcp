@@ -151,7 +151,7 @@ function run(command: string, args: string[], options: { cwd?: string; env?: Nod
 // Codex merges the .codex directory of the project it runs in, while its remove command changes only the user's file.
 // No project holds the root directory.
 function runCodex(codex: string, args: string[]): RunResult {
-  const cwd = parse(process.cwd()).root;
+  const cwd = parse(homedir()).root;
   return run(resolve(codex), args, { cwd, env: { ...process.env, PWD: cwd, ...(process.env.CODEX_HOME ? { CODEX_HOME: codexHome() } : {}) } });
 }
 

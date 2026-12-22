@@ -139,6 +139,15 @@ describe("a file that cannot be edited safely", () => {
     }
   });
 
+  test("a refused file leaves no descriptor open", () => {
+    const location = at(null);
+    mkdirSync(location.path);
+    const open = () => readdirSync("/dev/fd").length;
+    const before = open();
+    for (let attempt = 0; attempt < 20; attempt += 1) expect(() => readJsonEntry(location)).toThrow("is not a regular file");
+    expect(open()).toBeLessThan(before + 20);
+  });
+
   test("a change that keeps the length is noticed", () => {
     for (const inPlace of [false, true]) {
       const location = at('{"a":1}');

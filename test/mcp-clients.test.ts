@@ -556,6 +556,20 @@ describe("Codex in a project with its own secstant entry", () => {
     });
   }
 
+  test("codex runs when the current directory was deleted", async () => {
+    const host = machine(["codex"]);
+    for (const [command, outcome] of [["install", "added"], ["uninstall", "removed"]]) {
+      const gone = mkdtempSync(join(host.home, "gone-"));
+      const child = Bun.spawnSync(
+        ["/bin/sh", "-c", 'cd "$1" && /bin/rmdir "$1" && shift && exec "$@"', "sh", gone, process.execPath, "--no-env-file", ENTRY, "mcp", command!, "--client", "codex", "--json"],
+        { env: environment(host) },
+      );
+      expect(existsSync(gone)).toBe(false);
+      expect(child.stderr.toString()).not.toContain("ENOENT");
+      expect(JSON.parse(child.stdout.toString()).clients[0].outcome).toBe(outcome);
+    }
+  });
+
   test("codex runs in the root directory, with a relative CODEX_HOME resolved", async () => {
     const { host, project } = withProject(another);
     const added = await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project, env: { CODEX_HOME: "codex-home" } });
