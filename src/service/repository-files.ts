@@ -1,6 +1,7 @@
 import { ToolError } from "../kernel/errors";
+import { COLLABORATOR_NOTES, targetAccessHint, type RepositoryName } from "./github-token";
 import { estimationFiles, submodulesToPrice } from "./estimation-files";
-import { parseRepository, repositoryLabel, type Repository } from "./github";
+import { parseRepository, readAdvertisement, rejectedTokenError, repositoryLabel, type Repository } from "./github";
 import { fetchRepositoryFile, fetchRepositoryTree, type TreeEntry } from "./github-tree";
 
 const MAX_SUBMODULES = 20;
@@ -13,6 +14,12 @@ function rateLimited(token: string | undefined): ToolError {
     `GitHub is rate limiting file listings${token ? "" : " made without a token"}, try again later${token ? "" : " or set SECSTANT_GITHUB_TOKEN"}`,
     429,
   );
+}
+
+class UnreadableSubmodule extends Error {
+  constructor(readonly repository: Repository, readonly subject: string) {
+    super(`${subject} cannot be read`);
+  }
 }
 
 class GitmodulesError extends Error {
@@ -209,6 +216,7 @@ async function listRepository(
       throw new ToolError("github_unreachable", `GitHub could not be reached to list the files of ${label}, try again shortly`);
     }
     if (subject) {
+      if (tree.code === "credentials_required_or_not_found" || tree.code === "github_token_rejected") throw new UnreadableSubmodule(repository, subject);
       throw new ToolError(
         "submodule_not_priced",
         `${subject} (${repository.key}) could not be listed, give a scope without it or ${deepHint(deepOption)}`,
@@ -221,13 +229,13 @@ async function listRepository(
       throw new ToolError(tree.code, `GitHub returned an invalid file listing for ${label}, try again shortly`);
     }
     if (tree.code === "github_token_rejected") {
-      throw new ToolError(tree.code, "GitHub rejected the token, use a token with read access to this repository's contents", 401);
+      throw await rejectedTokenError(repository);
     }
     throw new ToolError(
       tree.code,
       token
-        ? `the GitHub token cannot list the files of ${label} at commit ${commitSha.slice(0, 12)}, check the commit and the token's read access`
-        : `GitHub has no file listing of ${label} at commit ${commitSha.slice(0, 12)} without a token, check the commit, or set SECSTANT_GITHUB_TOKEN for a private repository`,
+        ? `the GitHub token cannot list the files of ${label} at commit ${commitSha.slice(0, 12)}, check the commit and the token's read access. ${targetAccessHint([repository], { notes: COLLABORATOR_NOTES, classic: true })}`
+        : `GitHub has no file listing of ${label} at commit ${commitSha.slice(0, 12)} without a token, check the commit. For a private repository, ${targetAccessHint([repository])}`,
     );
   }
   if (tree.truncated) {
@@ -259,6 +267,7 @@ export async function collectEstimationFiles(
   const owners = new Map<string, { repository: Repository; commitSha: string; prefix: string; depth: number }>();
   const context = { repository, commitSha, prefix: "", depth: 0 };
   const queue = submodulesToPrice(all, scopePaths).map((entry) => ({ entry, parent: context }));
+  const unreadable: { repository: Repository; path: string }[] = [];
   let listed = 0;
   while (queue.length > 0) {
     const { entry, parent } = queue.shift()!;
@@ -291,7 +300,14 @@ export async function collectEstimationFiles(
         `submodule ${entry.path} is not a GitHub repository, give a scope without it or ${deepHint(deepOption)}`,
       );
     }
-    const inner = await listRepository(target, entry.submodule!.sha, token, deepOption, entry.path);
+    let inner: TreeEntry[];
+    try {
+      inner = await listRepository(target, entry.submodule!.sha, token, deepOption, entry.path);
+    } catch (error) {
+      if (!(error instanceof UnreadableSubmodule)) throw error;
+      unreadable.push({ repository: target, path: entry.path });
+      continue;
+    }
     const prefixed = inner.map((child) => ({ ...child, path: `${entry.path}/${child.path}` }));
     all.push(...prefixed);
     const owner = { repository: target, commitSha: entry.submodule!.sha, prefix: `${entry.path}/`, depth: parent.depth + 1 };
@@ -301,6 +317,15 @@ export async function collectEstimationFiles(
         queue.push({ entry: nested, parent: owner });
       }
     }
+  }
+
+  if (unreadable.length > 0) {
+    const named: RepositoryName[] = unreadable.map((entry) => entry.repository);
+    if (token && (await readAdvertisement(repository, undefined).then(() => false, () => true))) named.unshift(repository);
+    throw new ToolError(
+      "submodule_not_priced",
+      `${unreadable.map((entry) => `submodule ${entry.path} (${entry.repository.key})`).join(", ")} could not be listed, give a scope without ${unreadable.length === 1 ? "it" : "them"} or ${deepHint(deepOption)}. For private submodules, ${targetAccessHint(named, { scope: "this estimate" })}`,
+    );
   }
 
   const files = estimationFiles(all, scopePaths);

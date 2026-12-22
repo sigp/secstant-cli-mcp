@@ -3,6 +3,7 @@ import { ToolError, registerErrorMapper, type ErrorMapper } from "../kernel/erro
 import { HttpTransport, SecstantApiError, type RequestOptions } from "../kernel/http";
 import { formatDuration, formatUsd, renderKeyValues } from "../kernel/output";
 import type { SignedInUser } from "./credentials";
+import { repositoryNamesOf, targetAccessHint } from "./github-token";
 
 type AccountRole = "admin" | "member";
 
@@ -184,7 +185,178 @@ interface Paging {
   status?: string;
 }
 
+export type Severity = "critical" | "high" | "medium" | "low" | "informational";
+export type Rating = Exclude<Severity, "critical">;
+export type Validity = "valid" | "partially_valid" | "invalid";
+export type TrustBoundary = "trusted" | "semi_trusted" | "untrusted";
+
+export interface Me {
+  workosUserId: string;
+  staff: boolean;
+  poc?: boolean;
+}
+
+export interface PocScanFinding {
+  finding_id: string;
+  canonical_id: string | null;
+  title: string;
+  severity: string;
+  confidence: string | null;
+  root_cause: string | null;
+  impact: string | null;
+  attack_scenario: string | null;
+  recommendation: string | null;
+  code_references: { file: string; line: number | null; snippet: string | null }[];
+  affected_functions: string[] | null;
+  vuln_classes: string[] | null;
+  entry_path: unknown;
+  entry_trust: unknown;
+  enabling_flags: unknown;
+  fork_gate: unknown;
+}
+
+export interface PocScanFindings {
+  scan_id: string;
+  status: string;
+  organisation: { id: string; name: string };
+  repository: { name: string; clone_url: string; commit_sha: string };
+  guidance: string | null;
+  findings: PocScanFinding[];
+}
+
+export type PocSource =
+  | { kind: "issue"; repository: string; number: number }
+  | { kind: "scan_finding"; scan_id: string; finding_id: string; canonical_id: string | null };
+
+export interface PocCodeReference {
+  file: string;
+  symbol: string | null;
+  line: number | null;
+  snippet: string | null;
+  in_target: boolean;
+}
+
+export interface PocTriage {
+  validity: Validity;
+  impact: Rating;
+  likelihood: Rating;
+  severity: Severity;
+  rating_source: "labels" | "triage" | "user";
+  entry_point: string;
+  trust_boundary: TrustBoundary;
+  trust_boundary_source: "threat_model" | "user";
+  user_answer: string | null;
+  rationale: string;
+  impact_rationale: string;
+  likelihood_rationale: string;
+  requirements: string[];
+}
+
+export interface PocFindingRequest {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  body: string;
+  code_references: PocCodeReference[];
+  details: Record<string, unknown> | null;
+  triage: PocTriage;
+}
+
+export interface PocJobRequest {
+  format: "rust-patch-v1";
+  target: {
+    label: string;
+    repository: { clone_url: string };
+    commit_sha: string;
+    access: { token: string | null };
+  };
+  threat_model: {
+    source: { repository: string; commit_sha: string };
+    documents: { name: string; text: string }[];
+  };
+  triage: { origin: "client"; min_severity: Severity };
+  findings: PocFindingRequest[];
+  description: string;
+}
+
+export interface PocJobAccepted {
+  id: string;
+  status: string;
+  finding_count: number;
+  instances: number;
+  replayed: boolean;
+}
+
+export type PocCounts = Record<"confirmed" | "not_reproduced" | "inconclusive" | "dismissed" | "failed_review" | "error" | "cancelled" | "pending" | "running", number>;
+
+export interface PocJobListEntry {
+  id: string;
+  status: string;
+  created_date: string;
+  target: { label: string; repository: string; commit_sha: string };
+  finding_count: number;
+  counts: PocCounts;
+  created_by: { user_id: string };
+}
+
+export interface PocJobList {
+  poc_jobs: PocJobListEntry[];
+  limit: number;
+  offset: number;
+}
+
+export interface PocJobFinding {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  status: string;
+  severity: string;
+  verdict_reason: string | null;
+  error: JobError | null;
+  files: string[];
+}
+
+export interface PocJob {
+  id: string;
+  status: string;
+  format: string;
+  target: { label: string; repository: string; clone_url: string; commit_sha: string };
+  model: { harness: string; provider: string; model: string } | null;
+  created_date: string;
+  completed_date: string | null;
+  estimated_completion_seconds: number | null;
+  instances: number;
+  created_by: { user_id: string };
+  counts: PocCounts;
+  cost_usd: number | null;
+  error: JobError | null;
+  findings: PocJobFinding[];
+}
+
+export interface PocFindingFile {
+  name: string;
+  sha256: string;
+  bytes: number;
+  text: string;
+}
+
+export interface PocFindingResult {
+  finding_key: string;
+  source: PocSource;
+  title: string;
+  status: string;
+  verdict_reason: string | null;
+  triage: PocTriage | null;
+  poc: Record<string, unknown> | null;
+  issue: Record<string, unknown> | null;
+  files: PocFindingFile[];
+}
+
+export const POC_JOB_STATUSES_DONE: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
+
 const BASE = "/portal/v1";
+
+const POC = `${BASE}/poc`;
 
 const SERVICE_PATH = "/portal/v1";
 
@@ -301,6 +473,36 @@ export class ServiceClient {
   async answerRequote(id: string, answer: RequoteAnswer): Promise<Scan> {
     return creditBilled(await this.transport.post<Scan>(`${BASE}/company/scans/${segment(id)}/requote/${answer}`));
   }
+  me(signal?: AbortSignal): Promise<Me> {
+    return this.transport.get<Me>(`${BASE}/me`, { signal });
+  }
+
+  pocScanFindings(scanId: string, signal?: AbortSignal): Promise<PocScanFindings> {
+    return this.transport.get<PocScanFindings>(`${POC}/scans/${segment(scanId)}/findings`, { signal });
+  }
+
+  createPocJob(body: PocJobRequest, idempotencyKey: string, signal?: AbortSignal): Promise<PocJobAccepted> {
+    return this.transport.post<PocJobAccepted>(`${POC}/jobs`, body, { headers: { "Idempotency-Key": idempotencyKey }, signal });
+  }
+
+  listPocJobs(query: { createdBy: "me" | "any"; repository?: string; limit?: number; offset?: number }, signal?: AbortSignal): Promise<PocJobList> {
+    return this.transport.get<PocJobList>(`${POC}/jobs`, {
+      query: { created_by: query.createdBy, repository: query.repository, limit: query.limit, offset: query.offset },
+      signal,
+    });
+  }
+
+  getPocJob(id: string, options: RequestOptions = {}): Promise<PocJob> {
+    return this.transport.get<PocJob>(`${POC}/jobs/${segment(id)}`, options);
+  }
+
+  getPocFinding(id: string, findingKey: string, signal?: AbortSignal): Promise<PocFindingResult> {
+    return this.transport.get<PocFindingResult>(`${POC}/jobs/${segment(id)}/findings/${segment(findingKey)}`, { signal });
+  }
+
+  cancelPocJob(id: string): Promise<{ id: string; status: string }> {
+    return this.transport.post<{ id: string; status: string }>(`${POC}/jobs/${segment(id)}/cancel`);
+  }
 }
 
 function errorRecord(body: unknown): Record<string, unknown> {
@@ -366,18 +568,56 @@ function serviceFailureMessage(error: SecstantApiError): string | null {
   }
 }
 
+function pocFailureMessage(error: SecstantApiError): string | null {
+  const details = (errorRecord(error.body).details ?? {}) as Record<string, unknown>;
+  switch (error.code) {
+    case "not_found":
+      return "Not found. PoC commands need a sign-in with PoC access, and the service may not offer them yet.";
+    case "portal_unavailable":
+      return "The Sigma Prime Portal is not responding, so PoC access could not be checked. Try again shortly.";
+    case "scan_not_found":
+      return "The scan is not in the signed-in account or does not exist.";
+    case "scan_not_completed":
+      return "The scan has not completed.";
+    case "multi_repository_scan":
+      return "The scan covers several repositories. PoC jobs take a scan of one repository.";
+    case "job_not_found":
+      return "No PoC job with this id.";
+    case "finding_not_found":
+      return "The PoC job has no finding with this key.";
+    case "finding_not_ready":
+      return "The finding has no result yet.";
+    case "poc_job_finished":
+      return "The PoC job has already finished.";
+    case "poc_not_configured":
+      return "The service is not set up for PoC jobs.";
+    case "payload_too_large":
+      return `The request is ${String(details.bytes ?? "too many")} bytes and the service accepts at most ${String(details.limit_bytes ?? "fewer")}. Select fewer findings.`;
+    case "duplicate_finding_key":
+      return `Finding keys appear more than once: ${Array.isArray(details.finding_keys) ? details.finding_keys.join(", ") : "unknown"}.`;
+    case "idempotency_conflict":
+      return "This idempotency key was used for a different request.";
+    case "invalid_request":
+      return `The service refused the request${typeof details.field === "string" ? ` at ${details.field}` : ""}: ${error.message}`;
+    case "invalid_threat_model":
+      return `The service refused the threat model: ${error.message}`;
+    default:
+      return null;
+  }
+}
+
 const serviceErrorMapper: ErrorMapper = (error) => {
   if (!(error instanceof SecstantApiError) || !error.path.startsWith(SERVICE_PATH)) return null;
-  const message = serviceFailureMessage(error);
+  const message = error.path.startsWith(`${POC}/`) || error.path === `${BASE}/me` ? pocFailureMessage(error) ?? serviceFailureMessage(error) : serviceFailureMessage(error);
   return message ? { status: error.status, code: error.code, message } : null;
 };
 
 registerErrorMapper(serviceErrorMapper);
 
-function jobFailureAction(code: string): string | null {
+function jobFailureAction(code: string, repositories: readonly string[] = []): string | null {
   switch (code) {
     case "repository_not_accessible":
-      return "The service could not read the repository. A private repository needs a GitHub token.";
+      return `The service could not read the repository. A private repository needs a GitHub token. ${targetAccessHint(repositoryNamesOf(repositories), { scope: "this scan or estimate" })}`;
     case "invalid_ref":
       return "The branch, tag or commit was not found.";
     case "estimation_failed":
@@ -401,21 +641,21 @@ function jobFailureAction(code: string): string | null {
   }
 }
 
-export function withFailureAction<T extends { error?: JobError }>(job: T): T {
+export function withFailureAction<T extends { error?: JobError; repositories?: readonly JobRepository[] }>(job: T, repositories?: readonly (string | null | undefined)[]): T {
   if (!job.error) return job;
-  const action = jobFailureAction(job.error.code);
+  const action = jobFailureAction(job.error.code, (repositories ?? job.repositories?.map((entry) => entry.clone_url) ?? []).filter((entry): entry is string => typeof entry === "string"));
   return action ? { ...job, error: { ...job.error, action } } : job;
 }
 
-export function jobFailureSentence(error: JobError): string {
-  const action = jobFailureAction(error.code);
+export function jobFailureSentence(error: JobError, repositories: readonly string[] = []): string {
+  const action = error.action ?? jobFailureAction(error.code, repositories);
   const detail = error.message?.trim();
   if (!action) return detail || "it failed";
   return detail && detail !== action ? `${action} Service message: ${detail}` : action;
 }
 
-export function jobFailureText(error: JobError): string {
-  return `${jobFailureSentence(error)} (${error.code})`;
+export function jobFailureText(error: JobError, repositories: readonly string[] = []): string {
+  return `${jobFailureSentence(error, repositories)} (${error.code})`;
 }
 
 function identity(account: AccountResponse, signedIn: SignedInUser | null): { id: string; email: string | null; name: string | null } {
@@ -470,4 +710,8 @@ export function accountText(service: string, account: AccountResponse, teams: re
     ["teams", teams.filter((team) => team.member).map((team) => team.name).join(", ") || "none"],
     ["service", service],
   ]);
+}
+
+export function withTargetAccessHint<T extends { code: string; message: string }>(error: T, repository: string): T {
+  return error.code === "repository_not_accessible" ? { ...error, message: `${error.message} ${targetAccessHint(repositoryNamesOf([repository]))}` } : error;
 }

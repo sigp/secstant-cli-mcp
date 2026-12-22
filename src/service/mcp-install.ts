@@ -30,7 +30,7 @@ export function mcpLaunch(): McpLaunch {
   return { command: process.execPath, args: installedExecutable() ? ["mcp"] : [Bun.main, "mcp"] };
 }
 
-function quoted(value: string): string {
+export function quoted(value: string): string {
   return /^[A-Za-z0-9_/.:@%+=,-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 

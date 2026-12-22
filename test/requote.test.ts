@@ -707,6 +707,54 @@ describe("commands and tools", () => {
     expect(posts(service.requests)).toHaveLength(3);
   });
 
+  for (const [name, answer] of [
+    ["declined", () => ({ action: "decline" })],
+    ["closed", () => ({ action: "cancel" })],
+    ["left unanswered", () => new Promise<ElicitResult>(() => {})],
+  ] as [string, () => ElicitResult | Promise<ElicitResult>][]) {
+    test(`after an accept dialog ${name}, dialog_not_shown sends nothing and returns no command`, async () => {
+      await client.close();
+      await server.close();
+      const peer = { name: "requote-test", version: "1" };
+      const session = new ServiceSession(new CommandInput([], {}));
+      session.answerMs = 50;
+      server = new McpServer(peer);
+      registerServiceTools(server, session);
+      client = new Client(peer, { capabilities: { elicitation: {} } });
+      let asked = 0;
+      client.setRequestHandler(ElicitRequestSchema, () => {
+        asked += 1;
+        return answer();
+      });
+      const [local, remote] = InMemoryTransport.createLinkedPair();
+      await server.connect(remote);
+      await client.connect(local);
+      service.scan = [held()];
+      const accept = { scan_id: SCAN_ID, answer: "accept", revised_amount: 5 };
+      const first = await call("scan_requote", accept);
+      expect(first.body.answer).toBe("not_sent");
+      expect(first.body.next).not.toContain("dialog_not_shown");
+      const forced = await call("scan_requote", { ...accept, dialog_not_shown: true });
+      const again = await call("scan_requote", { ...accept, dialog_not_shown: true });
+      for (const result of [forced, again]) {
+        if (name === "declined") {
+          expect(result).toMatchObject({ isError: true, body: { code: "confirmation_declined" } });
+        } else {
+          expect(result.body).toMatchObject({ answer: "not_sent", reason: expect.stringContaining("already had an answer") });
+          expect(result.body.next).toContain("without dialog_not_shown to show the dialog again");
+        }
+        expect(result.body).not.toHaveProperty("command");
+        expect(JSON.stringify(result.body)).not.toContain("secstant scan accept");
+      }
+      expect(asked).toBe(1);
+      expect(posts(service.requests)).toEqual([]);
+      expect(session.dialogsWork).toBe(true);
+      expect((await call("scan_requote", accept)).body.answer).toBe("not_sent");
+      expect(asked).toBe(2);
+      expect(posts(service.requests)).toEqual([]);
+    });
+  }
+
   test("the MCP accept compares USD to the cent", async () => {
     service.account = json({ company: company(null) });
     service.scan = [held({ deep_usd: 49.999 })];

@@ -92,6 +92,10 @@ function resolveService(option: string | undefined): ResolvedService {
   return { baseUrl, name: namedService(baseUrl)?.name ?? null, source };
 }
 
+export function serviceUrlFor(option: string | undefined): string {
+  return resolveService(option).baseUrl;
+}
+
 export function signInConfigFrom(
   clientIdOption: string | undefined,
   accountOption?: string,

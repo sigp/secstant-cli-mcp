@@ -1,4 +1,5 @@
 import { closeSync, existsSync, fstatSync, openSync, readSync, rmSync, statSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { checkedToken } from "./github-token";
 import { resolve } from "node:path";
 import { ToolError, UsageError, annotated, errorBody, errorText } from "../kernel/errors";
 import { errorMessageOf } from "../kernel/http";
@@ -95,9 +96,11 @@ import {
   removeExecutable,
   removeFromClaudeCode,
 } from "./mcp-install";
-import { configDir, storedServices } from "./credentials";
+import { configDir, pocAccess, readSignIn, storedServices } from "./credentials";
 import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
 import { requireMinimumVersion, update } from "./update";
+import { pocCommands, refreshAccessFlags, pocFlag } from "./poc-commands";
+import { pocIssueCommands } from "./poc-issues-commands";
 
 type CheckStatus = "ok" | "warn" | "fail";
 
@@ -160,9 +163,15 @@ const authCommands: CommandSpec<ServiceContext>[] = [
     positionals: { max: 0 },
     async run(context, input) {
       const { baseUrl } = context.resolveService();
+      const before = readSignIn(baseUrl);
       await context
         .serviceAuth(baseUrl)
         .signIn(context.terminalSignIn({ openBrowser: !input.flag("no-browser"), completed: undefined }));
+      await refreshAccessFlags(context).catch((error) => {
+        if (pocAccess(before) && before?.user.id === readSignIn(baseUrl)?.user.id) {
+          context.warn(`could not check the PoC access of this sign-in (${errorText(error)}), run secstant login again to check it`);
+        }
+      });
       await showAccount(context);
     },
   },
@@ -361,7 +370,8 @@ function rememberedGuidance(baseUrl: string, remembered: RememberedJob): Guidanc
 
 export function jobInput(input: CommandInput, remembered: RememberedJob | null = null, guidance?: Guidance): JobInput {
   if (input.has("base") && input.flag("base-last-scan")) throw new UsageError("give either --base or --base-last-scan, not both");
-  const token = input.string("token") ?? process.env.SECSTANT_GITHUB_TOKEN;
+  const tokenFlag = input.string("token");
+  const token = tokenFlag !== undefined ? (checkedToken(tokenFlag, "--token") ?? "") : checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN");
   if (input.positionals[0] === undefined && remembered) {
     const given = ["ref", "base", "scope", "team"].filter((name) => input.has(name));
     if (given.length > 0 || input.flag("base-last-scan")) {
@@ -694,7 +704,7 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
         return;
       }
       context.info(`Estimate ${shortId(accepted.id)} started for ${jobLabel(job)} (${eta(seconds)}).`);
-      const estimate = withFailureAction(await settledEstimate(context, service, accepted.id, true, resolvedDetails(job)));
+      const estimate = withFailureAction(await settledEstimate(context, service, accepted.id, true, resolvedDetails(job)), [`${job.repository.owner}/${job.repository.name}`]);
       context.output({ ...estimate, scan_command: estimate.status === "completed" ? next : null }, () =>
         [estimateText(estimate), ...(estimate.status === "completed" ? ["", `Start the scan:  ${next}`] : [])].join("\n"),
       );
@@ -725,7 +735,7 @@ const estimateCommands: CommandSpec<ServiceContext>[] = [
       const remembered = recallEstimate(service.baseUrl, id);
       // Upgrade old entries only when the account and the quote can be read under the same identity.
       const owner = remembered && !remembered.accountId ? await service.bindAccount().catch(() => null) : null;
-      const estimate = withFailureAction(await settledEstimate(context, owner?.client ?? service, id, input.flag("wait")));
+      const estimate = withFailureAction(await settledEstimate(context, owner?.client ?? service, id, input.flag("wait")), [remembered?.repository]);
       let next: string | null = null;
       // A cancelled estimate whose guidance was cleared gets no command: it would silently start the scan without it.
       if (estimate.status === "completed" && remembered && !(remembered.state === "cancelled" && remembered.guidanceCleared)) {
@@ -825,7 +835,7 @@ function scanText(scan: Scan, severities: readonly string[], baseUrl: string, pr
 }
 
 async function requiredEstimate(context: ServiceContext, service: ServiceClient, estimateId: string, resume: string, details: Details): Promise<Estimate> {
-  const estimate = withFailureAction(await settledEstimate(context, service, estimateId, true, details));
+  const estimate = withFailureAction(await settledEstimate(context, service, estimateId, true, details), [details.find(([label]) => label === "Repository")?.[1].split(" @ ")[0]]);
   if (estimate.status !== "completed") {
     throw new ToolError(
       estimate.error?.code ?? "estimation_failed",
@@ -1230,6 +1240,10 @@ export const mcpCommands: CommandSpec<ServiceContext>[] = [
         version: cliVersion(),
         instructions: SERVICE_MCP_INSTRUCTIONS,
         register: (server) => registerServiceTools(server, session),
+        initialized: () =>
+          void session.refreshPocAccess().catch((error) => {
+            if (session.pocGate.open) process.stderr.write(`secstant mcp: could not check the PoC access of the stored sign-in (${errorText(error)}), the PoC tools keep their stored visibility\n`);
+          }),
       });
     },
   },
@@ -1357,6 +1371,7 @@ export const customerGroup: CommandGroup<ServiceContext> = {
     service: { type: "string", description: "Secstant service name or base URL (overrides SECSTANT_SERVICE)", valueName: "name|url", hidden: true },
   },
   context: (input) => new ServiceContext(input),
-  commands: [...authCommands, ...statusCommands, ...estimateCommands, ...scanCommands, ...mcpCommands, mcpUninstallCommand, updateCommand, ...uninstallCommands],
+  commands: [...authCommands, ...statusCommands, ...estimateCommands, ...scanCommands, ...pocCommands, ...pocIssueCommands, ...mcpCommands, mcpUninstallCommand, updateCommand, ...uninstallCommands],
   welcome,
+  pocAccess: pocFlag,
 };

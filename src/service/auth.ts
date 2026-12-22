@@ -2,11 +2,15 @@ import { delay, errorMessageOf, isSecureUrl, normalizeBaseUrl, type RequestAuth 
 import { openBrowser } from "../kernel/output";
 import {
   SignInError,
+  accessFlagsOf,
+  pocAccess,
   readCredentials,
   readSignIn,
   removeCredentials,
   withCredentialsLock,
   writeCredentials,
+  writeAccessFlags,
+  type AccessFlags,
   type SignedInUser,
   type StoredCredentials,
   type StoredSignIn,
@@ -121,6 +125,7 @@ const SAVE_ATTEMPTS = 3;
 const SAVE_RETRY_MS = 200;
 const BEARER_PREFIX = "Bearer ";
 const ACCOUNT_PATH = "/portal/v1/company";
+const ME_PATH = "/portal/v1/me";
 const ACCOUNTS_PATH = "/portal/v1/accounts";
 
 class WorkosError extends Error {
@@ -468,20 +473,32 @@ export class ServiceAuth implements RequestAuth {
     throw signInPending(prompt);
   }
 
-  async useAccount(account: string): Promise<void> {
+  async useAccount(account: string): Promise<string | null> {
     await this.authorization();
-    const moved = await withCredentialsLock(async () => {
+    const before = pocAccess(this.stored());
+    const switched = await withCredentialsLock(async () => {
       const stored = await this.credentials();
-      if (!stored) return false;
+      if (!stored) return null;
       const accounts = await this.accounts(stored.accessToken);
       if (!accounts) throw new SignInError("accounts_unavailable", `${serviceLabel(this.baseUrl)} does not list accounts`);
       const chosen = this.named(accounts, account);
-      if (chosen.workosOrganisationId !== stored.organizationId) {
-        await writeCredentials(this.baseUrl, { ...stored, ...(await this.move(stored, chosen)) }, true);
-      }
-      return true;
+      if (chosen.workosOrganisationId === stored.organizationId) return { current: stored, moved: false };
+      const moved = { ...stored, ...(await this.move(stored, chosen)) };
+      await writeCredentials(this.baseUrl, moved, true);
+      return { current: moved, moved: true };
     });
-    if (!moved) await this.signIn(this.interactive(), account);
+    if (!switched) {
+      await this.signIn(this.interactive(), account);
+      return null;
+    }
+    if (!switched.moved && this.stored()?.poc !== undefined) return null;
+    const read = await this.readAccessFlags(switched.current);
+    if (typeof read !== "string") {
+      await writeAccessFlags(this.baseUrl, switched.current, read);
+      return null;
+    }
+    if (!before || pocAccess(this.stored())) return null;
+    return `could not check the PoC access of this sign-in (${read}), the PoC tools stay hidden until the account switch is repeated, secstant login runs or the MCP server restarts`;
   }
 
   async signOut(): Promise<SignOutResult> {
@@ -667,7 +684,32 @@ export class ServiceAuth implements RequestAuth {
       };
       throw new SignInError(code, hints[code] ?? `${serviceLabel(this.baseUrl)} did not accept the sign-in: ${detail}`);
     }
-    await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true));
+    const flags = await this.accessFlags(credentials);
+    await withCredentialsLock(() => writeCredentials(this.baseUrl, credentials, true, flags));
+  }
+
+  // Display only: a failed read keeps staff for the same user and poc for the same user and organisation.
+  private async accessFlags(credentials: StoredCredentials): Promise<AccessFlags | undefined> {
+    const read = await this.readAccessFlags(credentials);
+    return typeof read === "string" ? undefined : read;
+  }
+
+  private async readAccessFlags(credentials: StoredCredentials): Promise<AccessFlags | string> {
+    const url = `${this.baseUrl}${ME_PATH}`;
+    try {
+      const response = await this.deps.fetch(url, {
+        headers: { Accept: "application/json", Authorization: `${BEARER_PREFIX}${credentials.accessToken}` },
+        signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
+      });
+      const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
+      if (!response.ok) {
+        const code = typeof body?.error?.code === "string" ? ` ${body.error.code}` : "";
+        return `${serviceLabel(this.baseUrl, url)} answered HTTP ${response.status}${code}`;
+      }
+      return accessFlagsOf(body) ?? `${serviceLabel(this.baseUrl, url)} did not report PoC access`;
+    } catch (error) {
+      return `cannot reach ${serviceLabel(this.baseUrl, url)}: ${errorMessageOf(error)}`;
+    }
   }
 }
 

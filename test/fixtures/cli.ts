@@ -10,6 +10,7 @@ export function fixtureCli(home: string, options: { timeout?: number; env?: Reco
     FIXTURE_BUN: process.execPath,
     XDG_CONFIG_HOME: join(home, "config"),
     SECSTANT_CREDENTIALS_STORE: "file",
+    SECSTANT_GH_LOGIN: "off",
     ...(options.env ?? { SECSTANT_NO_BROWSER: "1" }),
   };
   const spawn = (argv: string[], service?: string) => Bun.spawn(argv, {

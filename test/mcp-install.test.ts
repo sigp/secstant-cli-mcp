@@ -35,7 +35,7 @@ function fakeClaudeCode(options: { registered?: boolean; broken?: boolean; start
 
 async function secstant(path: string, args: string[], configHome = root) {
   const child = Bun.spawn([process.execPath, "--no-env-file", ENTRY, ...args], {
-    env: { PATH: path, CLAUDE_CONFIG_DIR: path, HOME: root, XDG_CONFIG_HOME: configHome, SECSTANT_CREDENTIALS_STORE: "file" },
+    env: { PATH: path, CLAUDE_CONFIG_DIR: path, HOME: root, XDG_CONFIG_HOME: configHome, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_GH_LOGIN: "off" },
     stdout: "pipe",
     stderr: "pipe",
   });

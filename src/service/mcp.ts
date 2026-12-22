@@ -2,17 +2,20 @@ import { existsSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { extname, isAbsolute, join, resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { RequestId } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, RequestId } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { SecstantApiError } from "../kernel/http";
 import { errorBody, ToolError } from "../kernel/errors";
 import { cliVersion, type CommandInput } from "../kernel/framework";
 import { McpSessionBase, SIGN_IN_WAIT_MS, USER_ANSWER_MS, askUser, canAskUser } from "../kernel/mcp";
 import { printable } from "../kernel/output";
+import { checkedToken, setSurface } from "./github-token";
 import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
-import { SignInError } from "./credentials";
+import { SignInError, accessFlagsOf, readSignIn, writeAccessFlags } from "./credentials";
+import { registerPocIssueTools } from "./poc-issues-mcp";
+import { POC_POLL_MS, POC_WAIT_TEXT, PocGate, cachedPocAccess, parsePocWaitId, registerPocTools, waitForPocJobs } from "./poc-mcp";
 import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, repositoriesText, selectFindings, severityCounts, type NumberedFinding } from "./findings";
 import { isObjectId, repositoryLabel } from "./github";
 import {
@@ -92,7 +95,7 @@ export const SERVICE_MCP_INSTRUCTIONS = [
   "A paid submission requires an idempotency_key. If secstant_scan_start returns ready_to_start, that call submitted and charged nothing: follow its `next`. After submission_unknown, retry with the returned scan_arguments. After cancellation or a lost response, add recover: true to the original pinned scan_arguments before resubmitting. If the arguments were lost, check scan history before starting again. Use a fresh key for a new scan.",
   "An estimate created on this computer is pending until a scan uses it or secstant_estimate_cancel clears it. While one is pending, secstant_estimate_create and secstant_scan_start for another scan return code pending_estimate. Ask the user whether to start its scan or cancel it.",
   "Long operations return a wait_id (scan:<id> or estimate:<id>). Pass it to secstant_wait until status is no longer running, waiting at least retry_after_seconds between calls when returned. A scan can also end the wait with status awaiting_approval. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.",
-  "A private repository needs a GitHub token with read access to its contents in SECSTANT_GITHUB_TOKEN of this server's environment. The tools take no token. When it is missing, ask the user to set it in the MCP server's configuration. Never ask the user to paste a token into the conversation.",
+  "A private repository needs a GitHub token with read access to its contents in SECSTANT_GITHUB_TOKEN of this server's environment. The tools take no token. When Secstant cannot read a repository, the error can name several repositories and carry several links, each a pre-filled GitHub link that creates a token with contents read, and a classic token link when the repositories span several owners or the user is an outside collaborator. The classic token's repo scope reads and writes every repository the account can reach, so name that when you offer it. Give the user the links, tell them to select all of the named repositories on the token page and generate the token, then to set it as SECSTANT_GITHUB_TOKEN in the MCP server's environment and restart the server. The gh login is never used for this token. Never ask the user to paste a token into the conversation.",
   "scan_url is the web page of a scan, where the user can follow it and read its findings. Give it to the user as it is. When a result has no scan_url, do not guess an address: the user can ask for the scan by its scan_id. account_page_url manages the account and shows no scans.",
   "Findings have no ids: they are numbered by severity within one scan, and secstant_scan_get takes that number.",
   `A completed scan returns the counts by severity and its ${FINDINGS_PAGE} most severe findings. secstant_scan_get pages through the rest and opens one finding. Give the user the counts and the findings returned, then ask which finding or severity to open. Do not list every finding. To work on several findings, pass their numbers together in \`findings\` of secstant_scan_get instead of one call each. secstant_findings_save writes the findings in full to a file on this computer.`,
@@ -137,9 +140,11 @@ class ServiceToolContext extends ServiceContext {
 
 export class ServiceSession extends McpSessionBase<ServiceToolContext> {
   readonly input: CommandInput;
-  readonly unconfirmedKeys = new Set<string>();
+  readonly unconfirmedKeys = new Map<string, "declined" | "closed" | "timeout">();
+  readonly pocGate: PocGate;
   dialogsWork = true;
   answerMs = USER_ANSWER_MS;
+  pocPollMs = POC_POLL_MS;
   readonly auths = new AuthRegistry(
     {
       waitMs: SIGN_IN_WAIT_MS,
@@ -152,11 +157,32 @@ export class ServiceSession extends McpSessionBase<ServiceToolContext> {
 
   constructor(input: CommandInput) {
     super();
+    setSurface("mcp");
     this.input = input;
+    this.pocGate = new PocGate(cachedPocAccess(input));
   }
 
   context(): ServiceToolContext {
     return new ServiceToolContext(this);
+  }
+
+  // A tool call can complete a sign-in or switch the signed-in user, which rewrites the cached PoC access.
+  override async run(work: (context: ServiceToolContext) => Promise<unknown>): Promise<CallToolResult> {
+    try {
+      return await super.run(work);
+    } finally {
+      this.pocGate.sync(cachedPocAccess(this.input));
+    }
+  }
+
+  async refreshPocAccess(): Promise<void> {
+    const context = this.context();
+    const { baseUrl } = context.resolveService();
+    const signedIn = readSignIn(baseUrl);
+    if (!signedIn) return;
+    const me = await context.storedSignInOnly().client.me();
+    await writeAccessFlags(baseUrl, signedIn, accessFlagsOf(me) ?? { staff: false });
+    this.pocGate.sync(cachedPocAccess(this.input));
   }
 }
 
@@ -164,13 +190,13 @@ function jobWaitId(handle: JobHandle): string {
   return `${handle.kind}:${handle.id}`;
 }
 
-function parseJobWaitId(waitId: string): JobHandle {
+function parseJobWaitId(waitId: string, poc: boolean): JobHandle {
   const match = /^(scan|estimate):(.+)$/.exec(waitId);
-  if (!match) throw new ToolError("invalid_argument", `${waitId} is not a wait_id, expected scan:<id> or estimate:<id>`);
+  if (!match) throw new ToolError("invalid_argument", `${waitId} is not a wait_id, expected scan:<id>${poc ? ", estimate:<id> or poc:<id>" : " or estimate:<id>"}`);
   return { kind: match[1] as JobHandle["kind"], id: match[2] };
 }
 
-function estimateResult(estimate: Estimate, dialog: boolean): Record<string, unknown> {
+function estimateResult(estimate: Estimate, dialog: boolean, repository?: string): Record<string, unknown> {
   const processing = estimate.status === "processing";
   return {
     estimate_id: estimate.id,
@@ -179,7 +205,7 @@ function estimateResult(estimate: Estimate, dialog: boolean): Record<string, unk
     estimated_credits: estimate.estimated_credits ?? null,
     estimated_scan_seconds: estimate.estimated_scan_seconds ?? null,
     estimated_completion_seconds: processing ? (estimate.estimated_completion_seconds ?? ESTIMATE_TYPICAL_SECONDS) : null,
-    error: withFailureAction(estimate).error ?? null,
+    error: withFailureAction(estimate, repository ? [repository] : undefined).error ?? null,
     ...(estimate.status === "completed"
       ? {
           next: dialog
@@ -376,6 +402,7 @@ async function waitForJob(
               },
             }),
             dialog(),
+            recallEstimate(service.baseUrl, id)?.repository,
           );
     return { wait_id: waitId, ...result };
   } catch (error) {
@@ -416,7 +443,7 @@ function jobInputOf(args: JobArguments): JobInput {
     base: args.base,
     baseLastScan: args.base_last_scan === true,
     team: args.team,
-    token: process.env.SECSTANT_GITHUB_TOKEN,
+    token: checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN"),
     guidance: validateGuidance(args.guidance),
   };
 }
@@ -527,13 +554,21 @@ async function unconfirmedScan(
 ): Promise<Record<string, unknown> | null> {
   const { key, estimateId, estimate } = request;
   if (request.submitted || !showsDialogs(server, session)) return null;
-  if (request.dialogNotShown && session.unconfirmedKeys.has(key)) {
-    session.dialogsWork = false;
-    return null;
+  const prepared = { ...scanArguments(job, estimateId, key), ...(request.recover ? { recover: true } : {}) };
+  const answered = session.unconfirmedKeys.get(key);
+  if (request.dialogNotShown && answered) {
+    if (answered === "declined") {
+      throw new ToolError("confirmation_declined", "the user declined this scan in the confirmation dialog, so dialog_not_shown cannot start it. This call submitted and charged nothing.");
+    }
+    return {
+      status: "not_started",
+      reason: "The confirmation dialog for this scan already had an answer, so dialog_not_shown cannot start it. This call submitted and charged nothing.",
+      scan_arguments: prepared,
+      next: "Tell the user that the scan was not started and not charged. If they want the scan, call secstant_scan_start with scan_arguments and without dialog_not_shown to show the dialog again.",
+    };
   }
   const answer = await askUser(server, scanQuestion(job, estimateId, estimate), { ...call, timeoutMs: session.answerMs });
   if (answer === "accepted") return null;
-  const prepared = { ...scanArguments(job, estimateId, key), ...(request.recover ? { recover: true } : {}) };
   if (answer === "unavailable") {
     session.dialogsWork = false;
     return {
@@ -543,7 +578,7 @@ async function unconfirmedScan(
       next: `In the conversation, ${estimateId ? COST_DECISION : UNPRICED_DECISION} Only after the user decided to start, call secstant_scan_start with scan_arguments.`,
     };
   }
-  session.unconfirmedKeys.add(key);
+  session.unconfirmedKeys.set(key, answer);
   const outcome = answer === "declined" ? "The user declined the scan." : unansweredText(session, answer);
   const question = answer !== "declined"
     ? "ask only whether to show the confirmation again"
@@ -558,7 +593,6 @@ async function unconfirmedScan(
       `Tell the user that the scan was not started and not charged, ${question}, and end your turn now.`,
       "Do not call secstant_scan_start again before they reply. If they then want the scan, call it with scan_arguments to show the dialog again.",
       ...(estimateId ? [`If they say they do not want the scan, call secstant_estimate_cancel with estimate_id ${estimateId}.`] : []),
-      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to start the charged scan, add dialog_not_shown: true.",
     ].join(" "),
   };
 }
@@ -573,9 +607,15 @@ async function unconfirmedAccept(
   call: { signal: AbortSignal; requestId: RequestId },
 ): Promise<{ reason: string; next: string } | null> {
   if (!showsDialogs(server, session)) return null;
-  if (dialogNotShown && session.unconfirmedKeys.has(scan.id)) {
-    session.dialogsWork = false;
-    return null;
+  const answered = session.unconfirmedKeys.get(scan.id);
+  if (dialogNotShown && answered) {
+    if (answered === "declined") {
+      throw new ToolError("confirmation_declined", "the user did not confirm this accept in the confirmation dialog, so dialog_not_shown cannot send it. No answer was sent.");
+    }
+    return {
+      reason: "The confirmation dialog for this accept already had an answer, so dialog_not_shown cannot send it. No answer was sent.",
+      next: "Tell the user that no answer was sent and that the scan is still paused. If they want to accept, call secstant_scan_requote with the same arguments and without dialog_not_shown to show the dialog again.",
+    };
   }
   const question = printable([
     `Accept the revised estimate of the paid scan of ${repositoriesText(scan) || shortId(scan.id)}?`,
@@ -588,13 +628,12 @@ async function unconfirmedAccept(
     session.dialogsWork = false;
     return { reason: "This client could not show the confirmation dialog. No answer was sent.", next: heldNext(scan, view, false) };
   }
-  session.unconfirmedKeys.add(scan.id);
+  session.unconfirmedKeys.set(scan.id, answer);
   return {
     reason: `${answer === "declined" ? "The user did not confirm the accept." : unansweredText(session, answer)} No answer was sent.`,
     next: [
       `Tell the user that no answer was sent and that the scan is still paused, ${answer === "declined" ? "ask whether to stop the scan or leave it paused" : "ask only whether to show the confirmation again"}, and end your turn now.`,
       "Do not call secstant_scan_requote again before they reply. Send decline only if they say to stop the scan. If they want to accept, call it again with the same arguments to show the dialog again.",
-      "Do not ask whether a dialog appeared. Only if the user says on their own that none appeared, and decided in the conversation to accept the revised estimate, add dialog_not_shown: true.",
     ].join(" "),
   };
 }
@@ -613,7 +652,8 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
     (args) =>
       session.run(async (context) => {
         const wanted = args.account?.trim();
-        if (wanted) await context.serviceAuth().useAccount(wanted);
+        const unchecked = wanted ? await context.serviceAuth().useAccount(wanted) : null;
+        if (unchecked) context.warn(unchecked);
         const service = await context.service();
         const [account, teams] = await Promise.all([service.account(), service.teams()]);
         const summary = accountSummary(serviceLabel(service.baseUrl), account, teams, context.serviceAuth(service.baseUrl).stored()?.user ?? null);
@@ -664,7 +704,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
       session.run(async (context) => {
         const service = await context.service();
         const id = await resolveEstimateId(service, args.estimate_id, extra.signal);
-        return estimateResult(await service.getEstimate(id, { signal: extra.signal }), showsDialogs(server, session));
+        return estimateResult(await service.getEstimate(id, { signal: extra.signal }), showsDialogs(server, session), recallEstimate(service.baseUrl, id)?.repository);
       }),
   );
 
@@ -699,7 +739,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         account_id: z.string().min(1).optional().describe("Account ID from scan_arguments. Keep it on retries so a change of account is detected."),
         estimate_id: z.string().optional().describe("Full ID or unique prefix of a completed estimate for the same repository, commit, base, scope and team"),
         idempotency_key: z.string().optional().describe("UUID for this scan. Keep it across retries. Omit it to receive one before submission"),
-        dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared and decided in the conversation to start the charged scan"),
+        dialog_not_shown: z.boolean().optional().describe("Only after a not_started result, when the user says that no dialog appeared. Starts nothing after a dialog for the same idempotency_key had an answer"),
       },
       annotations: { openWorldHint: true },
     },
@@ -867,7 +907,7 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
         scan_id: z.string().min(1).describe("Full scan ID or unique prefix from recent history"),
         answer: z.enum(["accept", "decline"]).describe("The user's decision"),
         revised_amount: z.number().optional().describe("With accept: requote.revised of the scan, in the unit of requote.unit, as shown to the user"),
-        dialog_not_shown: z.boolean().optional().describe("Only after a not_sent result, when the user says that no dialog appeared and decided in the conversation to accept the revised estimate"),
+        dialog_not_shown: z.boolean().optional().describe("Only after a not_sent result, when the user says that no dialog appeared. Sends nothing after a dialog for this scan had an answer"),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
@@ -953,18 +993,31 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
       }),
   );
 
-  server.registerTool(
+  const waitDescription = `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends, a scan is paused for a decision on its revised estimate (status awaiting_approval), or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.`;
+  const waitInput = (poc: boolean) => ({
+    wait_id: z.string().min(1).describe(`scan:<id> or estimate:<id>, with a full ID or a unique prefix from recent history${poc ? ", or poc:<id> with one or more full PoC job ids separated by commas" : ""}`),
+    timeout_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).optional().describe(`Wait limit in seconds (default ${DEFAULT_WAIT_SECONDS})`),
+  });
+  const waitTool = server.registerTool(
     "secstant_wait",
     {
       title: "Wait for scan or estimate",
-      description: `Block until the scan or estimate behind a wait_id (scan:<id> or estimate:<id>) ends, a scan is paused for a decision on its revised estimate (status awaiting_approval), or timeout_seconds (default ${DEFAULT_WAIT_SECONDS}) passes. On timeout after ID resolution it returns status running and the full wait_id to pass again. When retry_after_seconds is present, wait at least that long before resuming. If a prefix lookup times out, retry with the full ID or a longer timeout. The service is polled every 15 seconds. An estimate typically takes 60 seconds, or 1200 with deep_estimate or a base, and a scan at least 1800.`,
-      inputSchema: {
-        wait_id: z.string().min(1).describe("scan:<id> or estimate:<id>, with a full ID or a unique prefix from recent history"),
-        timeout_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).optional().describe(`Wait limit in seconds (default ${DEFAULT_WAIT_SECONDS})`),
-      },
+      description: waitDescription,
+      inputSchema: waitInput(false),
       annotations: { readOnlyHint: true },
     },
     (args, extra) =>
-      session.run(async (context) => waitForJob(await context.service(), parseJobWaitId(args.wait_id), args.timeout_seconds, extra.signal, (scanId) => showsDialogs(server, session, scanId))),
+      session.run(async (context) => {
+        const poc = parsePocWaitId(args.wait_id);
+        if (poc) {
+          const seconds = Math.min(args.timeout_seconds ?? DEFAULT_WAIT_SECONDS, MAX_WAIT_SECONDS);
+          return waitForPocJobs(await context.service(), poc, seconds, extra.signal, session.pocPollMs);
+        }
+        return waitForJob(await context.service(), parseJobWaitId(args.wait_id, session.pocGate.open), args.timeout_seconds, extra.signal, (scanId) => showsDialogs(server, session, scanId));
+      }),
   );
+  session.pocGate.onChange((open) => waitTool.update({ description: open ? waitDescription + POC_WAIT_TEXT : waitDescription, paramsSchema: waitInput(open) }));
+
+  registerPocTools(server, session);
+  registerPocIssueTools(server, session);
 }
