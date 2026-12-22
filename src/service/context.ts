@@ -3,7 +3,7 @@ import { HttpTransport, isSecureUrl, normalizeBaseUrl, type TransportOptions } f
 import { ServiceClient } from "./api";
 import { createInterface } from "node:readline/promises";
 import { AuthRegistry, PRODUCTION_SERVICE_URL, ServiceAuth, serviceLabel, workosApiUrl, type AccountChoice, type SignInConfig, type SignInOptions, type SignInPrompt } from "./auth";
-import { SignInError, lastOrganization, storedService, type StoredSignIn } from "./credentials";
+import { SignInError, lastOrganization, setKeychainNotice, storedService, type StoredSignIn } from "./credentials";
 
 interface NamedService {
   name: string;
@@ -158,6 +158,7 @@ export class ServiceContext extends BaseContext {
   constructor(input: CommandInput, options: ServiceContextOptions = {}) {
     super(input, options.channel);
     this.serviceOption = input.string("service");
+    setKeychainNotice((text) => this.info(text));
     this.auths =
       options.auths ??
       new AuthRegistry(process.stderr.isTTY ? this.terminalSignIn() : null, signInConfigFrom(input.string("client-id"), input.string("account")));

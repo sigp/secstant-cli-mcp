@@ -2,7 +2,7 @@
   "manifest_version": "0.3",
   "name": "secstant",
   "display_name": "Secstant",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Estimate and run Secstant scans and read their results.",
   "author": {
     "name": "Sigma Prime"

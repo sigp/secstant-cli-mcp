@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { registerErrorMapper } from "../kernel/errors";
@@ -52,14 +52,22 @@ interface CredentialsFile {
 type TokenKind = "access-token" | "refresh-token";
 
 const KEYCHAIN_SERVICE = "secstant";
-const KEYCHAIN_TIMEOUT_MS = 5_000;
+export const keychainTiming = {
+  quickMs: 5_000,
+  promptMs: 180_000,
+  noticeMs: 2_000,
+  prompts: process.platform === "darwin",
+};
+const KEYCHAIN_NOTICE = "Waiting for the macOS keychain. Enter your login password and choose Always Allow.";
+let keychainNotice: (text: string) => void = (text) => process.stderr.write(`${text}\n`);
+let keychainNoticeShown = false;
 const PROBE_NAME = "availability-check";
 
 let availability: Promise<boolean> | null = null;
 
 const LOCK_STALE_MS = 60_000;
 const LOCK_RETRY_MS = 100;
-const LOCK_WAIT_LIMIT_MS = 150_000;
+const LOCK_WAIT_LIMIT_MS = 600_000;
 const FILE_RETRY_MS = 50;
 const FILE_ATTEMPTS = 10;
 
@@ -90,12 +98,37 @@ function secretsApi(): SecretsApi | null {
     : null;
 }
 
-function bounded<T>(work: Promise<T>): Promise<T> {
+export function setKeychainNotice(notice: (text: string) => void): void {
+  keychainNotice = notice;
+}
+
+function quick<T>(work: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("the OS keychain did not answer in time")), KEYCHAIN_TIMEOUT_MS);
+    timer = setTimeout(() => reject(new Error("the OS keychain did not answer in time")), keychainTiming.quickMs);
   });
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+function answerable<T>(work: Promise<T>): Promise<T> {
+  if (!keychainTiming.prompts) return quick(work);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const notice = setTimeout(() => {
+    if (keychainNoticeShown) return;
+    keychainNoticeShown = true;
+    keychainNotice(KEYCHAIN_NOTICE);
+  }, keychainTiming.noticeMs);
+  const expired = new Promise<never>((_, reject) => {
+    const minutes = Math.round(keychainTiming.promptMs / 60_000);
+    timer = setTimeout(
+      () => reject(new Error(`the macOS keychain prompt for secstant was not answered within ${minutes} minutes, run the command again and enter your login password at the prompt`)),
+      keychainTiming.promptMs,
+    );
+  });
+  return Promise.race([work, expired]).finally(() => {
+    clearTimeout(notice);
+    clearTimeout(timer);
+  });
 }
 
 function required(): SecretsApi {
@@ -108,7 +141,7 @@ async function probe(): Promise<boolean> {
   const secrets = secretsApi();
   if (!secrets) return false;
   try {
-    await bounded(secrets.get({ service: KEYCHAIN_SERVICE, name: PROBE_NAME }));
+    await quick(secrets.get({ service: KEYCHAIN_SERVICE, name: PROBE_NAME }));
     return true;
   } catch {
     return false;
@@ -125,15 +158,15 @@ function disableKeychain(): void {
 }
 
 async function keychainGet(name: string): Promise<string | null> {
-  return bounded(required().get({ service: KEYCHAIN_SERVICE, name }));
+  return answerable(required().get({ service: KEYCHAIN_SERVICE, name }));
 }
 
 async function keychainSet(name: string, value: string): Promise<void> {
-  await bounded(required().set({ service: KEYCHAIN_SERVICE, name, value, persist: "local" }));
+  await answerable(required().set({ service: KEYCHAIN_SERVICE, name, value, persist: "local" }));
 }
 
 async function keychainDelete(name: string): Promise<void> {
-  await bounded(required().delete({ service: KEYCHAIN_SERVICE, name }));
+  await answerable(required().delete({ service: KEYCHAIN_SERVICE, name }));
 }
 
 function defaultConfigDir(): string {
@@ -427,9 +460,20 @@ export async function withCredentialsLock<T>(work: () => Promise<T>): Promise<T>
     if (lockAge(lock) > LOCK_STALE_MS) removeQuietly(lock);
     await delay(LOCK_RETRY_MS);
   }
+  const heartbeat = setInterval(() => {
+    if (!holdsLock(lock, owner)) return;
+    try {
+      const now = new Date();
+      utimesSync(lock, now, now);
+    } catch {
+      return;
+    }
+  }, LOCK_STALE_MS / 4);
+  heartbeat.unref?.();
   try {
     return await work();
   } finally {
+    clearInterval(heartbeat);
     if (holdsLock(lock, owner)) removeQuietly(lock);
   }
 }
