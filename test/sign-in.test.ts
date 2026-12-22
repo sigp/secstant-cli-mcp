@@ -283,6 +283,7 @@ describe("sign-in", () => {
       await writeCredentials(SERVICE, stored(first, "refresh-1"), true, { staff: false, poc: true });
       const { auth } = client(state, terminal([]));
       let step = 1;
+      const warnings: (string | null)[] = [];
       const move = async (name: string, organizationId: string) => {
         step += 1;
         state.refreshReply = refreshInto(state, {
@@ -290,7 +291,7 @@ describe("sign-in", () => {
           [organizationId]: grant(state, token(`${name}-${step}`), `refresh-${step}`, organizationId),
         });
         const before = state.meReads;
-        if (switching === "useAccount") await auth.useAccount(name);
+        if (switching === "useAccount") warnings.push(await auth.useAccount(name));
         else {
           state.devicePolls.push(grant(state, token(`device-${step}`), `refresh-device-${step}`, acme));
           await auth.signIn(terminal([]), name);
@@ -307,6 +308,11 @@ describe("sign-in", () => {
       await move("Beta", beta);
       expect(readSignIn(SERVICE)?.poc).toBeUndefined();
       expect(pocAccess(readSignIn(SERVICE))).toBe(false);
+      if (switching === "useAccount") {
+        expect(warnings.slice(0, 2)).toEqual([null, null]);
+        expect(warnings[2]).toContain("could not check the PoC access of this sign-in");
+        expect(warnings[2]).toContain("HTTP 503 portal_unavailable");
+      }
     });
   }
 

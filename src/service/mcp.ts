@@ -652,7 +652,8 @@ export function registerServiceTools(server: McpServer, session: ServiceSession)
     (args) =>
       session.run(async (context) => {
         const wanted = args.account?.trim();
-        if (wanted) await context.serviceAuth().useAccount(wanted);
+        const unchecked = wanted ? await context.serviceAuth().useAccount(wanted) : null;
+        if (unchecked) context.warn(unchecked);
         const service = await context.service();
         const [account, teams] = await Promise.all([service.account(), service.teams()]);
         const summary = accountSummary(serviceLabel(service.baseUrl), account, teams, context.serviceAuth(service.baseUrl).stored()?.user ?? null);

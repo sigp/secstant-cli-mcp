@@ -95,7 +95,7 @@ describe("review token resolution", () => {
       return calls === 1 ? { kind: "timeout" } : token("gh_after");
     });
     expect(await resolveReviewToken()).toBeUndefined();
-    expect(reviewTokenMissingMessage("sigp/review")).toContain("gh did not answer within 5 seconds and Secstant tries gh again after 30 seconds");
+    expect(reviewTokenMissingMessage("example/review")).toContain("gh did not answer within 5 seconds and Secstant tries gh again after 30 seconds");
     now += 29_000;
     expect(await resolveReviewToken()).toBeUndefined();
     expect(calls).toBe(1);
@@ -199,10 +199,10 @@ describe("the gh process runner", () => {
     expect(await ghRunnerWith(fake({}))()).toEqual({ kind: "missing" });
     setGhRunner(async () => ({ kind: "missing" }));
     await resolveReviewToken();
-    expect(reviewTokenMissingMessage("sigp/review")).toContain("install the GitHub CLI and run gh auth login");
+    expect(reviewTokenMissingMessage("example/review")).toContain("install the GitHub CLI and run gh auth login");
     setGhRunner(async () => ({ kind: "not_logged_in" }));
     await resolveReviewToken();
-    expect(reviewTokenMissingMessage("sigp/review")).not.toContain("install the GitHub CLI");
+    expect(reviewTokenMissingMessage("example/review")).not.toContain("install the GitHub CLI");
   });
 });
 
@@ -270,11 +270,11 @@ describe("token links", () => {
   });
 
   test("the review link asks for issues write on the review owner with a generic description", () => {
-    const url = new URL(reviewTokenLink("sigp/secstant-silver"));
-    expect(url.searchParams.get("target_name")).toBe("sigp");
+    const url = new URL(reviewTokenLink("example-org/review"));
+    expect(url.searchParams.get("target_name")).toBe("example-org");
     expect(url.searchParams.get("issues")).toBe("write");
     expect(url.searchParams.get("contents")).toBeNull();
-    expect(url.searchParams.get("name")).toContain("sigp");
+    expect(url.searchParams.get("name")).toContain("example-org");
     expect(url.searchParams.get("description")).toContain("for Secstant scans and PoC jobs");
   });
 
@@ -297,7 +297,7 @@ describe("token links", () => {
     expect(refusedMessage("gh")).not.toContain("restart");
     setSurface("mcp");
     expect(refusedMessage("gh")).toContain("needs a restart of the MCP server, and a new gh login does not");
-    expect(reviewTokenMissingMessage("sigp/review")).toContain("needs a restart of the MCP server");
+    expect(reviewTokenMissingMessage("example/review")).toContain("needs a restart of the MCP server");
   });
 });
 

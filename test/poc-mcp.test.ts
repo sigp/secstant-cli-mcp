@@ -299,22 +299,38 @@ describe("poc tool registration", () => {
 
   function signingIn() {
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    const access = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: "session_1", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
-    const state: { staff: boolean; poc?: boolean; meReads: number } = { staff: true, meReads: 0 };
+    const organizationOf = new Map<string, string>();
+    const tokenFor = (organizationId: string) => {
+      const access = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: `session_${organizationOf.size + 1}`, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+      organizationOf.set(access, organizationId);
+      return access;
+    };
+    const state: { staff: boolean; poc?: boolean; meReads: number; accounts: { id: string; name: string; workosOrganisationId: string }[] | null; meFailsFor: Set<string> } = {
+      staff: true,
+      meReads: 0,
+      accounts: null,
+      meFailsFor: new Set(),
+    };
     const fetchStub = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
       if (url.origin === WORKOS) {
         if (url.pathname === "/user_management/authorize/device") {
           return Response.json({ device_code: "device", user_code: "ABCD-EFGH", verification_uri: "https://auth.example.com/device", verification_uri_complete: "https://auth.example.com/device?user_code=ABCD-EFGH", expires_in: 300, interval: 0.01 });
         }
-        return Response.json({ access_token: access, refresh_token: "refresh-1", organization_id: "org_1", user: { id: "user_1", email: "person@example.com", first_name: "P", last_name: "R" } });
+        const organizationId = new URLSearchParams(String(init?.body ?? "")).get("organization_id") ?? "org_1";
+        return Response.json({ access_token: tokenFor(organizationId), refresh_token: `refresh-${organizationId}`, organization_id: organizationId, user: { id: "user_1", email: "person@example.com", first_name: "P", last_name: "R" } });
       }
       if (url.origin !== SERVICE) throw new Error(`Unexpected request: ${url.href}`);
-      if (new Headers(init?.headers).get("Authorization") !== `Bearer ${access}`) return Response.json({ error: { code: "missing_authorization", message: "no" } }, { status: 401 });
-      if (url.pathname === "/portal/v1/accounts") return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
+      const organizationId = organizationOf.get(new Headers(init?.headers).get("Authorization")?.replace(/^Bearer /, "") ?? "");
+      if (!organizationId) return Response.json({ error: { code: "missing_authorization", message: "no" } }, { status: 401 });
+      if (url.pathname === "/portal/v1/accounts") {
+        return state.accounts ? Response.json({ accounts: state.accounts }) : Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
+      }
       if (url.pathname === "/portal/v1/company") return Response.json({ user: {}, company: { id: "account-a", name: "Acme" } });
+      if (url.pathname === "/portal/v1/company/units") return Response.json({ units: [] });
       if (url.pathname === "/portal/v1/me") {
         state.meReads += 1;
+        if (state.meFailsFor.has(organizationId)) return Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 });
         return Response.json({ workosUserId: "user_1", staff: state.staff, ...(state.poc === undefined ? {} : { poc: state.poc }) });
       }
       if (url.pathname === "/portal/v1/company/scans") return Response.json({ scans: [], limit: 20, offset: 0 });
@@ -397,7 +413,27 @@ describe("poc tool registration", () => {
     }
   });
 
-  async function stdio(staffCached: boolean, staffNow: boolean) {
+  test("an account switch whose PoC access cannot be checked warns in the result and hides the tools from a member", async () => {
+    const member = signingIn();
+    member.state.staff = false;
+    member.state.poc = true;
+    const mcp = await connect({ staff: null, service: member.service });
+    spyOn(mcp.session.context(), "serviceAuth").mockReturnValue(member.auth);
+    await mcp.call("secstant_scan_list", {});
+    expect(await mcp.tools()).toContain("secstant_poc_start");
+    member.state.accounts = [
+      { id: "account-a", name: "Acme", workosOrganisationId: "org_1" },
+      { id: "account-b", name: "Beta", workosOrganisationId: "org_2" },
+    ];
+    member.state.meFailsFor.add("org_2");
+    const switched = await mcp.call("secstant_account", { account: "Beta" });
+    expect(switched.isError).toBe(false);
+    expect(switched.body.warnings).toEqual([expect.stringContaining("could not check the PoC access of this sign-in")]);
+    expect(JSON.stringify(switched.body.warnings)).toContain("portal_unavailable");
+    expect((await mcp.tools()).filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
+  });
+
+  async function stdio(staffCached: boolean, staffNow: boolean, pocCached?: boolean, pocNow?: boolean) {
     const home = mkdtempSync(join(tmpdir(), "secstant-poc-stdio-"));
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const token = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: "session_1", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
@@ -405,13 +441,13 @@ describe("poc tool registration", () => {
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
-        if (new URL(request.url).pathname === "/portal/v1/me") return Response.json({ workosUserId: "user_1", staff: staffNow });
+        if (new URL(request.url).pathname === "/portal/v1/me") return Response.json({ workosUserId: "user_1", staff: staffNow, ...(pocNow === undefined ? {} : { poc: pocNow }) });
         return new Response(null, { status: 404 });
       },
     });
     const url = service.url.origin;
     mkdirSync(join(home, "secstant"));
-    const entry = { clientId: "client_1", apiUrl: "https://api.workos.invalid", organizationId: null, user: { id: "user_1" }, tokens: "file", accessToken: token, refreshToken: "r", staff: staffCached };
+    const entry = { clientId: "client_1", apiUrl: "https://api.workos.invalid", organizationId: null, user: { id: "user_1" }, tokens: "file", accessToken: token, refreshToken: "r", staff: staffCached, ...(pocCached === undefined ? {} : { poc: pocCached }) };
     writeFileSync(join(home, "secstant", "credentials.json"), JSON.stringify({ version: 2, service: url, servers: { [url]: entry } }));
     const client = new Client({ name: "poc-stdio-test", version: "1" });
     let changed = 0;
@@ -427,7 +463,7 @@ describe("poc tool registration", () => {
         stderr: "pipe",
       }),
     );
-    for (let waited = 0; staffCached !== staffNow && changed === 0 && waited < 5000; waited += 50) await Bun.sleep(50);
+    for (let waited = 0; (pocCached ?? staffCached) !== (pocNow ?? staffNow) && changed === 0 && waited < 5000; waited += 50) await Bun.sleep(50);
     const instructions = client.getInstructions() ?? "";
     const tools = (await client.listTools()).tools;
     await client.close();
@@ -443,6 +479,15 @@ describe("poc tool registration", () => {
     const customer = await stdio(false, false);
     expect(customer.instructions.toLowerCase()).not.toContain("poc");
     expect(JSON.stringify(customer.tools).toLowerCase()).not.toContain("poc");
+  });
+
+  test("secstant mcp reads poc at start, keeps the tools for a member and removes them when poc turned false", async () => {
+    const member = await stdio(false, false, undefined, true);
+    expect(member.changed).toBeGreaterThan(0);
+    expect(member.tools.map((tool) => tool.name)).toContain("secstant_poc_start");
+    const removed = await stdio(false, false, true, false);
+    expect(removed.changed).toBeGreaterThan(0);
+    expect(removed.tools.map((tool) => tool.name).filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
   });
 
   test("secstant mcp reads the staff flag at start and adds the tools when it turned true", async () => {

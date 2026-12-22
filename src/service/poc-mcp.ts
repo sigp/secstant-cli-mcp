@@ -713,7 +713,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
         description:
           "Needs a sign-in with PoC access. Starts the PoC jobs of a triaged batch, one job per codebase. Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no code reference in its codebase, and returns the problems. " +
           "First asks, through `next`, which issues with an existing PoC to regenerate: pass the keys the user chose in regenerate, [] for none. Then returns the full list of PoCs with list_sha256. Calling it with list_sha256 asks the user to confirm the list in a dialog and submits only when they accept. A client without dialogs gets the command the user runs in a terminal to start the jobs, and nothing is submitted. " +
-          "PoC jobs are internal and take no credit. Returns wait_id poc:<id> for secstant_wait.",
+          "PoC jobs take no credit from the account. Returns wait_id poc:<id> for secstant_wait.",
         inputSchema: {
           triage_path: z.string().min(1).describe("triage_path from secstant_poc_context"),
           min_severity: z.enum(SEVERITIES as [Severity, ...Severity[]]).optional().describe("Lowest severity to start (default: the batch's min_severity)"),

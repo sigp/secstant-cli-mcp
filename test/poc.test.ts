@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { HttpTransport } from "../src/kernel/http";
 import { errorText } from "../src/kernel/errors";
 import { ServiceClient, type PocJobRequest } from "../src/service/api";
-import { pocAccess, readSignIn, writeCredentials } from "../src/service/credentials";
+import { pocAccess, readSignIn, writeAccessFlags, writeCredentials } from "../src/service/credentials";
 import { MAJORITY_QUESTION, disagreeingFindings, majorityFindings, pinCommits, gather, includeCovered, planJobs, resolveDisagreement, seedFindings, submitJobs, triageProblems, writeContext, type PocDeps } from "../src/service/poc";
 import { githubRepositoryOf } from "../src/service/review-repo";
 import { issueReferences, mapIssue, parseIssueBody, scanCandidate } from "../src/service/poc-sources";
@@ -768,6 +768,18 @@ describe("poc access flag", () => {
     expect(pocAccess(readSignIn(SERVICE_URL))).toBe(false);
   });
 
+  test("a /me result read for one organisation is refused once the sign-in moved to another", async () => {
+    mkdirSync(join(configHome, "secstant"), { recursive: true });
+    const user = { id: "user_1", email: null, name: null };
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_a", user }, true, { staff: false });
+    const readFor = readSignIn(SERVICE_URL)!;
+    await writeCredentials(SERVICE_URL, { ...credentials, organizationId: "org_b", user }, true, { staff: false, poc: false });
+    expect(await writeAccessFlags(SERVICE_URL, readFor, { staff: false, poc: true })).toBe(false);
+    expect(readSignIn(SERVICE_URL)).toMatchObject({ organizationId: "org_b", poc: false });
+    expect(await writeAccessFlags(SERVICE_URL, readSignIn(SERVICE_URL)!, { staff: false, poc: true })).toBe(true);
+    expect(readSignIn(SERVICE_URL)?.poc).toBe(true);
+  });
+
   async function help(staff: boolean | null, args: string[] = ["--help"], poc?: boolean): Promise<{ out: string; code: number }> {
     const home = mkdtempSync(join(tmpdir(), "secstant-help-"));
     mkdirSync(join(home, "secstant"));
@@ -803,6 +815,97 @@ describe("poc access flag", () => {
     const list = await help(false, ["poc", "list", "--help"], true);
     expect(list.out).toContain("Every job this sign-in can read");
     expect(list.out.toLowerCase()).not.toContain("staff");
+  });
+
+  async function login(args: string[], me: (organizationId: string) => Response): Promise<{ out: string; code: number; help: string; meReads: string[] }> {
+    const home = mkdtempSync(join(tmpdir(), "secstant-login-"));
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const organizationOf = new Map<string, string>();
+    const meReads: string[] = [];
+    let issued = 0;
+    const tokens = (organizationId: string) => {
+      const access = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: `session_${++issued}`, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+      organizationOf.set(access, organizationId);
+      return Response.json({ access_token: access, refresh_token: `refresh_${issued}`, organization_id: organizationId, user: { id: "user_1", email: "person@example.com", first_name: "P", last_name: "R" } });
+    };
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/user_management/authorize/device") {
+          return Response.json({ device_code: "device", user_code: "ABCD-EFGH", verification_uri: `${url.origin}/device`, verification_uri_complete: `${url.origin}/device?user_code=ABCD-EFGH`, expires_in: 300, interval: 0.01 });
+        }
+        if (url.pathname === "/user_management/authenticate") {
+          const form = new URLSearchParams(await request.text());
+          return tokens(form.get("grant_type") === "refresh_token" ? (form.get("organization_id") ?? "org_a") : "org_a");
+        }
+        const organizationId = organizationOf.get(request.headers.get("Authorization")?.replace(/^Bearer /, "") ?? "");
+        if (!organizationId) return Response.json({ error: { code: "expired", message: "no" } }, { status: 401 });
+        if (url.pathname === "/portal/v1/accounts") {
+          const accounts = [{ id: "account-a", name: "Acme", workosOrganisationId: "org_a" }, { id: "account-b", name: "Beta", workosOrganisationId: "org_b" }];
+          return Response.json({ accounts: args.includes("--account") ? accounts : accounts.slice(0, 1) });
+        }
+        if (url.pathname === "/portal/v1/company") {
+          const beta = organizationId === "org_b";
+          return Response.json({
+            user: {},
+            company: { id: beta ? "account-b" : "account-a", workosOrganisationId: organizationId, name: beta ? "Beta" : "Acme", portalUrl: "", billingUrl: "", accountRole: "member", permissions: [], scanEstimateCostLimitUsd: null, credits: null },
+          });
+        }
+        if (url.pathname === "/portal/v1/company/units") return Response.json({ units: [] });
+        if (url.pathname === "/portal/v1/me") {
+          meReads.push(organizationId);
+          return me(organizationId);
+        }
+        return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
+      },
+    });
+    const env = {
+      PATH: process.env.PATH ?? "",
+      XDG_CONFIG_HOME: home,
+      SECSTANT_CREDENTIALS_STORE: "file",
+      SECSTANT_GH_LOGIN: "off",
+      SECSTANT_SERVICE: server.url.origin,
+      SECSTANT_WORKOS_API_URL: server.url.origin,
+      SECSTANT_WORKOS_CLIENT_ID: "client_1",
+    };
+    const run = async (argv: string[]) => {
+      const child = Bun.spawn([process.execPath, "--no-env-file", "src/index.ts", ...argv], { cwd: join(import.meta.dir, ".."), env, stdout: "pipe", stderr: "pipe" });
+      const out = (await new Response(child.stdout).text()) + (await new Response(child.stderr).text());
+      return { out, code: await child.exited };
+    };
+    try {
+      const signedIn = await run(["login", "--no-browser", ...args]);
+      const help = await run(["--help"]);
+      return { ...signedIn, help: help.out, meReads };
+    } finally {
+      await server.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  for (const args of [[], ["--account", "Beta"]]) {
+    test(`secstant login ${args.join(" ")} stores poc from /me and shows the poc commands to a member`.replace("  ", " "), async () => {
+      const member = await login(args, () => Response.json({ workosUserId: "user_1", staff: false, poc: true }));
+      expect(member.code).toBe(0);
+      expect(member.meReads.length).toBeGreaterThan(0);
+      expect(member.help).toContain("secstant poc start");
+      const customer = await login(args, () => Response.json({ workosUserId: "user_1", staff: false, poc: false }));
+      expect(customer.code).toBe(0);
+      expect(customer.help).not.toContain("poc");
+    });
+  }
+
+  test("secstant login --account warns when the PoC access of the new account cannot be checked", async () => {
+    const result = await login(["--account", "Beta"], (organizationId) =>
+      organizationId === "org_b" ? Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 }) : Response.json({ workosUserId: "user_1", staff: false, poc: true }),
+    );
+    expect(result.code).toBe(0);
+    expect(result.meReads.every((organizationId) => organizationId === "org_b")).toBe(true);
+    expect(result.out).toContain("could not check the PoC access of this sign-in");
+    expect(result.out).toContain("PoC access could not be checked");
+    expect(result.help).not.toContain("poc");
   });
 
   test("a non-staff user sees poc as an unknown command, and a typed command still has its help", async () => {

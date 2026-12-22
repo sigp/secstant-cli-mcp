@@ -472,7 +472,7 @@ export class ServiceAuth implements RequestAuth {
     throw signInPending(prompt);
   }
 
-  async useAccount(account: string): Promise<void> {
+  async useAccount(account: string): Promise<string | null> {
     await this.authorization();
     const switched = await withCredentialsLock(async () => {
       const stored = await this.credentials();
@@ -487,11 +487,13 @@ export class ServiceAuth implements RequestAuth {
     });
     if (!switched) {
       await this.signIn(this.interactive(), account);
-      return;
+      return null;
     }
-    if (!switched.moved) return;
-    const flags = await this.accessFlags(switched.moved);
-    if (flags) await writeAccessFlags(this.baseUrl, switched.moved, flags);
+    if (!switched.moved) return null;
+    const read = await this.readAccessFlags(switched.moved);
+    if (typeof read === "string") return `could not check the PoC access of this sign-in (${read}), the PoC tools keep their stored visibility`;
+    await writeAccessFlags(this.baseUrl, switched.moved, read);
+    return null;
   }
 
   async signOut(): Promise<SignOutResult> {
@@ -683,18 +685,25 @@ export class ServiceAuth implements RequestAuth {
 
   // Display only: a failed read keeps staff for the same user and poc for the same user and organisation.
   private async accessFlags(credentials: StoredCredentials): Promise<AccessFlags | undefined> {
+    const read = await this.readAccessFlags(credentials);
+    return typeof read === "string" ? undefined : read;
+  }
+
+  private async readAccessFlags(credentials: StoredCredentials): Promise<AccessFlags | string> {
+    const url = `${this.baseUrl}${ME_PATH}`;
     try {
-      const response = await this.deps.fetch(`${this.baseUrl}${ME_PATH}`, {
+      const response = await this.deps.fetch(url, {
         headers: { Accept: "application/json", Authorization: `${BEARER_PREFIX}${credentials.accessToken}` },
         signal: AbortSignal.timeout(ACCOUNT_TIMEOUT_MS),
       });
+      const body = (await response.json().catch(() => null)) as { error?: { code?: unknown } } | null;
       if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        return undefined;
+        const code = typeof body?.error?.code === "string" ? ` ${body.error.code}` : "";
+        return `${serviceLabel(this.baseUrl, url)} answered HTTP ${response.status}${code}`;
       }
-      return accessFlagsOf(await response.json());
-    } catch {
-      return undefined;
+      return accessFlagsOf(body) ?? `${serviceLabel(this.baseUrl, url)} did not report PoC access`;
+    } catch (error) {
+      return `cannot reach ${serviceLabel(this.baseUrl, url)}: ${errorMessageOf(error)}`;
     }
   }
 }
