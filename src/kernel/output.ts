@@ -551,6 +551,19 @@ function launchers(url: string): Launcher[] {
   return [["xdg-open", [url]]];
 }
 
+// Bun runs the callback of an empty write before earlier output is flushed, so the streams are ended.
+export async function flushOutput(): Promise<void> {
+  await Promise.all(
+    [process.stdout, process.stderr].map(
+      (stream) =>
+        new Promise<void>((resolve) => {
+          stream.on("error", () => resolve());
+          stream.end(() => resolve());
+        }),
+    ),
+  );
+}
+
 export function openBrowser(url: string): boolean {
   if (process.env.SECSTANT_NO_BROWSER) return false;
   const launcher = launchers(url).find(([command]) => Bun.which(command) !== null);

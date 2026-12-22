@@ -13,7 +13,7 @@ import { checkedToken, setSurface } from "./github-token";
 import { accountSummary, costText, newIdempotencyKey, withFailureAction, type Estimate, type Scan, type ServiceClient } from "./api";
 import { AuthRegistry, serviceLabel } from "./auth";
 import { ServiceContext, scanUrl, signInConfigFrom, signInLines } from "./context";
-import { SignInError, accessFlagsOf, readSignIn, writeAccessFlags } from "./credentials";
+import { SignInError, accessFlagsOf, readSignIn, withOwnKeychainNotice, writeAccessFlags } from "./credentials";
 import { registerPocIssueTools } from "./poc-issues-mcp";
 import { POC_POLL_MS, POC_WAIT_TEXT, PocGate, cachedPocAccess, parsePocWaitId, registerPocTools, waitForPocJobs } from "./poc-mcp";
 import { completedScan, findingByNumber, findingFiles, findingsFileText, numberedFindings, repositoriesText, selectFindings, severityCounts, type NumberedFinding } from "./findings";
@@ -169,7 +169,7 @@ export class ServiceSession extends McpSessionBase<ServiceToolContext> {
   // A tool call can complete a sign-in or switch the signed-in user, which rewrites the cached PoC access.
   override async run(work: (context: ServiceToolContext) => Promise<unknown>): Promise<CallToolResult> {
     try {
-      return await super.run(work);
+      return await withOwnKeychainNotice(() => super.run(work));
     } finally {
       this.pocGate.sync(cachedPocAccess(this.input));
     }

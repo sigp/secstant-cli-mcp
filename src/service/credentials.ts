@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { registerErrorMapper } from "../kernel/errors";
@@ -52,14 +53,39 @@ interface CredentialsFile {
 type TokenKind = "access-token" | "refresh-token";
 
 const KEYCHAIN_SERVICE = "secstant";
-const KEYCHAIN_TIMEOUT_MS = 5_000;
+export const keychainTiming = {
+  promptMs: 90_000,
+  noticeMs: 2_000,
+  platform: process.platform as string,
+};
+// The longest holder is a token refresh that retries its save. It makes 1 probe, 2 reads, 3 rounds of 2 writes and 2 deletes.
+export const LOCK_HOLDER_KEYCHAIN_CALLS = 11;
+const LOCK_HOLDER_REQUESTS_MS = 30_000;
+const LOCK_WAIT_MARGIN_MS = 60_000;
+export const lockTiming = {
+  staleMs: 60_000,
+  heartbeatMs: 15_000,
+  waitMs: LOCK_HOLDER_KEYCHAIN_CALLS * keychainTiming.promptMs + LOCK_HOLDER_REQUESTS_MS + LOCK_WAIT_MARGIN_MS,
+};
+const FILE_STORE_HINT = "set SECSTANT_CREDENTIALS_STORE=file and then run: secstant login";
 const PROBE_NAME = "availability-check";
 
-let availability: Promise<boolean> | null = null;
+const KEYCHAIN_BUSY =
+  "an earlier request to the OS keychain is still waiting, answer the open prompt and try again, or in an MCP server, restart the server";
+const LOCK_NOTICE = "Waiting for another secstant command to finish.";
 
-const LOCK_STALE_MS = 60_000;
+const shownNotices = new AsyncLocalStorage<Set<string>>();
+const processNotices = new Set<string>();
+let keychainNotice: (text: string) => void = (text) => process.stderr.write(`${text}\n`);
+
+let availability: Promise<boolean> | null = null;
+let unavailableReason: string | null = null;
+
+let unanswered: Promise<unknown> | null = null;
+let lastTurn: Promise<unknown> = Promise.resolve();
+const sharedReads = new Map<string, Promise<string | null>>();
+
 const LOCK_RETRY_MS = 100;
-const LOCK_WAIT_LIMIT_MS = 150_000;
 const FILE_RETRY_MS = 50;
 const FILE_ATTEMPTS = 10;
 
@@ -71,6 +97,10 @@ export class SignInError extends Error {
     super(message);
     this.code = code;
   }
+}
+
+class KeychainUnanswered extends Error {
+  override name = "KeychainUnanswered";
 }
 
 registerErrorMapper((error) => (error instanceof SignInError ? { status: null, code: error.code, message: error.message } : null));
@@ -90,12 +120,64 @@ function secretsApi(): SecretsApi | null {
     : null;
 }
 
-function bounded<T>(work: Promise<T>): Promise<T> {
+export function setKeychainNotice(notice: (text: string) => void): void {
+  keychainNotice = notice;
+}
+
+export function withOwnKeychainNotice<T>(work: () => Promise<T>): Promise<T> {
+  return shownNotices.run(new Set(), work);
+}
+
+function keychainNoticeText(): string {
+  if (keychainTiming.platform === "darwin") {
+    return "Waiting for the macOS keychain. If a keychain prompt is open, enter your login password and choose Always Allow.";
+  }
+  if (keychainTiming.platform === "win32") return "Waiting for the Windows credential store. If a Windows prompt is open, answer it.";
+  return `Waiting for the system keyring. If a keyring prompt is open, unlock the keyring. On a machine with no desktop session, ${FILE_STORE_HINT}`;
+}
+
+function keychainExpiry(): string {
+  const within = `within ${Math.round(keychainTiming.promptMs / 1000)} seconds`;
+  if (keychainTiming.platform === "darwin") {
+    return `the macOS keychain did not answer ${within}, try again, and if a keychain prompt is open, enter your login password and choose Always Allow`;
+  }
+  if (keychainTiming.platform === "win32") {
+    return `the Windows credential store did not answer ${within}, try again, and if a Windows prompt is open, answer it`;
+  }
+  return `the system keyring did not answer ${within}, try again, and if a keyring prompt is open, unlock the keyring, or on a machine with no desktop session, ${FILE_STORE_HINT}`;
+}
+
+function noticed<T>(answer: Promise<T>, text = keychainNoticeText()): Promise<T> {
+  const shown = shownNotices.getStore() ?? processNotices;
+  const timer = setTimeout(() => {
+    if (shown.has(text)) return;
+    shown.add(text);
+    keychainNotice(text);
+  }, keychainTiming.noticeMs);
+  return answer.finally(() => clearTimeout(timer));
+}
+
+async function bounded<T>(start: () => Promise<T>): Promise<T> {
+  if (unanswered) throw new KeychainUnanswered(KEYCHAIN_BUSY);
+  const work = start();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("the OS keychain did not answer in time")), KEYCHAIN_TIMEOUT_MS);
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      unanswered = work;
+      const settled = () => {
+        unanswered = null;
+      };
+      work.then(settled, settled);
+      reject(new KeychainUnanswered(keychainExpiry()));
+    }, keychainTiming.promptMs);
   });
-  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+  return Promise.race([work, expiry]).finally(() => clearTimeout(timer));
+}
+
+function inTurn<T>(start: () => Promise<T>): Promise<T> {
+  const turn = lastTurn.then(() => bounded(start));
+  lastTurn = turn.catch(() => undefined);
+  return turn;
 }
 
 function required(): SecretsApi {
@@ -104,36 +186,52 @@ function required(): SecretsApi {
   return secrets;
 }
 
+function keychainGet(name: string): Promise<string | null> {
+  let read = sharedReads.get(name);
+  if (!read) {
+    const started = inTurn(async () => required().get({ service: KEYCHAIN_SERVICE, name }));
+    const settled = () => {
+      if (sharedReads.get(name) === started) sharedReads.delete(name);
+    };
+    started.then(settled, settled);
+    sharedReads.set(name, started);
+    read = started;
+  }
+  return noticed(read);
+}
+
+async function keychainSet(name: string, value: string): Promise<void> {
+  sharedReads.delete(name);
+  await noticed(inTurn(async () => required().set({ service: KEYCHAIN_SERVICE, name, value, persist: "local" })));
+}
+
+async function keychainDelete(name: string): Promise<void> {
+  sharedReads.delete(name);
+  await noticed(inTurn(async () => required().delete({ service: KEYCHAIN_SERVICE, name })));
+}
+
 async function probe(): Promise<boolean> {
-  const secrets = secretsApi();
-  if (!secrets) return false;
+  if (!secretsApi()) return false;
   try {
-    await bounded(secrets.get({ service: KEYCHAIN_SERVICE, name: PROBE_NAME }));
+    await keychainGet(PROBE_NAME);
     return true;
-  } catch {
+  } catch (error) {
+    if (error instanceof KeychainUnanswered) throw error;
+    unavailableReason = errorMessageOf(error);
     return false;
   }
 }
 
 function keychainUsable(): Promise<boolean> {
-  availability ??= probe();
-  return availability;
+  availability ??= probe().catch((error) => {
+    availability = null;
+    throw error;
+  });
+  return noticed(availability);
 }
 
 function disableKeychain(): void {
   availability = Promise.resolve(false);
-}
-
-async function keychainGet(name: string): Promise<string | null> {
-  return bounded(required().get({ service: KEYCHAIN_SERVICE, name }));
-}
-
-async function keychainSet(name: string, value: string): Promise<void> {
-  await bounded(required().set({ service: KEYCHAIN_SERVICE, name, value, persist: "local" }));
-}
-
-async function keychainDelete(name: string): Promise<void> {
-  await bounded(required().delete({ service: KEYCHAIN_SERVICE, name }));
 }
 
 function defaultConfigDir(): string {
@@ -252,13 +350,13 @@ function keychainName(baseUrl: string, kind: TokenKind): string {
 }
 
 async function storeInKeychain(baseUrl: string, credentials: StoredCredentials): Promise<"stored" | "failed" | "unavailable"> {
-  if (!(await keychainUsable())) return "unavailable";
+  if (!(await keychainUsable().catch(() => false))) return "unavailable";
   try {
     await keychainSet(keychainName(baseUrl, "refresh-token"), credentials.refreshToken);
     await keychainSet(keychainName(baseUrl, "access-token"), credentials.accessToken);
     return "stored";
-  } catch {
-    disableKeychain();
+  } catch (error) {
+    if (!(error instanceof KeychainUnanswered)) disableKeychain();
     return "failed";
   }
 }
@@ -306,22 +404,21 @@ export async function readCredentials(baseUrl: string): Promise<StoredCredential
     const inline = entry as { accessToken: string; refreshToken: string };
     return { ...profile, accessToken: inline.accessToken, refreshToken: inline.refreshToken };
   }
-  if (!(await keychainUsable())) {
-    throw new SignInError(
-      "keychain_unavailable",
-      keychainDisabledByEnv()
-        ? "the sign-in is kept in the OS keychain, which SECSTANT_CREDENTIALS_STORE=file turns off, unset it or run: secstant login"
-        : "the sign-in is kept in the OS keychain, which cannot be used here, run: secstant login",
-    );
-  }
   let accessToken: string | null;
   let refreshToken: string | null;
   try {
-    [accessToken, refreshToken] = await Promise.all([
-      keychainGet(keychainName(baseUrl, "access-token")),
-      keychainGet(keychainName(baseUrl, "refresh-token")),
-    ]);
+    if (!(await keychainUsable())) {
+      throw new SignInError(
+        "keychain_unavailable",
+        keychainDisabledByEnv()
+          ? "the sign-in is kept in the OS keychain, which SECSTANT_CREDENTIALS_STORE=file turns off, unset it or run: secstant login"
+          : `the sign-in is kept in the OS keychain, which cannot be used here${unavailableReason ? ` (${unavailableReason})` : ""}, run: secstant login`,
+      );
+    }
+    accessToken = await keychainGet(keychainName(baseUrl, "access-token"));
+    refreshToken = await keychainGet(keychainName(baseUrl, "refresh-token"));
   } catch (error) {
+    if (error instanceof SignInError) throw error;
     throw new SignInError("keychain_unavailable", `reading the sign-in from the OS keychain failed: ${errorMessageOf(error)}`);
   }
   return accessToken && refreshToken ? { ...profile, accessToken, refreshToken } : null;
@@ -409,27 +506,41 @@ function holdsLock(lock: string, owner: string): boolean {
   }
 }
 
+async function takeLock(lock: string, owner: string): Promise<void> {
+  const started = Date.now();
+  for (;;) {
+    try {
+      return writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if (codeOf(error) !== "EEXIST") throw error;
+      if (Date.now() - started > lockTiming.waitMs) {
+        throw new SignInError("credentials_locked", `${lock} stayed locked, remove it when no other secstant command is running`);
+      }
+    }
+    if (lockAge(lock) > lockTiming.staleMs) removeQuietly(lock);
+    await delay(LOCK_RETRY_MS);
+  }
+}
+
 export async function withCredentialsLock<T>(work: () => Promise<T>): Promise<T> {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 });
   const lock = `${credentialsPath()}.lock`;
   const owner = `${process.pid}.${randomUUID()}`;
-  const started = Date.now();
-  for (;;) {
+  await noticed(takeLock(lock, owner), LOCK_NOTICE);
+  const heartbeat = setInterval(() => {
+    if (!holdsLock(lock, owner)) return;
     try {
-      writeFileSync(lock, owner, { flag: "wx", mode: 0o600 });
-      break;
-    } catch (error) {
-      if (codeOf(error) !== "EEXIST") throw error;
-      if (Date.now() - started > LOCK_WAIT_LIMIT_MS) {
-        throw new SignInError("credentials_locked", `${lock} stayed locked, remove it when no other secstant command is running`);
-      }
+      const now = new Date();
+      utimesSync(lock, now, now);
+    } catch {
+      return;
     }
-    if (lockAge(lock) > LOCK_STALE_MS) removeQuietly(lock);
-    await delay(LOCK_RETRY_MS);
-  }
+  }, lockTiming.heartbeatMs);
+  heartbeat.unref?.();
   try {
     return await work();
   } finally {
+    clearInterval(heartbeat);
     if (holdsLock(lock, owner)) removeQuietly(lock);
   }
 }
