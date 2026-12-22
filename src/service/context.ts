@@ -27,6 +27,7 @@ interface ServiceContextOptions {
 
 const SERVICES: readonly NamedService[] = [
   { name: "production", baseUrl: PRODUCTION_SERVICE_URL, webUrl: "https://secstant.sigmaprime.io", clientId: "client_01M261WKCCW7TTV89FSQSTSXTW" },
+  { name: "staging", baseUrl: "https://portal-api.sigpstant.club", webUrl: "https://portal.sigpstant.club", clientId: "client_01M261TWVMEP8Q0ANCPC69MJDC" },
 ];
 const DEFAULT_SERVICE_NAME = "production";
 
@@ -39,7 +40,9 @@ function namedService(baseUrl: string): NamedService | null {
 }
 
 export function serviceArguments(baseUrl: string): string[] {
-  return namedService(baseUrl)?.name === DEFAULT_SERVICE_NAME ? [] : ["--service", baseUrl];
+  const name = namedService(baseUrl)?.name;
+  if (name === DEFAULT_SERVICE_NAME) return [];
+  return ["--service", name ?? baseUrl];
 }
 
 function configuredWebUrl(): string | null {
