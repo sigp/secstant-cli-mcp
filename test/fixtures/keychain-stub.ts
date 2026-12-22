@@ -1,8 +1,7 @@
 import { keychainTiming } from "../../src/service/credentials";
 
 const settings = JSON.parse(process.env.SECSTANT_TEST_KEYCHAIN ?? "{}") as {
-  prompts: boolean;
-  quickMs: number;
+  platform: string;
   promptMs: number;
   noticeMs: number;
   probeMs: number | null;
@@ -10,8 +9,7 @@ const settings = JSON.parse(process.env.SECSTANT_TEST_KEYCHAIN ?? "{}") as {
   tokens: Record<string, string>;
 };
 
-keychainTiming.prompts = settings.prompts;
-keychainTiming.quickMs = settings.quickMs;
+keychainTiming.platform = settings.platform;
 keychainTiming.promptMs = settings.promptMs;
 keychainTiming.noticeMs = settings.noticeMs;
 

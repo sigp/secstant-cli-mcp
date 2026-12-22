@@ -53,21 +53,21 @@ type TokenKind = "access-token" | "refresh-token";
 
 const KEYCHAIN_SERVICE = "secstant";
 export const keychainTiming = {
-  quickMs: 5_000,
-  promptMs: 180_000,
+  promptMs: 90_000,
   noticeMs: 2_000,
-  prompts: process.platform === "darwin",
+  platform: process.platform as string,
 };
-const KEYCHAIN_NOTICE = "Waiting for the macOS keychain. Enter your login password and choose Always Allow.";
+const FILE_STORE_HINT = "set SECSTANT_CREDENTIALS_STORE=file to keep the sign-in in a file";
 let keychainNotice: (text: string) => void = (text) => process.stderr.write(`${text}\n`);
 let keychainNoticeShown = false;
 const PROBE_NAME = "availability-check";
 
 let availability: Promise<boolean> | null = null;
+let unavailableReason: string | null = null;
 
 const LOCK_STALE_MS = 60_000;
 const LOCK_RETRY_MS = 100;
-const LOCK_WAIT_LIMIT_MS = 600_000;
+const LOCK_WAIT_LIMIT_MS = 240_000;
 const FILE_RETRY_MS = 50;
 const FILE_ATTEMPTS = 10;
 
@@ -102,28 +102,30 @@ export function setKeychainNotice(notice: (text: string) => void): void {
   keychainNotice = notice;
 }
 
-function quick<T>(work: Promise<T>): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("the OS keychain did not answer in time")), keychainTiming.quickMs);
-  });
-  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+function keychainNoticeText(): string {
+  if (keychainTiming.platform === "darwin") return "Waiting for the macOS keychain. Enter your login password and choose Always Allow.";
+  if (keychainTiming.platform === "win32") return "Waiting for the Windows credential store.";
+  return "Waiting for the system keyring. Unlock it in the prompt. On a machine with no desktop session, set SECSTANT_CREDENTIALS_STORE=file to keep the sign-in in a file.";
+}
+
+function keychainExpiry(): string {
+  const within = `within ${Math.round(keychainTiming.promptMs / 1000)} seconds`;
+  if (keychainTiming.platform === "darwin") {
+    return `the macOS keychain prompt for secstant was not answered ${within}, run the command again and enter your login password at the prompt`;
+  }
+  if (keychainTiming.platform === "win32") return `the Windows credential store did not answer ${within}, run the command again`;
+  return `the system keyring prompt for secstant was not answered ${within}, run the command again and unlock the keyring at the prompt, or on a machine with no desktop session ${FILE_STORE_HINT}`;
 }
 
 function answerable<T>(work: Promise<T>): Promise<T> {
-  if (!keychainTiming.prompts) return quick(work);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const notice = setTimeout(() => {
     if (keychainNoticeShown) return;
     keychainNoticeShown = true;
-    keychainNotice(KEYCHAIN_NOTICE);
+    keychainNotice(keychainNoticeText());
   }, keychainTiming.noticeMs);
   const expired = new Promise<never>((_, reject) => {
-    const minutes = Math.round(keychainTiming.promptMs / 60_000);
-    timer = setTimeout(
-      () => reject(new Error(`the macOS keychain prompt for secstant was not answered within ${minutes} minutes, run the command again and enter your login password at the prompt`)),
-      keychainTiming.promptMs,
-    );
+    timer = setTimeout(() => reject(new Error(keychainExpiry())), keychainTiming.promptMs);
   });
   return Promise.race([work, expired]).finally(() => {
     clearTimeout(notice);
@@ -141,9 +143,10 @@ async function probe(): Promise<boolean> {
   const secrets = secretsApi();
   if (!secrets) return false;
   try {
-    await quick(secrets.get({ service: KEYCHAIN_SERVICE, name: PROBE_NAME }));
+    await answerable(secrets.get({ service: KEYCHAIN_SERVICE, name: PROBE_NAME }));
     return true;
-  } catch {
+  } catch (error) {
+    unavailableReason = errorMessageOf(error);
     return false;
   }
 }
@@ -344,7 +347,7 @@ export async function readCredentials(baseUrl: string): Promise<StoredCredential
       "keychain_unavailable",
       keychainDisabledByEnv()
         ? "the sign-in is kept in the OS keychain, which SECSTANT_CREDENTIALS_STORE=file turns off, unset it or run: secstant login"
-        : "the sign-in is kept in the OS keychain, which cannot be used here, run: secstant login",
+        : `the sign-in is kept in the OS keychain, which cannot be used here${unavailableReason ? ` (${unavailableReason})` : ""}, run: secstant login`,
     );
   }
   let accessToken: string | null;
