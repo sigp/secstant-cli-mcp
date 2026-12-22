@@ -423,9 +423,9 @@ describe("poc tool registration", () => {
     };
   }
 
-  async function switchDuringFault(poc: boolean) {
+  async function switchDuringFault(poc: boolean | undefined, staff = false) {
     const signIn = signingIn();
-    signIn.state.staff = false;
+    signIn.state.staff = staff;
     signIn.state.poc = poc;
     const mcp = await connect({ staff: null, service: signIn.service });
     freshContexts(mcp, signIn);
@@ -450,11 +450,19 @@ describe("poc tool registration", () => {
     expect(member.failed.isError).toBe(true);
     expect(member.failed.body.code).toBe("portal_unavailable");
     expect(member.failed.body.warnings).toEqual([expect.stringContaining("could not check the PoC access of this sign-in")]);
-    expect(member.failed.body.warnings[0]).toContain("the PoC tools stay hidden until secstant login or an MCP restart");
+    expect(member.failed.body.warnings[0]).toContain("the PoC tools stay hidden until the account switch is repeated, secstant login runs or the MCP server restarts");
     expect(member.listedDuring.filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
     expect(member.retried.isError).toBe(false);
     expect(member.retryReads).toBe(1);
     expect(member.listedAfter).toContain("secstant_poc_start");
+  });
+
+  test("a staff account switch during a Portal fault keeps the tools and gives no warning", async () => {
+    const staff = await switchDuringFault(undefined, true);
+    expect(staff.listedBefore).toContain("secstant_poc_start");
+    expect(staff.failed.isError).toBe(true);
+    expect(staff.failed.body.warnings).toBeUndefined();
+    expect(staff.listedDuring).toContain("secstant_poc_start");
   });
 
   test("a customer's account switch during a Portal fault shows no PoC text", async () => {

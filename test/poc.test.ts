@@ -819,17 +819,17 @@ describe("poc access flag", () => {
 
   type MeReply = (organizationId: string) => Response;
 
-  async function login(args: string[], me: MeReply, prior?: { args: string[]; me: MeReply }): Promise<{ out: string; code: number; help: string; meReads: string[]; priorOut: string }> {
-    let step = prior ?? { args, me };
+  async function login(args: string[], me: MeReply, prior?: { args: string[]; me: MeReply; userId?: string }): Promise<{ out: string; code: number; help: string; meReads: string[]; priorOut: string }> {
+    let step: { args: string[]; me: MeReply; userId?: string } = prior ?? { args, me };
     const home = mkdtempSync(join(tmpdir(), "secstant-login-"));
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const organizationOf = new Map<string, string>();
     const meReads: string[] = [];
     let issued = 0;
     const tokens = (organizationId: string) => {
-      const access = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: `session_${++issued}`, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+      const access = `${encode({ alg: "RS256" })}.${encode({ sub: step.userId ?? "user_1", sid: `session_${++issued}`, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
       organizationOf.set(access, organizationId);
-      return Response.json({ access_token: access, refresh_token: `refresh_${issued}`, organization_id: organizationId, user: { id: "user_1", email: "person@example.com", first_name: "P", last_name: "R" } });
+      return Response.json({ access_token: access, refresh_token: `refresh_${issued}`, organization_id: organizationId, user: { id: step.userId ?? "user_1", email: "person@example.com", first_name: "P", last_name: "R" } });
     };
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -930,6 +930,14 @@ describe("poc access flag", () => {
       expect(result.help).not.toContain("poc");
     });
   }
+
+  test("a customer's secstant login over another user's PoC sign-in shows no PoC text when /me fails", async () => {
+    const result = await login([], unavailable, { args: [], me: () => Response.json({ workosUserId: "user_2", staff: false, poc: true }), userId: "user_2" });
+    expect(result.code).toBe(0);
+    expect(result.meReads.length).toBeGreaterThan(0);
+    expect(result.out.toLowerCase()).not.toContain("poc");
+    expect(result.help).not.toContain("poc");
+  });
 
   test("a first secstant login shows no PoC text when /me fails", async () => {
     const result = await login([], unavailable);

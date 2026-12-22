@@ -498,7 +498,7 @@ export class ServiceAuth implements RequestAuth {
       return null;
     }
     if (!before || pocAccess(this.stored())) return null;
-    return `could not check the PoC access of this sign-in (${read}), the PoC tools stay hidden until secstant login or an MCP restart`;
+    return `could not check the PoC access of this sign-in (${read}), the PoC tools stay hidden until the account switch is repeated, secstant login runs or the MCP server restarts`;
   }
 
   async signOut(): Promise<SignOutResult> {
