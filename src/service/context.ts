@@ -33,8 +33,6 @@ const DEFAULT_SERVICE_NAME = "production";
 
 const SERVICE_NAME = /^[a-z][a-z0-9_-]*$/i;
 
-let serviceAnnounced = false;
-
 function namedService(baseUrl: string): NamedService | null {
   return SERVICES.find((service) => normalizeBaseUrl(service.baseUrl) === baseUrl) ?? null;
 }
@@ -188,9 +186,9 @@ export class ServiceContext extends BaseContext {
 
   resolveService(): ResolvedService {
     const resolved = resolveService(this.serviceOption);
-    if (resolved.name === null && !serviceAnnounced) {
-      serviceAnnounced = true;
-      this.info(`Using service ${resolved.baseUrl}`);
+    if (resolved.name !== DEFAULT_SERVICE_NAME && !this.auths.announced.has(resolved.baseUrl)) {
+      this.auths.announced.add(resolved.baseUrl);
+      this.info(resolved.name ? `Using service ${resolved.name} (${resolved.baseUrl})` : `Using service ${resolved.baseUrl}`);
     }
     return resolved;
   }

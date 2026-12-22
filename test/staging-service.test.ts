@@ -1,11 +1,16 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CommandInput } from "../src/kernel/framework";
 import { PRODUCTION_SERVICE_URL, ServiceAuth, type SignInOptions } from "../src/service/auth";
 import { ServiceContext, scanUrl, serviceArguments, serviceUrlFor, signInConfigFrom } from "../src/service/context";
-import { readSignIn, storedService } from "../src/service/credentials";
+import { readSignIn, removeCredentials, storedService, writeCredentials } from "../src/service/credentials";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
+import { registerServiceTools, ServiceSession } from "../src/service/mcp";
 
 const STAGING = "https://portal-api.sigpstant.club";
 const STAGING_CLIENT = "client_01M261TWVMEP8Q0ANCPC69MJDC";
@@ -84,7 +89,7 @@ describe("staging service", () => {
     expect(nextCommand()).toEqual({ baseUrl: STAGING, name: "staging", source: "login" });
   });
 
-  test("secstant mcp install after a staging login starts a server that follows the stored service", async () => {
+  test("secstant mcp install after a staging login writes no service arguments", async () => {
     await login("staging");
     const bin = mkdtempSync(join(tmpdir(), "secstant-staging-bin-"));
     mkdirSync(join(bin, "empty"), { recursive: true });
@@ -119,5 +124,71 @@ describe("staging service", () => {
     expect(storedService()).toBeNull();
     expect(nextCommand()).toEqual({ baseUrl: PRODUCTION_SERVICE_URL, name: "production", source: "default" });
     expect(signInConfigFrom(undefined)(PRODUCTION_SERVICE_URL, null)).toMatchObject({ clientId: PRODUCTION_CLIENT, apiUrl: WORKOS });
+  });
+
+  function notices(service?: string): string[] {
+    const context = new ServiceContext(new CommandInput([], service ? { service } : {}));
+    const shown: string[] = [];
+    spyOn(context, "info").mockImplementation((text: string) => void shown.push(text));
+    context.resolveService();
+    context.resolveService();
+    return shown;
+  }
+
+  function stored(organizationId: string) {
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const accessToken = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: `session_${organizationId}`, exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
+    return { clientId: "client_1", apiUrl: WORKOS, accessToken, refreshToken: "refresh-1", organizationId, user: { id: "user_1", email: null, name: null } };
+  }
+
+  test("every service other than production is named once in a notice, and production stays silent", async () => {
+    expect(notices("staging")).toEqual([`Using service staging (${STAGING})`]);
+    expect(notices("http://127.0.0.1:9")).toEqual(["Using service http://127.0.0.1:9"]);
+    expect(notices()).toEqual([]);
+    expect(notices("production")).toEqual([]);
+    await writeCredentials(STAGING, stored("org_1"), true);
+    expect(notices()).toEqual([`Using service staging (${STAGING})`]);
+  });
+
+  test("a production logout that leaves the staging sign-in as the stored service brings the staging notice", async () => {
+    await writeCredentials(STAGING, stored("org_1"), true);
+    await writeCredentials(PRODUCTION_SERVICE_URL, stored("org_2"), true);
+    expect(notices()).toEqual([]);
+    await removeCredentials(PRODUCTION_SERVICE_URL, true);
+    expect(storedService()).toBe(STAGING);
+    expect(notices()).toEqual([`Using service staging (${STAGING})`]);
+  });
+
+  test("an MCP session follows the stored service from one tool call to the next", async () => {
+    const origins: string[] = [];
+    const network = spyOn(globalThis, "fetch").mockImplementation(
+      Object.assign(
+        async (input: string | URL | Request) => {
+          const url = new URL(String(input instanceof Request ? input.url : input));
+          if (url.pathname !== "/portal/v1/company/scans") throw new Error(`Unexpected request: ${url.href}`);
+          origins.push(url.origin);
+          return Response.json({ scans: [], limit: 20, offset: 0 });
+        },
+        { preconnect: fetch.preconnect },
+      ),
+    );
+    const server = new McpServer({ name: "staging-test", version: "1" });
+    const client = new Client({ name: "staging-test", version: "1" });
+    try {
+      await writeCredentials(STAGING, stored("org_1"), true);
+      registerServiceTools(server, new ServiceSession(new CommandInput([], {})));
+      const [local, remote] = InMemoryTransport.createLinkedPair();
+      await server.connect(remote);
+      await client.connect(local);
+      const call = async () => CallToolResultSchema.parse(await client.callTool({ name: "secstant_scan_list", arguments: {} })).isError === true;
+      expect(await call()).toBe(false);
+      await writeCredentials(PRODUCTION_SERVICE_URL, stored("org_2"), true);
+      expect(await call()).toBe(false);
+      expect(origins).toEqual([STAGING, PRODUCTION_SERVICE_URL]);
+    } finally {
+      await client.close();
+      await server.close();
+      network.mockRestore();
+    }
   });
 });
