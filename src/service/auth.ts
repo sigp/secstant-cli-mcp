@@ -714,6 +714,7 @@ export class ServiceAuth implements RequestAuth {
 }
 
 export class AuthRegistry {
+  readonly announced = new Set<string>();
   private readonly entries = new Map<string, ServiceAuth>();
   private readonly options: SignInOptions | null;
   private readonly config: SignInConfigResolver;
