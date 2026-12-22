@@ -467,7 +467,8 @@ describe("poc tool registration", () => {
     expect(customer.listedAfter.filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
   });
 
-  async function stdio(staffCached: boolean, staffNow: boolean, pocCached?: boolean, pocNow?: boolean) {
+  async function stdio(staffCached: boolean, staffNow: boolean, pocCached?: boolean, pocNow?: boolean, meFails = false) {
+    let meReads = 0;
     const home = mkdtempSync(join(tmpdir(), "secstant-poc-stdio-"));
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const token = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: "session_1", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
@@ -475,7 +476,11 @@ describe("poc tool registration", () => {
       hostname: "127.0.0.1",
       port: 0,
       fetch(request) {
-        if (new URL(request.url).pathname === "/portal/v1/me") return Response.json({ workosUserId: "user_1", staff: staffNow, ...(pocNow === undefined ? {} : { poc: pocNow }) });
+        if (new URL(request.url).pathname === "/portal/v1/me") {
+          meReads += 1;
+          if (meFails) return Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 });
+          return Response.json({ workosUserId: "user_1", staff: staffNow, ...(pocNow === undefined ? {} : { poc: pocNow }) });
+        }
         return new Response(null, { status: 404 });
       },
     });
@@ -488,23 +493,44 @@ describe("poc tool registration", () => {
     client.setNotificationHandler(ToolListChangedNotificationSchema, () => {
       changed += 1;
     });
-    await client.connect(
-      new StdioClientTransport({
-        command: process.execPath,
-        args: ["--no-env-file", "src/index.ts", "mcp"],
-        cwd: join(import.meta.dir, ".."),
-        env: { PATH: process.env.PATH ?? "", XDG_CONFIG_HOME: home, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_SERVICE: url, SECSTANT_GH_LOGIN: "off" },
-        stderr: "pipe",
-      }),
-    );
-    for (let waited = 0; (pocCached ?? staffCached) !== (pocNow ?? staffNow) && changed === 0 && waited < 5000; waited += 50) await Bun.sleep(50);
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ["--no-env-file", "src/index.ts", "mcp"],
+      cwd: join(import.meta.dir, ".."),
+      env: { PATH: process.env.PATH ?? "", XDG_CONFIG_HOME: home, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_SERVICE: url, SECSTANT_GH_LOGIN: "off" },
+      stderr: "pipe",
+    });
+    let stderr = "";
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+    });
+    await client.connect(transport);
+    for (let waited = 0; !meFails && (pocCached ?? staffCached) !== (pocNow ?? staffNow) && changed === 0 && waited < 5000; waited += 50) await Bun.sleep(50);
+    if (meFails) {
+      for (let waited = 0; meReads === 0 && waited < 5000; waited += 50) await Bun.sleep(50);
+      for (let waited = 0; !stderr.includes("secstant mcp:") && waited < 1000; waited += 50) await Bun.sleep(50);
+    }
     const instructions = client.getInstructions() ?? "";
     const tools = (await client.listTools()).tools;
     await client.close();
     await service.stop(true);
     rmSync(home, { recursive: true, force: true });
-    return { instructions, tools, changed };
+    return { instructions, tools, changed, stderr, meReads };
   }
+
+  test("a failed /me read at secstant mcp start shows a customer no PoC text", async () => {
+    const customer = await stdio(false, false, undefined, undefined, true);
+    expect(customer.meReads).toBeGreaterThan(0);
+    expect(customer.stderr.toLowerCase()).not.toContain("poc");
+    expect(JSON.stringify(customer.tools).toLowerCase()).not.toContain("poc");
+  });
+
+  test("a failed /me read at secstant mcp start warns a member whose cached PoC access was open", async () => {
+    const member = await stdio(false, false, true, undefined, true);
+    expect(member.meReads).toBeGreaterThan(0);
+    expect(member.stderr).toContain("secstant mcp: could not check the PoC access of the stored sign-in");
+    expect(member.tools.map((tool) => tool.name)).toContain("secstant_poc_start");
+  });
 
   test("secstant mcp puts the PoC paragraph in a staff tool's description, never in the instructions", async () => {
     const staff = await stdio(true, true);
