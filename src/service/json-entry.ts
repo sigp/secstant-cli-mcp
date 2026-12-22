@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   fchmodSync,
+  fchownSync,
   fstatSync,
   fsyncSync,
   ftruncateSync,
@@ -17,12 +18,16 @@ import {
   statSync,
   unlinkSync,
   writeSync,
+  type Stats,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { applyEdits, createScanner, getNodeValue, parseTree, printParseErrorCode, type Edit, type Node, type ParseError } from "jsonc-parser";
 
 const BOM = "\uFEFF";
 const MAX_LINKS = 40;
+
+/** The system calls of a write that tests make fail. */
+export const io = { writeSync, renameSync, fchownSync, uid: () => process.getuid?.() };
 
 /** One JSON file that holds a map of named entries under a top-level key. Edits change only the named entry. */
 export interface JsonEntryFile {
@@ -78,13 +83,30 @@ function located(at: JsonEntryLocation, text: string): Pick<JsonEntryFile, "root
   return { root, entries, property, value: value ? getNodeValue(value) : undefined };
 }
 
-export function readJsonEntry(at: JsonEntryLocation): JsonEntryFile {
-  let original: Buffer | null = null;
+// Reading a pipe would block, and replacing a device would remove it.
+function requireRegularFile(path: string): Stats | null {
+  const stats = statSync(path, { throwIfNoEntry: false }) ?? null;
+  if (stats && !stats.isFile()) throw new Error(`${path} is not a regular file`);
+  return stats;
+}
+
+function contentOf(path: string): Buffer | null {
   try {
-    original = readFileSync(at.path);
+    return readFileSync(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return null;
   }
+}
+
+function requireUnchanged(path: string, original: Buffer | null): void {
+  const current = contentOf(path);
+  if (original === null ? current !== null : !current?.equals(original)) throw new Error("another program changed it at the same time, try again");
+}
+
+export function readJsonEntry(at: JsonEntryLocation): JsonEntryFile {
+  requireRegularFile(at.path);
+  const original = contentOf(at.path);
   const decoded = original ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original) : "";
   const bom = decoded.startsWith(BOM) ? BOM : "";
   const text = decoded.slice(bom.length);
@@ -178,10 +200,10 @@ function writeTarget(path: string): string {
 }
 
 function writeAll(descriptor: number, bytes: Uint8Array): void {
-  for (let written = 0; written < bytes.length; ) written += writeSync(descriptor, bytes, written, bytes.length - written, written);
+  for (let written = 0; written < bytes.length; ) written += io.writeSync(descriptor, bytes, written, bytes.length - written, written);
 }
 
-function overwrite(path: string, original: Uint8Array, bytes: Uint8Array): void {
+function overwrite(path: string, original: Buffer, bytes: Uint8Array): void {
   const descriptor = openSync(path, "r+");
   try {
     try {
@@ -191,6 +213,7 @@ function overwrite(path: string, original: Uint8Array, bytes: Uint8Array): void 
     } catch (error) {
       writeAll(descriptor, original);
       ftruncateSync(descriptor, original.length);
+      fsyncSync(descriptor);
       throw error;
     }
   } finally {
@@ -198,32 +221,51 @@ function overwrite(path: string, original: Uint8Array, bytes: Uint8Array): void 
   }
 }
 
-function replace(path: string, mode: number, bytes: Uint8Array): void {
+// Returns false when the new file cannot have the group of the current one.
+function replace(path: string, current: Stats | null, original: Buffer | null, bytes: Uint8Array): boolean {
   const temporary = join(dirname(path), `.secstant-${randomUUID()}.tmp`);
   const descriptor = openSync(temporary, "wx", 0o600);
+  let renamed = false;
   try {
     try {
       writeAll(descriptor, bytes);
-      if ((fstatSync(descriptor).mode & 0o7777) !== mode) fchmodSync(descriptor, mode);
+      if (current && !setGroup(descriptor, current.gid)) return false;
+      if (current) fchmodSync(descriptor, current.mode & 0o7777);
       fsyncSync(descriptor);
     } finally {
       closeSync(descriptor);
     }
-    renameSync(temporary, path);
-  } catch (error) {
-    unlinkSync(temporary);
-    throw error;
+    requireUnchanged(path, original);
+    io.renameSync(temporary, path);
+    renamed = true;
+    return true;
+  } finally {
+    if (!renamed) unlinkSync(temporary);
+  }
+}
+
+function setGroup(descriptor: number, gid: number): boolean {
+  const created = fstatSync(descriptor);
+  if (created.gid === gid) return true;
+  try {
+    io.fchownSync(descriptor, created.uid, gid);
+    return true;
+  } catch {
+    return false;
   }
 }
 
 export function writeJsonFile(file: JsonEntryFile, content: string): void {
   const target = writeTarget(file.path);
+  const current = requireRegularFile(target);
   mkdirSync(dirname(target), { recursive: true });
   accessSync(dirname(target), constants.W_OK | constants.X_OK);
-  const bytes = Buffer.from(content);
-  const current = statSync(target, { throwIfNoEntry: false });
   if (current) accessSync(target, constants.W_OK);
+  const { original } = file;
+  const bytes = Buffer.from(content);
   // A rename would detach the other hard links, or change the owner.
-  if (current && file.original && (current.nlink > 1 || current.uid !== process.getuid?.())) overwrite(target, file.original, bytes);
-  else replace(target, current ? current.mode & 0o7777 : 0o600, bytes);
+  const inPlace = current !== null && (current.nlink > 1 || current.uid !== io.uid());
+  if (!inPlace && replace(target, current, original, bytes)) return;
+  requireUnchanged(target, original);
+  overwrite(target, original!, bytes);
 }

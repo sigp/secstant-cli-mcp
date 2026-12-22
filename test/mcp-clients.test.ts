@@ -62,10 +62,10 @@ function environment(host: Machine): Record<string, string> {
   return { PATH: host.bin, HOME: host.home, XDG_CONFIG_HOME: join(host.home, ".config"), SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_GH_LOGIN: "off" };
 }
 
-async function secstant(host: Machine, args: string[], options: { tty?: boolean; answers?: string; cwd?: string } = {}) {
+async function secstant(host: Machine, args: string[], options: { tty?: boolean; answers?: string; cwd?: string; env?: Record<string, string> } = {}) {
   const child = Bun.spawn([process.execPath, "--no-env-file", ...(options.tty ? ["--preload", FAKE_TTY] : []), ENTRY, ...args], {
     cwd: options.cwd,
-    env: environment(host),
+    env: { ...environment(host), ...options.env },
     stdin: options.answers === undefined ? "ignore" : new TextEncoder().encode(options.answers),
     stdout: "pipe",
     stderr: "pipe",
@@ -384,6 +384,16 @@ describe("secstant mcp install for each client", () => {
     }
   });
 
+  test("a pipe in place of the config file is refused without reading it", async () => {
+    const host = machine();
+    mkdirSync(dirname(host.antigravity), { recursive: true });
+    expect(Bun.spawnSync(["mkfifo", host.antigravity]).exitCode).toBe(0);
+    const result = await secstant(host, ["mcp", "install", "--client", "antigravity"]);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(`${host.antigravity} is not a regular file`);
+    expect(lstatSync(host.antigravity).isFIFO()).toBe(true);
+  }, 10_000);
+
   test("an unreadable Antigravity config file is left as it is", async () => {
     const host = machine(["agy"]);
     writeFile(host.antigravity, "{ not json");
@@ -525,6 +535,36 @@ describe("Codex in a project with its own secstant entry", () => {
     expect(host.codexServers()).toEqual({ secstant: another });
   });
 
+  test("a temporary directory inside the project changes nothing", async () => {
+    const host = machine(["codex"]);
+    const project = join(host.home, "project");
+    const temporary = join(project, "tmp");
+    mkdirSync(temporary, { recursive: true });
+    writeFile(join(project, ".codex", "servers.json"), JSON.stringify({ secstant: own }));
+    writeFile(join(host.home, ".codex", "servers.json"), JSON.stringify({ secstant: another }));
+    const result = await secstant(host, ["mcp", "uninstall", "--client", "codex", "--json"], { cwd: project, env: { TMPDIR: temporary } });
+    expect(outcomes(result)).toEqual({ codex: "kept" });
+    expect(host.codexServers()).toEqual({ secstant: another });
+  });
+
+  test("codex runs in its own directory, or in the home directory before that exists", async () => {
+    const host = machine(["codex"]);
+    const project = join(host.home, "project");
+    mkdirSync(project);
+    const first = await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project });
+    expect(outcomes(first)).toEqual({ codex: "added" });
+    const custom = join(project, "codex-home");
+    mkdirSync(custom);
+    expect(outcomes(await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project, env: { CODEX_HOME: "codex-home" } }))).toEqual({
+      codex: "already_configured",
+    });
+    expect(readFileSync(join(host.bin, "codex.cwds"), "utf8").trim().split("\n")).toEqual([
+      `${realpathSync(host.home)} -`,
+      `${realpathSync(host.home)} -`,
+      `${realpathSync(custom)} ${realpathSync(custom)}`,
+    ]);
+  });
+
   test("install adds the user's entry whatever the project holds", async () => {
     const host = machine(["codex"]);
     const project = join(host.home, "project");
@@ -547,6 +587,16 @@ describe("a disabled Codex entry", () => {
 });
 
 describe("secstant mcp uninstall for each client", () => {
+  test("VS Code has its file edited even when code is on PATH", async () => {
+    const host = machine(["code"]);
+    expect((await secstant(host, ["mcp", "install", "--client", "vscode"])).exitCode).toBe(0);
+    const before = host.calls("code");
+    const result = await secstant(host, ["mcp", "uninstall", "--client", "vscode", "--json"]);
+    expect(outcomes(result)).toEqual({ vscode: "removed" });
+    expect(host.calls("code")).toEqual(before);
+    expect(JSON.parse(readFileSync(host.vscode, "utf8"))).toEqual({ servers: {}, inputs: [] });
+  });
+
   test("without a terminal or flags it changes Claude Code only", async () => {
     const host = machine(["claude", "agy"]);
     expect((await secstant(host, ["mcp", "install", "--client", "claude-code,antigravity"])).exitCode).toBe(0);

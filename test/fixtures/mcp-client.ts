@@ -8,6 +8,7 @@ const args = process.argv.slice(2);
 const bin = dirname(process.argv[1]!);
 const home = readFileSync(join(bin, "home"), "utf8");
 appendFileSync(join(bin, `${binary}.calls`), `${args.join(" ")}\n`);
+if (binary === "codex") appendFileSync(join(bin, "codex.cwds"), `${process.cwd()} ${process.env.CODEX_HOME ?? "-"}\n`);
 if (existsSync(join(bin, `${binary}.broken`))) {
   process.stderr.write("cannot write the configuration\n");
   process.exit(5);
@@ -26,7 +27,10 @@ if (binary === "codex") {
   const path = join(home, ".codex", "servers.json");
   const servers = readJson(path, {});
   if (args[1] === "list") {
-    const project = readJson(join(process.cwd(), ".codex", "servers.json"), {});
+    let project = {};
+    for (let directory = process.cwd(); directory !== dirname(directory); directory = dirname(directory)) {
+      if (directory !== home) project = { ...readJson(join(directory, ".codex", "servers.json"), {}), ...project };
+    }
     process.stdout.write(JSON.stringify(Object.entries({ ...servers, ...project }).map(([name, { enabled = true, ...transport }]) => ({ name, enabled, transport }))));
   } else if (args[1] === "add") {
     const [command, ...rest] = args.slice(args.indexOf("--") + 1);

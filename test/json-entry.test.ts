@@ -1,11 +1,24 @@
-import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
+import { chownSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { readJsonEntry, withEntry, withoutEntry, writeJsonFile, type JsonEntryLocation } from "../src/service/json-entry";
+import { dirname, join } from "node:path";
+import { io, readJsonEntry, withEntry, withoutEntry, writeJsonFile, type JsonEntryLocation } from "../src/service/json-entry";
 
 const root = mkdtempSync(join(tmpdir(), "secstant-json-entry-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const spies: { mockRestore(): void }[] = [];
+afterEach(() => spies.splice(0).forEach((made) => made.mockRestore()));
+
+function spy<K extends keyof typeof io>(target: typeof io, name: K) {
+  const made = spyOn(target, name);
+  spies.push(made);
+  return made;
+}
+
+function siblings(location: JsonEntryLocation): string[] {
+  return readdirSync(dirname(location.path));
+}
 
 const ENTRY = { command: "/opt/secstant", args: ["mcp"] };
 const COMPACT = '"secstant":{"command":"/opt/secstant","args":["mcp"]}';
@@ -95,12 +108,91 @@ describe("a file that cannot be edited safely", () => {
     expect(() => readJsonEntry(invalid)).toThrow();
   });
 
-  test("a failed replacement leaves no temporary file", () => {
+  test("a failed replacement leaves the file and no temporary file", () => {
+    const location = at("{}");
+    const file = readJsonEntry(location);
+    spy(io, "renameSync").mockImplementation(() => {
+      throw new Error("rename refused");
+    });
+    expect(() => writeJsonFile(file, '{"a":1}')).toThrow("rename refused");
+    expect(readFileSync(location.path, "utf8")).toBe("{}");
+    expect(siblings(location)).toEqual(["mcp.json"]);
+  });
+
+  test("a target that became a directory is refused", () => {
     const location = at(null);
     const file = readJsonEntry(location);
     mkdirSync(location.path);
-    expect(() => writeJsonFile(file, "{}")).toThrow();
-    expect(readdirSync(join(location.path, ".."))).toEqual(["mcp.json"]);
+    expect(() => writeJsonFile(file, "{}")).toThrow("is not a regular file");
+    expect(siblings(location)).toEqual(["mcp.json"]);
+  });
+
+  test("a file changed or created since it was read is left as it is", () => {
+    for (const [before, inPlace] of [["{}", false], ["{}", true], [null, false]] as const) {
+      const location = at(before);
+      const file = readJsonEntry(location);
+      if (inPlace) spy(io, "uid").mockReturnValue(-1);
+      writeFileSync(location.path, '{"theirs":1}');
+      expect(() => writeJsonFile(file, '{"ours":1}')).toThrow("another program changed it at the same time, try again");
+      expect(readFileSync(location.path, "utf8")).toBe('{"theirs":1}');
+      expect(siblings(location)).toEqual(["mcp.json"]);
+    }
+  });
+
+  test("a change made while the temporary file is written is kept", () => {
+    const location = at("{}");
+    const file = readJsonEntry(location);
+    spy(io, "writeSync").mockImplementation(((...args: Parameters<typeof writeSync>) => {
+      writeFileSync(location.path, '{"theirs":1}');
+      return writeSync(...args);
+    }) as typeof writeSync);
+    expect(() => writeJsonFile(file, '{"ours":1}')).toThrow("try again");
+    expect(readFileSync(location.path, "utf8")).toBe('{"theirs":1}');
+  });
+
+  test("a file of another owner is written in place, and a failed write restores it", () => {
+    const location = at('{"original":"text that is longer than the new one"}');
+    const inode = statSync(location.path).ino;
+    spy(io, "uid").mockReturnValue(-1);
+    for (const [content, replacement] of [["{}", '{"new":12345}'], ['{"original":"text that is longer than the new one"}', '{"new":12345}']] as const) {
+      writeFileSync(location.path, content);
+      let calls = 0;
+      const write = spy(io, "writeSync").mockImplementation(((descriptor: number, bytes: Uint8Array, offset: number, length: number, position: number) => {
+        calls += 1;
+        if (calls === 2) throw new Error("disk full");
+        return writeSync(descriptor, bytes, offset, calls === 1 ? 6 : length, position);
+      }) as typeof writeSync);
+      expect(() => writeJsonFile(readJsonEntry(location), replacement)).toThrow("disk full");
+      expect(readFileSync(location.path, "utf8")).toBe(content);
+      write.mockRestore();
+    }
+    writeJsonFile(readJsonEntry(location), '{"new":12345}');
+    expect(readFileSync(location.path, "utf8")).toBe('{"new":12345}');
+    expect(statSync(location.path).ino).toBe(inode);
+  });
+
+  test("the group is kept, by writing in place when the new file cannot have it", () => {
+    const location = at("{}");
+    const { gid, ino, mode } = statSync(location.path);
+    const other = process.getgroups!().find((group) => group !== gid);
+    expect(other).toBeDefined();
+    chownSync(location.path, process.getuid!(), other!);
+    // A new file on Linux takes the group of the process, and on macOS that of its directory.
+    const chown = spy(io, "fchownSync");
+    writeJsonFile(readJsonEntry(location), '{"a":1}');
+    expect(chown).toHaveBeenCalledTimes(1);
+    const replaced = statSync(location.path);
+    expect([replaced.gid, replaced.mode]).toEqual([other!, mode]);
+    expect(replaced.ino).not.toBe(ino);
+
+    chown.mockImplementation(() => {
+      throw new Error("not permitted");
+    });
+    writeJsonFile(readJsonEntry(location), '{"a":2}');
+    const kept = statSync(location.path);
+    expect([kept.gid, kept.ino]).toEqual([other!, replaced.ino]);
+    expect(readFileSync(location.path, "utf8")).toBe('{"a":2}');
+    expect(siblings(location)).toEqual(["mcp.json"]);
   });
 
   test("a new file is private and an existing mode is kept", () => {

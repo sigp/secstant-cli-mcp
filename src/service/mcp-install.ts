@@ -1,5 +1,5 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { ToolError, UsageError } from "../kernel/errors";
@@ -94,6 +94,10 @@ export function clientCommands(launch: McpLaunch): Record<string, string> {
   return Object.fromEntries(CLIENT_IDS.map((id) => [CLIENT_NAMES[id], commandLine([CLIENT_BINARIES[id], ...ADD_ARGUMENTS[id](launch)])]));
 }
 
+function codexHome(): string {
+  return resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
+}
+
 export function vscodeConfigPath(): string {
   const user =
     process.platform === "darwin"
@@ -110,7 +114,7 @@ export function antigravityConfigPath(): string {
 
 const CONFIG_LOCATIONS: Record<ClientId, () => string[]> = {
   "claude-code": () => [process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), join(homedir(), ".claude.json")],
-  codex: () => [process.env.CODEX_HOME || join(homedir(), ".codex")],
+  codex: () => [codexHome()],
   vscode: () => [dirname(vscodeConfigPath())],
   antigravity: () => [dirname(antigravityConfigPath()), join(homedir(), ".gemini", "antigravity")],
 };
@@ -146,13 +150,9 @@ function run(command: string, args: string[], options: { cwd?: string; env?: Nod
 
 // Codex merges the .codex directory of the project it runs in, while its remove command changes only the user's file.
 function runCodex(codex: string, args: string[]): RunResult {
-  const cwd = mkdtempSync(join(tmpdir(), "secstant-codex-"));
-  const codexHome = process.env.CODEX_HOME;
-  try {
-    return run(resolve(codex), args, { cwd, env: { ...process.env, PWD: cwd, ...(codexHome ? { CODEX_HOME: resolve(codexHome) } : {}) } });
-  } finally {
-    rmSync(cwd, { recursive: true, force: true });
-  }
+  const home = codexHome();
+  const cwd = statSync(home, { throwIfNoEntry: false })?.isDirectory() ? home : homedir();
+  return run(resolve(codex), args, { cwd, env: { ...process.env, PWD: cwd, ...(process.env.CODEX_HOME ? { CODEX_HOME: home } : {}) } });
 }
 
 function failureCode(client: ClientId): string {
@@ -262,7 +262,7 @@ function messageOf(error: unknown): string {
 
 function jsonFailure(client: JsonClientId, action: "read" | "write", error: unknown): ClientError {
   const { path } = JSON_CLIENTS[client].location();
-  return new ClientError(client, `Could not ${action} the ${CLIENT_NAMES[client]} MCP configuration ${path} (${messageOf(error)})`, "The file was not changed.");
+  return new ClientError(client, `Could not ${action} the ${CLIENT_NAMES[client]} MCP configuration ${path} (${messageOf(error)})`, "Secstant did not change the file.");
 }
 
 function jsonClientState(client: JsonClientId, launch: McpLaunch): { file: JsonEntryFile; registration: Registration } {
