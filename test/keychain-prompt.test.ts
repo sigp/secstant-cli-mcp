@@ -1,29 +1,42 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { keychainTiming } from "../src/service/credentials";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { LOCK_HOLDER_KEYCHAIN_CALLS, keychainTiming, lockTiming } from "../src/service/credentials";
 
 const ENTRY = resolve(import.meta.dir, "../src/index.ts");
 const STUB = resolve(import.meta.dir, "fixtures/keychain-stub.ts");
-const NOTICE = "Waiting for the macOS keychain. Enter your login password and choose Always Allow.";
-const LINUX_NOTICE = "Waiting for the system keyring. Unlock it in the prompt. On a machine with no desktop session, set SECSTANT_CREDENTIALS_STORE=file to keep the sign-in in a file.";
-const WINDOWS_NOTICE = "Waiting for the Windows credential store.";
+const CHILD = resolve(import.meta.dir, "fixtures/keychain-child.ts");
+const NOTICE = "Waiting for the macOS keychain. If a keychain prompt is open, enter your login password and choose Always Allow.";
+const LINUX_NOTICE =
+  "Waiting for the system keyring. If a keyring prompt is open, unlock the keyring. On a machine with no desktop session, set SECSTANT_CREDENTIALS_STORE=file and then run: secstant login";
+const WINDOWS_NOTICE = "Waiting for the Windows credential store. If a Windows prompt is open, answer it.";
+const READ_FAILED = "reading the sign-in from the OS keychain failed: ";
+const EXPIRED = "did not answer within 1 seconds, try again";
 const root = mkdtempSync(join(tmpdir(), "secstant-keychain-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const ACCESS = `${encode({ alg: "RS256" })}.${encode({ sub: "user_1", sid: "session_1", exp: Math.floor(Date.now() / 1000) + 3600 })}.sig`;
 
+type Answer = number | null | "reject";
+
 interface Stub {
-  platform: string;
-  promptMs: number;
-  noticeMs: number;
-  probeMs: number | null;
-  getMs: number | null;
+  platform?: string;
+  promptMs?: number;
+  noticeMs?: number;
+  answers?: Record<string, Answer[]>;
 }
 
-async function whoami(stub: Stub) {
+const PROBE = "get availability-check";
+const ACCESS_READ = "get access-token";
+const REFRESH_READ = "get refresh-token";
+const slowReads = (answer: Answer) => ({ [ACCESS_READ]: [answer], [REFRESH_READ]: [answer] });
+const occurrences = (text: string, part: string) => text.split(part).length - 1;
+
+function setup(stub: Stub = {}, tokens: "keychain" | "file" = "keychain") {
   const seen: string[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -37,31 +50,106 @@ async function whoami(stub: Stub) {
           company: { id: "account-a", workosOrganisationId: "org_1", name: "Acme", portalUrl: "", billingUrl: "", accountRole: "member", permissions: [], scanEstimateCostLimitUsd: null, credits: null },
         });
       }
+      if (url.pathname === "/user_management/authorize/device") {
+        return Response.json({ device_code: "device-1", user_code: "ABCD", verification_uri: `${url.origin}/device`, expires_in: 60, interval: 0.05 });
+      }
+      if (url.pathname === "/user_management/authenticate") return Response.json({ access_token: ACCESS, refresh_token: "refresh-2", organization_id: "org_1", user: { id: "user_1" } });
       if (url.pathname === "/portal/v1/company/units") return Response.json({ units: [] });
       return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
     },
   });
+  const service = server.url.origin;
   const home = mkdtempSync(join(root, "home-"));
   mkdirSync(join(home, "secstant"));
-  const entry = { clientId: "client_1", apiUrl: "https://api.workos.invalid", organizationId: "org_1", user: { id: "user_1", email: "person@example.com", name: null }, tokens: "keychain" };
-  writeFileSync(join(home, "secstant", "credentials.json"), JSON.stringify({ version: 2, service: server.url.origin, servers: { [server.url.origin]: entry } }));
-  const started = Date.now();
+  const entry = {
+    clientId: "client_1",
+    apiUrl: "https://api.workos.invalid",
+    organizationId: "org_1",
+    user: { id: "user_1", email: "person@example.com", name: null },
+    ...(tokens === "keychain" ? { tokens } : { tokens, accessToken: ACCESS, refreshToken: "refresh-1" }),
+  };
+  writeFileSync(join(home, "secstant", "credentials.json"), JSON.stringify({ version: 2, service, servers: { [service]: entry } }));
+  const log = join(home, "keychain.log");
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "",
+    XDG_CONFIG_HOME: home,
+    SECSTANT_GH_LOGIN: "off",
+    SECSTANT_SERVICE: service,
+    SECSTANT_TEST_KEYCHAIN: JSON.stringify({ platform: "darwin", promptMs: 5_000, noticeMs: 1_000, answers: {}, ...stub, log, tokens: { "access-token": ACCESS, "refresh-token": "refresh-1" } }),
+  };
+  const calls = () => (existsSync(log) ? readFileSync(log, "utf-8").trim().split("\n") : []);
+  const started = () => calls().filter((line) => line.startsWith("start ")).map((line) => line.slice("start ".length));
+  return { env, seen, calls, started, stop: () => server.stop(true) };
+}
+
+async function finished(child: Bun.Subprocess<"ignore", "pipe", "pipe">) {
+  const since = Date.now();
+  const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return { stdout, stderr, code, seconds: (Date.now() - since) / 1000 };
+}
+
+function spawnBun(args: string[], env: Record<string, string>) {
+  return Bun.spawn([process.execPath, "--no-env-file", "--preload", STUB, ...args], { env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 20_000, killSignal: "SIGKILL" });
+}
+
+async function whoami(stub: Stub) {
+  const fixture = setup(stub);
   try {
-    const child = Bun.spawn([process.execPath, "--no-env-file", "--preload", STUB, ENTRY, "whoami", "--json"], {
-      env: {
-        PATH: process.env.PATH ?? "",
-        XDG_CONFIG_HOME: home,
-        SECSTANT_GH_LOGIN: "off",
-        SECSTANT_TEST_KEYCHAIN: JSON.stringify({ ...stub, tokens: { "access-token": ACCESS, "refresh-token": "refresh-1" } }),
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    return { stdout, stderr, code, seconds: (Date.now() - started) / 1000, seen };
+    return { ...(await finished(spawnBun([ENTRY, "whoami", "--json"], fixture.env))), seen: fixture.seen, started: fixture.started() };
   } finally {
-    await server.stop(true);
+    await fixture.stop();
   }
+}
+
+async function child(scenario: string[], stub: Stub, tokens?: "keychain" | "file") {
+  const fixture = setup(stub, tokens);
+  try {
+    const result = await finished(spawnBun([CHILD, ...scenario], fixture.env));
+    expect(result.stderr.replaceAll(NOTICE, "").trim()).toBe("");
+    return { ...result, value: JSON.parse(result.stdout), calls: fixture.calls(), started: fixture.started() };
+  } finally {
+    await fixture.stop();
+  }
+}
+
+function lines(text: string): Record<string, unknown>[] {
+  return text.trim().split("\n").map((line) => JSON.parse(line));
+}
+
+async function untilTrue(check: () => boolean) {
+  const limit = Date.now() + 10_000;
+  while (!check()) {
+    if (Date.now() > limit) throw new Error("the condition did not become true in 10 seconds");
+    await Bun.sleep(10);
+  }
+}
+
+async function mcp(stub: Stub) {
+  const fixture = setup(stub);
+  const transport = new StdioClientTransport({ command: process.execPath, args: ["--no-env-file", "--preload", STUB, ENTRY, "mcp"], env: fixture.env, stderr: "pipe" });
+  let stderr = "";
+  transport.stderr?.on("data", (chunk) => (stderr += String(chunk)));
+  const client = new Client({ name: "test", version: "1" });
+  await client.connect(transport);
+  return {
+    ...fixture,
+    account: () => client.callTool({ name: "secstant_account", arguments: {} }),
+    stderr: () => stderr,
+    stop: async () => {
+      await client.close();
+      await fixture.stop();
+    },
+  };
+}
+
+function mostOpen(calls: string[]): number {
+  let open = 0;
+  let most = 0;
+  for (const line of calls) {
+    open += line.startsWith("start ") ? 1 : -1;
+    most = Math.max(most, open);
+  }
+  return most;
 }
 
 describe("keychain prompt", () => {
@@ -70,60 +158,224 @@ describe("keychain prompt", () => {
   });
 
   test("a keychain read that a person answers after the notice delay succeeds, and the notice goes to stderr only", async () => {
-    const result = await whoami({ platform: "darwin", promptMs: 5_000, noticeMs: 100, probeMs: 0, getMs: 600 });
+    const result = await whoami({ noticeMs: 100, answers: slowReads(600) });
     expect(result.code).toBe(0);
     expect(result.seen).toContain(`Bearer ${ACCESS}`);
     expect(JSON.parse(result.stdout)).toMatchObject({ account: { name: "Acme" } });
     expect(result.stdout).not.toContain("keychain");
-    expect(result.stderr.split(NOTICE).length - 1).toBe(1);
+    expect(occurrences(result.stderr, NOTICE)).toBe(1);
   });
 
   test("a keychain read that answers before the notice delay prints no notice", async () => {
-    const result = await whoami({ platform: "darwin", promptMs: 5_000, noticeMs: 1_000, probeMs: 0, getMs: 0 });
+    const result = await whoami({});
     expect(result.code).toBe(0);
-    expect(result.stderr).not.toContain(NOTICE);
-  });
-
-  test("an unanswered prompt fails after the long bound with a message that names the prompt", async () => {
-    const result = await whoami({ platform: "darwin", promptMs: 2_000, noticeMs: 100, probeMs: 0, getMs: null });
-    expect(result.code).not.toBe(0);
-    expect(result.stdout).not.toContain(NOTICE);
-    expect(result.stdout + result.stderr).toContain("the macOS keychain prompt for secstant was not answered within 2 seconds");
-    expect(result.stdout + result.stderr).toContain("run the command again and enter your login password at the prompt");
+    expect(result.stderr).not.toContain("Waiting");
   });
 
   test("a Linux keyring read that answers after the old 5 second bound succeeds, with the Linux notice", async () => {
-    const result = await whoami({ platform: "linux", promptMs: 20_000, noticeMs: 100, probeMs: 0, getMs: 5_500 });
+    const result = await whoami({ platform: "linux", promptMs: 20_000, noticeMs: 100, answers: { [ACCESS_READ]: [5_500, 0] } });
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ account: { name: "Acme" } });
-    expect(result.stderr.split(LINUX_NOTICE).length - 1).toBe(1);
-    expect(result.stderr).not.toContain(NOTICE);
-  }, 15_000);
+    expect(occurrences(result.stderr, LINUX_NOTICE)).toBe(1);
+  }, 25_000);
 
   test("an availability probe that answers after the old 5 second bound keeps the keychain in use", async () => {
-    const result = await whoami({ platform: "linux", promptMs: 20_000, noticeMs: 100, probeMs: 5_500, getMs: 0 });
+    const result = await whoami({ platform: "linux", promptMs: 20_000, noticeMs: 100, answers: { [PROBE]: [5_500] } });
     expect(result.code).toBe(0);
     expect(result.seen).toContain(`Bearer ${ACCESS}`);
-  }, 15_000);
-
-  test("an unanswered Linux keyring prompt names the keyring and the file store", async () => {
-    const result = await whoami({ platform: "linux", promptMs: 2_000, noticeMs: 100, probeMs: 0, getMs: null });
-    expect(result.code).not.toBe(0);
-    const error = result.stderr.split("\n").find((line) => line.startsWith("error:")) ?? "";
-    expect(error).toContain("the system keyring prompt for secstant was not answered within 2 seconds");
-    expect(error).toContain("set SECSTANT_CREDENTIALS_STORE=file to keep the sign-in in a file");
-  });
-
-  test("an unanswered probe reports why the keychain cannot be used", async () => {
-    const result = await whoami({ platform: "linux", promptMs: 800, noticeMs: 100, probeMs: null, getMs: 0 });
-    expect(result.code).not.toBe(0);
-    expect(result.stderr).toContain("the sign-in is kept in the OS keychain, which cannot be used here (the system keyring prompt for secstant was not answered within");
-  });
+  }, 25_000);
 
   test("Windows gets its own notice", async () => {
-    const result = await whoami({ platform: "win32", promptMs: 5_000, noticeMs: 100, probeMs: 0, getMs: 600 });
+    const result = await whoami({ platform: "win32", noticeMs: 100, answers: slowReads(600) });
     expect(result.code).toBe(0);
-    expect(result.stderr.split(WINDOWS_NOTICE).length - 1).toBe(1);
+    expect(occurrences(result.stderr, WINDOWS_NOTICE)).toBe(1);
     expect(result.stdout).not.toContain("Waiting");
+  });
+
+  const expiries = {
+    darwin: `the macOS keychain ${EXPIRED}, and if a keychain prompt is open, enter your login password and choose Always Allow`,
+    linux: `the system keyring ${EXPIRED}, and if a keyring prompt is open, unlock the keyring, or on a machine with no desktop session, set SECSTANT_CREDENTIALS_STORE=file and then run: secstant login`,
+    win32: `the Windows credential store ${EXPIRED}, and if a Windows prompt is open, answer it`,
+  };
+  for (const [platform, message] of Object.entries(expiries)) {
+    for (const [item, answers] of [["token read", slowReads(null)], ["probe", { [PROBE]: [null] }]] as const) {
+      test(`an unanswered ${item} on ${platform} fails after the bound, says what to do and exits`, async () => {
+        const result = await whoami({ platform, promptMs: 1_000, noticeMs: 100, answers });
+        expect(result.code).toBe(1);
+        expect(result.stderr.trim().split("\n").at(-1)).toBe(`error: ${READ_FAILED}${message}`);
+        expect(JSON.parse(result.stdout)).toMatchObject({ error: `${READ_FAILED}${message}`, code: "keychain_unavailable" });
+        expect(result.seconds).toBeLessThan(5);
+      });
+    }
+  }
+
+  test("the file store route of the Linux hint works for a sign-in that is in a keyring that never answers", async () => {
+    const fixture = setup({ platform: "linux", answers: { [PROBE]: [null], ...slowReads(null) } });
+    const env = { ...fixture.env, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_NO_BROWSER: "1", SECSTANT_WORKOS_API_URL: fixture.env.SECSTANT_SERVICE };
+    try {
+      for (const command of ["login", "whoami"]) {
+        const result = await finished(spawnBun([ENTRY, command, "--json"], env));
+        expect(result.stderr).not.toContain("error:");
+        expect(result.code).toBe(0);
+      }
+      expect(fixture.started()).toEqual([]);
+    } finally {
+      await fixture.stop();
+    }
+  });
+
+  test("a keychain that refuses the probe is reported with its reason", async () => {
+    const result = await whoami({ answers: { [PROBE]: ["reject"] } });
+    expect(result.stderr).toContain("error: the sign-in is kept in the OS keychain, which cannot be used here (the keychain refused), run: secstant login");
+  });
+
+  test("a refused read ends the command at once, opens no second dialog and prints no notice", async () => {
+    const result = await whoami({ promptMs: 6_000, noticeMs: 100, answers: { [ACCESS_READ]: ["reject"], [REFRESH_READ]: [null] } });
+    expect(result.code).toBe(1);
+    expect(result.stderr.trim().split("\n").at(-1)).toBe(`error: ${READ_FAILED}the keychain refused`);
+    expect(result.stderr).not.toContain("Waiting");
+    expect(result.started).toEqual([PROBE, ACCESS_READ]);
+    expect(result.seconds).toBeLessThan(4);
+  });
+
+  test("the process exits only after a slow reader has all of the output", async () => {
+    const fixture = setup();
+    try {
+      const process = spawnBun([CHILD, "output"], fixture.env);
+      await Bun.sleep(700);
+      const { stdout, code } = await finished(process);
+      expect(stdout.length).toBe(3_000_000);
+      expect(code).toBe(3);
+    } finally {
+      await fixture.stop();
+    }
+  });
+});
+
+describe("keychain calls", () => {
+  test("concurrent reads share one call for each item, and the calls run one at a time", async () => {
+    const result = await child(["concurrent"], { answers: slowReads(100) });
+    expect(result.value).toEqual(["ok", "ok", "ok"]);
+    expect(result.started).toEqual([PROBE, ACCESS_READ, REFRESH_READ]);
+    expect(mostOpen(result.calls)).toBe(1);
+  });
+
+  test("a read asked for after a write does not share the read from before it", async () => {
+    const result = await child(["rewrite"], { answers: { "set refresh-token": [300], [ACCESS_READ]: [600, 0] } });
+    expect(result.value).toEqual(["ok", "ok", "ok"]);
+    expect(mostOpen(result.calls)).toBe(1);
+    expect(result.started.filter((call) => call.endsWith("access-token"))).toEqual([ACCESS_READ, "set access-token", ACCESS_READ]);
+  });
+
+  test("a read repeated while its expired dialog is open joins that dialog", async () => {
+    const result = await child(["twice"], { promptMs: 1_000, answers: { [ACCESS_READ]: [1_500] } });
+    expect(result.value).toEqual([expect.stringContaining(EXPIRED), "ok"]);
+    expect(result.started).toEqual([PROBE, ACCESS_READ, REFRESH_READ]);
+  });
+
+  test("a probe that expired is not remembered, and the next read uses the keychain", async () => {
+    const result = await child(["twice"], { promptMs: 1_000, answers: { [PROBE]: [1_300] } });
+    expect(result.value).toEqual([expect.stringContaining(EXPIRED), "ok"]);
+  });
+
+  test("a probe with a definite answer is remembered", async () => {
+    const refused = await child(["twice"], { answers: { [PROBE]: ["reject"] } });
+    expect(refused.started).toEqual([PROBE]);
+    const available = await child(["twice"], {});
+    expect(available.started.filter((call) => call === PROBE)).toHaveLength(1);
+  });
+
+  test("an unanswered keychain write expires and the sign-in goes to the file", async () => {
+    const result = await child(["write"], { promptMs: 300, noticeMs: 5_000, answers: { "set refresh-token": [null] } });
+    expect(result.value).toBe("file");
+    expect(result.seconds).toBeLessThan(5);
+  });
+
+  test("an unanswered keychain delete expires and is reported", async () => {
+    const result = await child(["remove"], { promptMs: 300, noticeMs: 5_000, answers: { "delete access-token": [null] } });
+    expect(result.value).toBe(false);
+    expect(result.seconds).toBeLessThan(5);
+  });
+});
+
+describe("keychain notice in an MCP server", () => {
+  test("the notice prints once for each tool call, after the one at the start", async () => {
+    const server = await mcp({ noticeMs: 100, answers: slowReads(300) });
+    try {
+      await untilTrue(() => server.seen.length === 1);
+      expect(occurrences(server.stderr(), NOTICE)).toBe(1);
+      for (const expected of [2, 3]) {
+        expect((await server.account()).isError).toBeFalsy();
+        await untilTrue(() => occurrences(server.stderr(), NOTICE) >= expected);
+        expect(occurrences(server.stderr(), NOTICE)).toBe(expected);
+      }
+    } finally {
+      await server.stop();
+    }
+  }, 20_000);
+
+  test("a keychain that answers before the notice delay leaves no notice behind", async () => {
+    const server = await mcp({ noticeMs: 500 });
+    try {
+      expect((await server.account()).isError).toBeFalsy();
+      await Bun.sleep(900);
+      expect(server.stderr()).not.toContain("Waiting");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("a tool call during the check at the start opens one dialog at a time", async () => {
+    const server = await mcp({ noticeMs: 100, answers: slowReads(300) });
+    try {
+      expect((await server.account()).isError).toBeFalsy();
+      expect(server.started().slice(0, 3)).toEqual([PROBE, ACCESS_READ, REFRESH_READ]);
+      expect(mostOpen(server.calls())).toBe(1);
+    } finally {
+      await server.stop();
+    }
+  }, 20_000);
+});
+
+describe("credentials lock", () => {
+  async function contend(holdMs: number, timing: Partial<typeof lockTiming>) {
+    const fixture = setup();
+    const env = { ...fixture.env, SECSTANT_TEST_LOCK: JSON.stringify(timing) };
+    try {
+      const holder = finished(spawnBun([CHILD, "hold", String(holdMs)], env));
+      await untilTrue(() => existsSync(join(env.XDG_CONFIG_HOME, "secstant", "credentials.json.lock")));
+      const waiter = finished(spawnBun([CHILD, "wait"], env));
+      const [held, waited] = await Promise.all([holder, waiter]);
+      expect([held.code, waited.code]).toEqual([0, 0]);
+      return { held: lines(held.stdout), waited: lines(waited.stdout) };
+    } finally {
+      await fixture.stop();
+    }
+  }
+
+  test("a holder longer than the stale limit keeps the lock, and its heartbeat ends with it", async () => {
+    const { held, waited } = await contend(2_500, { staleMs: 800, heartbeatMs: 100, waitMs: 15_000 });
+    expect(waited).toHaveLength(2);
+    expect(Number(waited[0].entered)).toBeGreaterThanOrEqual(Number(held[1].released));
+    expect(held[0].heartbeats).toBe(1);
+    expect(held[2].heartbeats).toBe(0);
+  }, 20_000);
+
+  test("a waiter gives up at the wait limit", async () => {
+    const { waited } = await contend(3_000, { waitMs: 500 });
+    expect(waited).toEqual([{ result: expect.stringContaining("stayed locked"), waited: expect.any(Number) }]);
+    expect(Number(waited[0].waited)).toBeGreaterThanOrEqual(500);
+    expect(Number(waited[0].waited)).toBeLessThan(2_500);
+  }, 20_000);
+
+  test("the wait limit outlasts a holder whose every keychain call is answered at the last moment", () => {
+    expect(lockTiming).toEqual({ staleMs: 60_000, heartbeatMs: 15_000, waitMs: 1_080_000 });
+    expect(lockTiming.waitMs).toBeGreaterThan(LOCK_HOLDER_KEYCHAIN_CALLS * keychainTiming.promptMs + 30_000);
+  });
+
+  test("the longest refresh makes the number of keychain calls that the wait limit counts", async () => {
+    const result = await child(["renew", ACCESS], { answers: { "set access-token": [0, 0, "reject"] } });
+    expect(result.value).toEqual([true, 2, "file"]);
+    expect(result.started).toHaveLength(LOCK_HOLDER_KEYCHAIN_CALLS);
   });
 });
