@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chownSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { io, readJsonEntry, withEntry, withoutEntry, writeJsonFile, type JsonEntryLocation } from "../src/service/json-entry";
 
 const root = mkdtempSync(join(tmpdir(), "secstant-json-entry-"));
@@ -138,6 +138,50 @@ describe("a file that cannot be edited safely", () => {
       expect(siblings(location)).toEqual(["mcp.json"]);
     }
   });
+
+  test("a change that keeps the length is noticed", () => {
+    for (const inPlace of [false, true]) {
+      const location = at('{"a":1}');
+      const file = readJsonEntry(location);
+      if (inPlace) spy(io, "uid").mockReturnValue(-1);
+      writeFileSync(location.path, '{"b":1}');
+      expect(() => writeJsonFile(file, '{"ours":1}')).toThrow("try again");
+      expect(readFileSync(location.path, "utf8")).toBe('{"b":1}');
+    }
+  });
+
+  test("a pipe that replaces the file during the write is refused without blocking", async () => {
+    const script = join(mkdtempSync(join(root, "script-")), "swap.ts");
+    writeFileSync(
+      script,
+      `import { rmSync, writeSync } from "node:fs";
+import { io, readJsonEntry, writeJsonFile } from ${JSON.stringify(resolve(import.meta.dir, "../src/service/json-entry"))};
+const [path, step] = process.argv.slice(2);
+const file = readJsonEntry({ path, key: "servers", name: "secstant", comments: true });
+const swap = () => {
+  rmSync(path);
+  Bun.spawnSync(["mkfifo", path]);
+};
+if (step === "before") swap();
+else if (step === "during") io.writeSync = ((...args) => (swap(), writeSync(...args))) as typeof writeSync;
+else {
+  io.uid = () => (swap(), -1);
+}
+try {
+  writeJsonFile(file, '{"ours":1}');
+} catch (error) {
+  console.log((error as Error).message);
+}
+`,
+    );
+    for (const step of ["before", "during", "in place"]) {
+      const location = at("{}");
+      const child = Bun.spawn([process.execPath, script, location.path, step], { stdout: "pipe", stderr: "inherit", timeout: 5_000 });
+      expect([step, await new Response(child.stdout).text()]).toEqual([step, `${location.path} is not a regular file\n`]);
+      expect(siblings(location)).toEqual(["mcp.json"]);
+      expect(statSync(location.path).isFIFO()).toBe(true);
+    }
+  }, 20_000);
 
   test("a change made while the temporary file is written is kept", () => {
     const location = at("{}");

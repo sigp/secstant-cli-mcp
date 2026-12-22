@@ -1,6 +1,6 @@
 // A fake Codex, VS Code or Antigravity CLI. Like the real ones, an add replaces an existing entry,
 // and the Codex list merges the project it runs in while add and remove change the user's file.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 const binary = basename(process.argv[1]!);
@@ -8,7 +8,7 @@ const args = process.argv.slice(2);
 const bin = dirname(process.argv[1]!);
 const home = readFileSync(join(bin, "home"), "utf8");
 appendFileSync(join(bin, `${binary}.calls`), `${args.join(" ")}\n`);
-if (binary === "codex") appendFileSync(join(bin, "codex.cwds"), `${process.cwd()} ${process.env.CODEX_HOME ?? "-"}\n`);
+if (binary === "codex") appendFileSync(join(bin, "codex.cwds"), `${process.cwd()} ${process.env.PWD} ${process.env.CODEX_HOME ?? "-"}\n`);
 if (existsSync(join(bin, `${binary}.broken`))) {
   process.stderr.write("cannot write the configuration\n");
   process.exit(5);
@@ -23,14 +23,23 @@ function writeJson(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value, null, 2));
 }
 
+// The nearest project configuration at or above a directory, within the test home.
+function projectServers(start: string): Record<string, unknown> {
+  const top = realpathSync(home);
+  for (let directory = existsSync(start) ? realpathSync(start) : "/"; directory.startsWith(top); directory = dirname(directory)) {
+    const path = join(directory, ".codex", "config.toml");
+    if (!existsSync(path)) continue;
+    const { mcp_servers } = Bun.TOML.parse(readFileSync(path, "utf8")) as { mcp_servers: Record<string, { command: string; args: string[] }> };
+    return Object.fromEntries(Object.entries(mcp_servers).map(([name, entry]) => [name, { type: "stdio", ...entry, env: null, env_vars: [], cwd: null }]));
+  }
+  return {};
+}
+
 if (binary === "codex") {
-  const path = join(home, ".codex", "servers.json");
+  const path = join(process.env.CODEX_HOME ?? join(home, ".codex"), "servers.json");
   const servers = readJson(path, {});
   if (args[1] === "list") {
-    let project = {};
-    for (let directory = process.cwd(); directory !== dirname(directory); directory = dirname(directory)) {
-      if (directory !== home) project = { ...readJson(join(directory, ".codex", "servers.json"), {}), ...project };
-    }
+    const project = { ...projectServers(process.env.PWD ?? ""), ...projectServers(process.cwd()) };
     process.stdout.write(JSON.stringify(Object.entries({ ...servers, ...project }).map(([name, { enabled = true, ...transport }]) => ({ name, enabled, transport }))));
   } else if (args[1] === "add") {
     const [command, ...rest] = args.slice(args.indexOf("--") + 1);

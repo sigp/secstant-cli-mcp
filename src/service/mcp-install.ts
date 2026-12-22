@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { ToolError, UsageError } from "../kernel/errors";
 import { readJsonEntry, withEntry, withoutEntry, writeJsonFile, type JsonEntryFile, type JsonEntryLocation } from "./json-entry";
@@ -149,10 +149,10 @@ function run(command: string, args: string[], options: { cwd?: string; env?: Nod
 }
 
 // Codex merges the .codex directory of the project it runs in, while its remove command changes only the user's file.
+// No project holds the root directory.
 function runCodex(codex: string, args: string[]): RunResult {
-  const home = codexHome();
-  const cwd = statSync(home, { throwIfNoEntry: false })?.isDirectory() ? home : homedir();
-  return run(resolve(codex), args, { cwd, env: { ...process.env, PWD: cwd, ...(process.env.CODEX_HOME ? { CODEX_HOME: home } : {}) } });
+  const cwd = parse(process.cwd()).root;
+  return run(resolve(codex), args, { cwd, env: { ...process.env, PWD: cwd, ...(process.env.CODEX_HOME ? { CODEX_HOME: codexHome() } : {}) } });
 }
 
 function failureCode(client: ClientId): string {

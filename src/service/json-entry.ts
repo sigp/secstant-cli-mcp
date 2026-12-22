@@ -83,19 +83,26 @@ function located(at: JsonEntryLocation, text: string): Pick<JsonEntryFile, "root
   return { root, entries, property, value: value ? getNodeValue(value) : undefined };
 }
 
-// Reading a pipe would block, and replacing a device would remove it.
-function requireRegularFile(path: string): Stats | null {
-  const stats = statSync(path, { throwIfNoEntry: false }) ?? null;
-  if (stats && !stats.isFile()) throw new Error(`${path} is not a regular file`);
-  return stats;
+// O_NONBLOCK keeps a pipe from blocking the open, so that its type can be refused.
+function openRegular(path: string, access: number): number {
+  const descriptor = openSync(path, access | (constants.O_NONBLOCK ?? 0));
+  if (fstatSync(descriptor).isFile()) return descriptor;
+  closeSync(descriptor);
+  throw new Error(`${path} is not a regular file`);
 }
 
 function contentOf(path: string): Buffer | null {
+  let descriptor: number;
   try {
-    return readFileSync(path);
+    descriptor = openRegular(path, constants.O_RDONLY);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     return null;
+  }
+  try {
+    return readFileSync(descriptor);
+  } finally {
+    closeSync(descriptor);
   }
 }
 
@@ -105,7 +112,6 @@ function requireUnchanged(path: string, original: Buffer | null): void {
 }
 
 export function readJsonEntry(at: JsonEntryLocation): JsonEntryFile {
-  requireRegularFile(at.path);
   const original = contentOf(at.path);
   const decoded = original ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original) : "";
   const bom = decoded.startsWith(BOM) ? BOM : "";
@@ -204,7 +210,7 @@ function writeAll(descriptor: number, bytes: Uint8Array): void {
 }
 
 function overwrite(path: string, original: Buffer, bytes: Uint8Array): void {
-  const descriptor = openSync(path, "r+");
+  const descriptor = openRegular(path, constants.O_RDWR);
   try {
     try {
       writeAll(descriptor, bytes);
@@ -257,7 +263,7 @@ function setGroup(descriptor: number, gid: number): boolean {
 
 export function writeJsonFile(file: JsonEntryFile, content: string): void {
   const target = writeTarget(file.path);
-  const current = requireRegularFile(target);
+  const current = statSync(target, { throwIfNoEntry: false }) ?? null;
   mkdirSync(dirname(target), { recursive: true });
   accessSync(dirname(target), constants.W_OK | constants.X_OK);
   if (current) accessSync(target, constants.W_OK);

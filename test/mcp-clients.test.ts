@@ -525,53 +525,44 @@ describe("Codex in a project with its own secstant entry", () => {
   const own = { type: "stdio", command: process.execPath, args: ARGS, env: null, env_vars: [], cwd: null };
   const another = { ...own, command: "/opt/other/secstant" };
 
-  test("uninstall keeps the user's entry of another executable", async () => {
+  function withProject(entry: { command: string; args: string[] }) {
     const host = machine(["codex"]);
     const project = join(host.home, "project");
-    writeFile(join(project, ".codex", "servers.json"), JSON.stringify({ secstant: own }));
-    writeFile(join(host.home, ".codex", "servers.json"), JSON.stringify({ secstant: another }));
-    const result = await secstant(host, ["mcp", "uninstall", "--client", "codex", "--json"], { cwd: project });
-    expect(outcomes(result)).toEqual({ codex: "kept" });
-    expect(host.codexServers()).toEqual({ secstant: another });
-  });
+    writeFile(join(project, ".codex", "config.toml"), `[mcp_servers.secstant]\ncommand = ${JSON.stringify(entry.command)}\nargs = ${JSON.stringify(entry.args)}\n`);
+    for (const name of ["tmp", "codex-home"]) mkdirSync(join(project, name));
+    return { host, project };
+  }
 
-  test("a temporary directory inside the project changes nothing", async () => {
-    const host = machine(["codex"]);
-    const project = join(host.home, "project");
-    const temporary = join(project, "tmp");
-    mkdirSync(temporary, { recursive: true });
-    writeFile(join(project, ".codex", "servers.json"), JSON.stringify({ secstant: own }));
-    writeFile(join(host.home, ".codex", "servers.json"), JSON.stringify({ secstant: another }));
-    const result = await secstant(host, ["mcp", "uninstall", "--client", "codex", "--json"], { cwd: project, env: { TMPDIR: temporary } });
-    expect(outcomes(result)).toEqual({ codex: "kept" });
-    expect(host.codexServers()).toEqual({ secstant: another });
-  });
-
-  test("codex runs in its own directory, or in the home directory before that exists", async () => {
-    const host = machine(["codex"]);
-    const project = join(host.home, "project");
-    mkdirSync(project);
-    const first = await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project });
-    expect(outcomes(first)).toEqual({ codex: "added" });
-    const custom = join(project, "codex-home");
-    mkdirSync(custom);
-    expect(outcomes(await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project, env: { CODEX_HOME: "codex-home" } }))).toEqual({
-      codex: "already_configured",
+  const places: Record<string, (project: string) => { cwd?: string; env?: Record<string, string> }> = {
+    "the current directory": (project) => ({ cwd: project }),
+    PWD: (project) => ({ env: { PWD: project } }),
+    TMPDIR: (project) => ({ env: { TMPDIR: join(project, "tmp") } }),
+    CODEX_HOME: (project) => ({ env: { CODEX_HOME: join(project, "codex-home") } }),
+  };
+  for (const [place, options] of Object.entries(places)) {
+    test(`only the user's entry counts with ${place} inside the project`, async () => {
+      for (const [mine, theirs, command, outcome] of [
+        [another, own, "uninstall", "kept"],
+        [undefined, another, "install", "added"],
+      ] as const) {
+        const { host, project } = withProject(theirs);
+        const chosen = { cwd: host.home, ...options(project) };
+        const servers = join(chosen.env?.CODEX_HOME ?? join(host.home, ".codex"), "servers.json");
+        writeFile(servers, JSON.stringify(mine ? { secstant: mine } : {}));
+        const result = await secstant(host, ["mcp", command, "--client", "codex", "--json"], chosen);
+        expect(outcomes(result)).toEqual({ codex: outcome });
+        expect(JSON.parse(readFileSync(servers, "utf8"))).toEqual({ secstant: mine ?? own });
+      }
     });
-    expect(readFileSync(join(host.bin, "codex.cwds"), "utf8").trim().split("\n")).toEqual([
-      `${realpathSync(host.home)} -`,
-      `${realpathSync(host.home)} -`,
-      `${realpathSync(custom)} ${realpathSync(custom)}`,
-    ]);
-  });
+  }
 
-  test("install adds the user's entry whatever the project holds", async () => {
-    const host = machine(["codex"]);
-    const project = join(host.home, "project");
-    writeFile(join(project, ".codex", "servers.json"), JSON.stringify({ secstant: another }));
-    const result = await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project });
-    expect(outcomes(result)).toEqual({ codex: "added" });
-    expect(host.codexServers()).toEqual({ secstant: own });
+  test("codex runs in the root directory, with a relative CODEX_HOME resolved", async () => {
+    const { host, project } = withProject(another);
+    const added = await secstant(host, ["mcp", "install", "--client", "codex", "--json"], { cwd: project, env: { CODEX_HOME: "codex-home" } });
+    expect(outcomes(added)).toEqual({ codex: "added" });
+    await secstant(host, ["mcp", "uninstall", "--client", "codex"], { cwd: project });
+    const custom = `/ / ${realpathSync(join(project, "codex-home"))}`;
+    expect(readFileSync(join(host.bin, "codex.cwds"), "utf8").trim().split("\n")).toEqual([custom, custom, "/ / -"]);
   });
 });
 
