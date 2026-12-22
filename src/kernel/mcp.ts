@@ -45,8 +45,9 @@ function textResult(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value) }] };
 }
 
-function errorResult(error: unknown): CallToolResult {
-  return { isError: true, content: [{ type: "text", text: JSON.stringify(errorBody(error)) }] };
+function errorResult(error: unknown, warnings: readonly string[]): CallToolResult {
+  const body = errorBody(error);
+  return { isError: true, content: [{ type: "text", text: JSON.stringify(warnings.length > 0 ? { ...body, warnings } : body) }] };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -65,7 +66,7 @@ export abstract class McpSessionBase<C extends ToolCallContext> {
       return textResult(context.warnings.length > 0 && isRecord(value) ? { ...value, warnings: context.warnings } : value);
     } catch (error) {
       this.failed(error);
-      return errorResult(error);
+      return errorResult(error, context.warnings);
     }
   }
 }

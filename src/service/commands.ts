@@ -96,7 +96,7 @@ import {
   removeExecutable,
   removeFromClaudeCode,
 } from "./mcp-install";
-import { configDir, storedServices } from "./credentials";
+import { configDir, pocAccess, readSignIn, storedServices } from "./credentials";
 import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
 import { requireMinimumVersion, update } from "./update";
 import { pocCommands, refreshAccessFlags, pocFlag } from "./poc-commands";
@@ -163,10 +163,15 @@ const authCommands: CommandSpec<ServiceContext>[] = [
     positionals: { max: 0 },
     async run(context, input) {
       const { baseUrl } = context.resolveService();
+      const before = readSignIn(baseUrl);
       await context
         .serviceAuth(baseUrl)
         .signIn(context.terminalSignIn({ openBrowser: !input.flag("no-browser"), completed: undefined }));
-      await refreshAccessFlags(context).catch((error) => context.warn(`could not check the PoC access of this sign-in (${errorText(error)}), the PoC commands keep their stored visibility`));
+      await refreshAccessFlags(context).catch((error) => {
+        if (pocAccess(before) && before?.user.id === readSignIn(baseUrl)?.user.id) {
+          context.warn(`could not check the PoC access of this sign-in (${errorText(error)}), run secstant login again to check it`);
+        }
+      });
       await showAccount(context);
     },
   },
@@ -1236,7 +1241,9 @@ export const mcpCommands: CommandSpec<ServiceContext>[] = [
         instructions: SERVICE_MCP_INSTRUCTIONS,
         register: (server) => registerServiceTools(server, session),
         initialized: () =>
-          void session.refreshPocAccess().catch((error) => process.stderr.write(`secstant mcp: could not check the PoC access of the stored sign-in (${errorText(error)}), the PoC tools keep their stored visibility\n`)),
+          void session.refreshPocAccess().catch((error) => {
+            if (session.pocGate.open) process.stderr.write(`secstant mcp: could not check the PoC access of the stored sign-in (${errorText(error)}), the PoC tools keep their stored visibility\n`);
+          }),
       });
     },
   },

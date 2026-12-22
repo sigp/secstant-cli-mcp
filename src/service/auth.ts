@@ -3,6 +3,7 @@ import { openBrowser } from "../kernel/output";
 import {
   SignInError,
   accessFlagsOf,
+  pocAccess,
   readCredentials,
   readSignIn,
   removeCredentials,
@@ -474,26 +475,30 @@ export class ServiceAuth implements RequestAuth {
 
   async useAccount(account: string): Promise<string | null> {
     await this.authorization();
+    const before = pocAccess(this.stored());
     const switched = await withCredentialsLock(async () => {
       const stored = await this.credentials();
       if (!stored) return null;
       const accounts = await this.accounts(stored.accessToken);
       if (!accounts) throw new SignInError("accounts_unavailable", `${serviceLabel(this.baseUrl)} does not list accounts`);
       const chosen = this.named(accounts, account);
-      if (chosen.workosOrganisationId === stored.organizationId) return { moved: null };
+      if (chosen.workosOrganisationId === stored.organizationId) return { current: stored, moved: false };
       const moved = { ...stored, ...(await this.move(stored, chosen)) };
       await writeCredentials(this.baseUrl, moved, true);
-      return { moved };
+      return { current: moved, moved: true };
     });
     if (!switched) {
       await this.signIn(this.interactive(), account);
       return null;
     }
-    if (!switched.moved) return null;
-    const read = await this.readAccessFlags(switched.moved);
-    if (typeof read === "string") return `could not check the PoC access of this sign-in (${read}), the PoC tools keep their stored visibility`;
-    await writeAccessFlags(this.baseUrl, switched.moved, read);
-    return null;
+    if (!switched.moved && this.stored()?.poc !== undefined) return null;
+    const read = await this.readAccessFlags(switched.current);
+    if (typeof read !== "string") {
+      await writeAccessFlags(this.baseUrl, switched.current, read);
+      return null;
+    }
+    if (!before || pocAccess(this.stored())) return null;
+    return `could not check the PoC access of this sign-in (${read}), the PoC tools stay hidden until secstant login or an MCP restart`;
   }
 
   async signOut(): Promise<SignOutResult> {

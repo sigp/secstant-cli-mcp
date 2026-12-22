@@ -305,11 +305,11 @@ describe("poc tool registration", () => {
       organizationOf.set(access, organizationId);
       return access;
     };
-    const state: { staff: boolean; poc?: boolean; meReads: number; accounts: { id: string; name: string; workosOrganisationId: string }[] | null; meFailsFor: Set<string> } = {
+    const state: { staff: boolean; poc?: boolean; meReads: number; accounts: { id: string; name: string; workosOrganisationId: string }[] | null; fault: boolean } = {
       staff: true,
       meReads: 0,
       accounts: null,
-      meFailsFor: new Set(),
+      fault: false,
     };
     const fetchStub = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
@@ -326,11 +326,12 @@ describe("poc tool registration", () => {
       if (url.pathname === "/portal/v1/accounts") {
         return state.accounts ? Response.json({ accounts: state.accounts }) : Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
       }
-      if (url.pathname === "/portal/v1/company") return Response.json({ user: {}, company: { id: "account-a", name: "Acme" } });
+      const unavailable = () => Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 });
+      if (url.pathname === "/portal/v1/company") return state.fault ? unavailable() : Response.json({ user: {}, company: { id: "account-a", name: "Acme" } });
       if (url.pathname === "/portal/v1/company/units") return Response.json({ units: [] });
       if (url.pathname === "/portal/v1/me") {
         state.meReads += 1;
-        if (state.meFailsFor.has(organizationId)) return Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 });
+        if (state.fault) return unavailable();
         return Response.json({ workosUserId: "user_1", staff: state.staff, ...(state.poc === undefined ? {} : { poc: state.poc }) });
       }
       if (url.pathname === "/portal/v1/company/scans") return Response.json({ scans: [], limit: 20, offset: 0 });
@@ -413,24 +414,57 @@ describe("poc tool registration", () => {
     }
   });
 
-  test("an account switch whose PoC access cannot be checked warns in the result and hides the tools from a member", async () => {
-    const member = signingIn();
-    member.state.staff = false;
-    member.state.poc = true;
-    const mcp = await connect({ staff: null, service: member.service });
-    spyOn(mcp.session.context(), "serviceAuth").mockReturnValue(member.auth);
-    await mcp.call("secstant_scan_list", {});
-    expect(await mcp.tools()).toContain("secstant_poc_start");
-    member.state.accounts = [
+  function freshContexts(mcp: Connected, signIn: ReturnType<typeof signingIn>): void {
+    mcp.session.context = () => {
+      const context = ServiceSession.prototype.context.call(mcp.session);
+      context.service = async () => signIn.service;
+      spyOn(context, "serviceAuth").mockReturnValue(signIn.auth);
+      return context;
+    };
+  }
+
+  async function switchDuringFault(poc: boolean) {
+    const signIn = signingIn();
+    signIn.state.staff = false;
+    signIn.state.poc = poc;
+    const mcp = await connect({ staff: null, service: signIn.service });
+    freshContexts(mcp, signIn);
+    expect((await mcp.call("secstant_scan_list", {})).isError).toBe(false);
+    signIn.state.accounts = [
       { id: "account-a", name: "Acme", workosOrganisationId: "org_1" },
       { id: "account-b", name: "Beta", workosOrganisationId: "org_2" },
     ];
-    member.state.meFailsFor.add("org_2");
-    const switched = await mcp.call("secstant_account", { account: "Beta" });
-    expect(switched.isError).toBe(false);
-    expect(switched.body.warnings).toEqual([expect.stringContaining("could not check the PoC access of this sign-in")]);
-    expect(JSON.stringify(switched.body.warnings)).toContain("portal_unavailable");
-    expect((await mcp.tools()).filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
+    const listedBefore = await mcp.tools();
+    signIn.state.fault = true;
+    const failed = await mcp.call("secstant_account", { account: "Beta" });
+    signIn.state.fault = false;
+    const listedDuring = await mcp.tools();
+    const reads = signIn.state.meReads;
+    const retried = await mcp.call("secstant_account", { account: "Beta" });
+    return { listedBefore, failed, listedDuring, retried, retryReads: signIn.state.meReads - reads, listedAfter: await mcp.tools() };
+  }
+
+  test("a member's account switch during a Portal fault reports the warning with the error, and a retry reads /me and restores the tools", async () => {
+    const member = await switchDuringFault(true);
+    expect(member.listedBefore).toContain("secstant_poc_start");
+    expect(member.failed.isError).toBe(true);
+    expect(member.failed.body.code).toBe("portal_unavailable");
+    expect(member.failed.body.warnings).toEqual([expect.stringContaining("could not check the PoC access of this sign-in")]);
+    expect(member.failed.body.warnings[0]).toContain("the PoC tools stay hidden until secstant login or an MCP restart");
+    expect(member.listedDuring.filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
+    expect(member.retried.isError).toBe(false);
+    expect(member.retryReads).toBe(1);
+    expect(member.listedAfter).toContain("secstant_poc_start");
+  });
+
+  test("a customer's account switch during a Portal fault shows no PoC text", async () => {
+    const customer = await switchDuringFault(false);
+    expect(customer.failed.isError).toBe(true);
+    expect(customer.failed.body.warnings).toBeUndefined();
+    expect(JSON.stringify(customer.failed.body).toLowerCase()).not.toContain("poc");
+    expect(customer.retried.isError).toBe(false);
+    expect(JSON.stringify(customer.retried.body).toLowerCase()).not.toContain("poc");
+    expect(customer.listedAfter.filter((name) => name.startsWith("secstant_poc_"))).toEqual([]);
   });
 
   async function stdio(staffCached: boolean, staffNow: boolean, pocCached?: boolean, pocNow?: boolean) {

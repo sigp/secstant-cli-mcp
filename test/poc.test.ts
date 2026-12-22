@@ -817,7 +817,10 @@ describe("poc access flag", () => {
     expect(list.out.toLowerCase()).not.toContain("staff");
   });
 
-  async function login(args: string[], me: (organizationId: string) => Response): Promise<{ out: string; code: number; help: string; meReads: string[] }> {
+  type MeReply = (organizationId: string) => Response;
+
+  async function login(args: string[], me: MeReply, prior?: { args: string[]; me: MeReply }): Promise<{ out: string; code: number; help: string; meReads: string[]; priorOut: string }> {
+    let step = prior ?? { args, me };
     const home = mkdtempSync(join(tmpdir(), "secstant-login-"));
     const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
     const organizationOf = new Map<string, string>();
@@ -844,7 +847,7 @@ describe("poc access flag", () => {
         if (!organizationId) return Response.json({ error: { code: "expired", message: "no" } }, { status: 401 });
         if (url.pathname === "/portal/v1/accounts") {
           const accounts = [{ id: "account-a", name: "Acme", workosOrganisationId: "org_a" }, { id: "account-b", name: "Beta", workosOrganisationId: "org_b" }];
-          return Response.json({ accounts: args.includes("--account") ? accounts : accounts.slice(0, 1) });
+          return Response.json({ accounts: step.args.includes("--account") ? accounts : accounts.slice(0, 1) });
         }
         if (url.pathname === "/portal/v1/company") {
           const beta = organizationId === "org_b";
@@ -856,7 +859,7 @@ describe("poc access flag", () => {
         if (url.pathname === "/portal/v1/company/units") return Response.json({ units: [] });
         if (url.pathname === "/portal/v1/me") {
           meReads.push(organizationId);
-          return me(organizationId);
+          return step.me(organizationId);
         }
         return Response.json({ error: { code: "not_found", message: "Not found" } }, { status: 404 });
       },
@@ -876,9 +879,17 @@ describe("poc access flag", () => {
       return { out, code: await child.exited };
     };
     try {
+      let priorOut = "";
+      if (prior) {
+        const first = await run(["login", "--no-browser", ...prior.args]);
+        expect(first.code).toBe(0);
+        priorOut = first.out;
+        meReads.length = 0;
+        step = { args, me };
+      }
       const signedIn = await run(["login", "--no-browser", ...args]);
       const help = await run(["--help"]);
-      return { ...signedIn, help: help.out, meReads };
+      return { ...signedIn, help: help.out, meReads, priorOut };
     } finally {
       await server.stop(true);
       rmSync(home, { recursive: true, force: true });
@@ -897,15 +908,33 @@ describe("poc access flag", () => {
     });
   }
 
-  test("secstant login --account warns when the PoC access of the new account cannot be checked", async () => {
-    const result = await login(["--account", "Beta"], (organizationId) =>
-      organizationId === "org_b" ? Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 }) : Response.json({ workosUserId: "user_1", staff: false, poc: true }),
-    );
+  const unavailable = () => Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 });
+
+  for (const [first, second] of [[[], []], [["--account", "Acme"], ["--account", "Beta"]]]) {
+    const label = `secstant login ${second.join(" ")}`.trim();
+
+    test(`${label} warns a member when the PoC access cannot be checked`, async () => {
+      const result = await login(second, unavailable, { args: first, me: () => Response.json({ workosUserId: "user_1", staff: false, poc: true }) });
+      expect(result.code).toBe(0);
+      expect(result.meReads.length).toBeGreaterThan(0);
+      expect(result.out).toContain("could not check the PoC access of this sign-in");
+      expect(result.out).toContain("PoC access could not be checked");
+    });
+
+    test(`${label} shows a customer no PoC text when /me fails`, async () => {
+      const result = await login(second, unavailable, { args: first, me: () => Response.json({ workosUserId: "user_1", staff: false, poc: false }) });
+      expect(result.code).toBe(0);
+      expect(result.meReads.length).toBeGreaterThan(0);
+      expect(result.priorOut.toLowerCase()).not.toContain("poc");
+      expect(result.out.toLowerCase()).not.toContain("poc");
+      expect(result.help).not.toContain("poc");
+    });
+  }
+
+  test("a first secstant login shows no PoC text when /me fails", async () => {
+    const result = await login([], unavailable);
     expect(result.code).toBe(0);
-    expect(result.meReads.every((organizationId) => organizationId === "org_b")).toBe(true);
-    expect(result.out).toContain("could not check the PoC access of this sign-in");
-    expect(result.out).toContain("PoC access could not be checked");
-    expect(result.help).not.toContain("poc");
+    expect(result.out.toLowerCase()).not.toContain("poc");
   });
 
   test("a non-staff user sees poc as an unknown command, and a typed command still has its help", async () => {
