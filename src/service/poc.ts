@@ -17,6 +17,7 @@ import {
   type ServiceClient,
   type Severity,
   type PocScanFindings,
+  type PocLanguage,
 } from "./api";
 import {
   FINDING_KEY,
@@ -798,6 +799,7 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
 }
 
 const LANGUAGE_UNCLEAR = "poc_language_unclear";
+const LANGUAGE_NAMES: Record<PocLanguage, string> = { rust: "Rust", go: "Go" };
 
 function languageProblem(findingKey: string, references: readonly PocCodeReference[]): string | null {
   const language = findingLanguage(references);
@@ -808,7 +810,7 @@ function languageProblem(findingKey: string, references: readonly PocCodeReferen
 }
 
 export function notReadyCode(problems: readonly string[]): string {
-  return problems.length > 0 && problems.every((problem) => problem.includes(`: ${LANGUAGE_UNCLEAR}, `)) ? LANGUAGE_UNCLEAR : "triage_incomplete";
+  return problems.some((problem) => problem.includes(`: ${LANGUAGE_UNCLEAR}, `)) ? LANGUAGE_UNCLEAR : "triage_incomplete";
 }
 
 export function selectedFindings(gathered: Gathered): { finding: TriageFinding; candidate: Candidate }[] {
@@ -923,6 +925,10 @@ export async function targetAccess(cloneUrl: string, token: string | null, fetch
   return access.get("target") ?? null;
 }
 
+function asRustPatchV1(request: PocJobRequest): PocJobRequest {
+  return { ...request, format: "rust-patch-v1", findings: request.findings.map(({ language: _language, ...finding }) => finding) };
+}
+
 function withLanguage({ finding_key, ...rest }: PocFindingRequest): PocFindingRequest {
   const language = findingLanguage(rest.code_references);
   return { finding_key, ...(language === "rust" || language === "go" ? { language } : {}), ...rest };
@@ -972,7 +978,7 @@ export async function planJobs(
   for (const [key, group] of groups) {
     const codebase = triage.codebases.find((entry) => entry.key === key)!;
     const job = triage.jobs.find((entry) => entry.codebase === key);
-    const format = job?.request.format ?? (group.every((finding) => findingLanguage(finding.code_references) === "rust") ? "rust-patch-v1" : "patch-v2");
+    const format = job?.request.format ?? "patch-v2";
     const findings = format === "patch-v2" ? group.map(withLanguage) : group;
     const token = access.get(key) ?? null;
     const request: PocJobRequest = {
@@ -1019,7 +1025,8 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
   const triage = readTriage(triagePath);
   const resent = new Set(triage.jobs.filter((entry) => !entry.poc_job_id).map((entry) => entry.codebase));
   const results: SubmittedJob[] = [];
-  for (const job of planned) {
+  for (const plannedJob of planned) {
+    let job = plannedJob;
     if (job.poc_job_id) {
       results.push({ codebase: job.codebase, poc_job_id: job.poc_job_id, finding_count: job.request.findings.length, instances: null, replayed: false, submitted: false, resent: false });
       continue;
@@ -1035,18 +1042,34 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
     }
     let accepted: PocJobAccepted;
     try {
-      accepted = await service.createPocJob(job.request, job.idempotency_key);
+      accepted = await service.createPocJob(job.request, job.idempotency_key).catch((error: unknown) => {
+        if (!refusedFormat(job.request, error) || job.request.findings.some((finding) => finding.language !== "rust")) throw error;
+        job = { ...job, request: asRustPatchV1(job.request) };
+        const entry = triage.jobs.find((candidate) => candidate.codebase === job.codebase)!;
+        const first = entry.request;
+        entry.request = asRustPatchV1(first);
+        writeTriage(triagePath, triage);
+        return service.createPocJob(job.request, job.idempotency_key).catch((failure: unknown) => {
+          if (conflicted(failure)) {
+            entry.request = first;
+            writeTriage(triagePath, triage);
+          }
+          throw failure;
+        });
+      });
     } catch (error) {
       const notes: string[] = [];
       const fields: Record<string, unknown> = {};
-      if (resent.has(job.codebase) ? refusedOnResend(error) : refused(error)) {
+      const wrongFormat = refusedFormat(job.request, error);
+      const undecided = wrongFormat && resent.has(job.codebase);
+      if (!undecided && (resent.has(job.codebase) ? refusedOnResend(error) : refused(error))) {
         triage.jobs = triage.jobs.filter((entry) => entry.codebase !== job.codebase || entry.poc_job_id !== null);
         writeTriage(triagePath, triage);
-      } else if (error instanceof SecstantApiError && error.status === 409 && error.code === "idempotency_conflict") {
+      } else if (conflicted(error)) {
         notes.push(
           `the service holds another request under the idempotency key ${job.idempotency_key} of ${job.codebase}, a job may exist for it. Check secstant poc list --repository ${repositoryName(job.request)} before you start the codebase again, or give it up with secstant poc start --abandon ${job.codebase}`,
         );
-      } else {
+      } else if (!undecided) {
         const status = error instanceof SecstantApiError ? `got status ${error.status}` : "failed";
         notes.push(
           `the request of ${job.codebase} under the idempotency key ${job.idempotency_key} ${status} and stays pending, poc start sends it again with the same key. To give it up, check secstant poc list --repository ${repositoryName(job.request)} for a job that may already exist, then run secstant poc start --abandon ${job.codebase}`,
@@ -1057,16 +1080,20 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
         notes.push(`already started: ${done.map((result) => `${result.codebase} as ${result.poc_job_id}`).join(", ")}, run poc start again to retry the rest`);
         fields.started = done.map((result) => ({ codebase: result.codebase, poc_job_id: result.poc_job_id }));
       }
-      if (refusedFormat(job.request, error)) {
-        const go = job.request.findings.filter((finding) => finding.language === "go").map((finding) => finding.finding_key);
-        const outcome = resent.has(job.codebase)
-          ? `The pending request of ${job.codebase} was removed. Check secstant poc list --repository ${repositoryName(job.request)} for a job it may have started`
+      if (wrongFormat) {
+        const others = job.request.findings.filter((finding) => finding.language !== "rust");
+        const languages = [...new Set(others.map((finding) => LANGUAGE_NAMES[finding.language!]))].join(" and ");
+        const outcome = undecided
+          ? `An earlier send may have started a job, so the request stays pending under the idempotency key ${job.idempotency_key}`
           : `No job was started for ${job.codebase} and nothing was charged`;
+        const advice = undecided
+          ? `Try again after the service is updated. To give the request up, check secstant poc list --repository ${repositoryName(job.request)} for its job, then run secstant poc start --abandon ${job.codebase}`
+          : `Try again after the service is updated, or set selected false for the ${languages} findings to start the Rust findings`;
         throw new ToolError(
           "poc_format_unsupported",
           [
-            `the service does not accept Go findings yet, it refused the request of ${job.codebase} with the Go findings ${go.join(", ")}. ${outcome}`,
-            "Try again after the service is updated, or set selected false for the Go findings to start the Rust findings",
+            `the service does not accept ${languages} findings yet, it refused the request of ${job.codebase} with the ${languages} findings ${others.map((finding) => finding.finding_key).join(", ")}. ${outcome}`,
+            advice,
             ...notes,
           ].join(". "),
           (error as SecstantApiError).status,
@@ -1125,6 +1152,10 @@ export function removePending(triagePath: string, codebase: string, idempotencyK
 function refusedFormat(request: PocJobRequest, error: unknown): boolean {
   if (request.format !== "patch-v2" || !(error instanceof SecstantApiError) || error.status !== 400 || error.code !== "invalid_request") return false;
   return (error.body as { error?: { details?: { field?: unknown } } } | null)?.error?.details?.field === "format";
+}
+
+function conflicted(error: unknown): boolean {
+  return error instanceof SecstantApiError && error.status === 409 && error.code === "idempotency_conflict";
 }
 
 function refusedOnResend(error: unknown): boolean {

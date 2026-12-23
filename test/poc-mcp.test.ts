@@ -17,7 +17,7 @@ import { registerServiceTools, ServiceSession } from "../src/service/mcp";
 import { POC_MCP_INSTRUCTIONS } from "../src/service/poc-mcp";
 import { gather, planJobs } from "../src/service/poc";
 import { readTriage, triageOf, writeTriage, type TriageFinding } from "../src/service/poc-triage";
-import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
+import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 
 const SERVICE = "https://service.invalid";
 const configHome = mkdtempSync(join(tmpdir(), "secstant-poc-mcp-config-"));
@@ -124,10 +124,11 @@ interface World {
   jobReads: string[];
   jobStatus: Map<string, string[]>;
   scan: typeof SCAN;
+  extraIssues: { number: number; title: string; body: string }[];
 }
 
 function harness() {
-  const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN) };
+  const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN), extraIssues: [] };
   let next = 1;
   const stub = githubAndService(SERVICE, (url, init) => {
     if (url.pathname === "/portal/v1/poc/jobs" && init?.method === "POST") {
@@ -159,7 +160,7 @@ function harness() {
     }
     if (url.pathname === "/portal/v1/company/scans") return Response.json({ scans: [], limit: 20, offset: 0 });
     throw new Error(`Unexpected service request: ${url.href}`);
-  });
+  }, { extraIssues: () => world.extraIssues });
   const service = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
   return { world, stub, service };
 }
@@ -874,6 +875,7 @@ describe("1.5 prompts, step 6, and the results", () => {
     writeTriage(triagePath, triage);
     const blocked = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
     expect(blocked.body.status).toBe("not_ready");
+    expect(blocked.body.code).toBe("triage_incomplete");
     expect(blocked.body.next).toContain("Nothing was started");
     expect(mcp.world.posted).toHaveLength(0);
     await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [rate({ finding_key: "issue-9" })] });
@@ -886,6 +888,23 @@ describe("1.5 prompts, step 6, and the results", () => {
     expect(started.body.status).toBe("started");
     expect(mcp.world.posted.map((entry) => [entry.body.target.label, entry.key === alpha.idempotency_key])).toEqual([["alpha", true], ["beta", false]]);
     expect(started.body.jobs.map((job: { codebase: string; resent: boolean }) => [job.codebase, job.resent])).toEqual([["alpha", true], ["beta", false]]);
+  });
+
+  test("a finding with no clear language gives not_ready with the code the CLI gives, alone and beside another problem", async () => {
+    for (const dialogs of [true, false]) {
+      const mcp = await connect({ staff: true, dialogs });
+      mcp.world.extraIssues = [{ number: 23, title: "A manifest in alpha", body: issueBody(["alpha/Cargo.toml"]) }];
+      const triagePath = await triagedBatch(mcp, ["issue-1", "issue-23"]);
+      const alone = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+      expect(alone).toMatchObject({ isError: false, body: { status: "not_ready", code: "poc_language_unclear" } });
+      expect(alone.body.problems).toHaveLength(1);
+      expect(alone.body.problems[0]).toStartWith("issue-23: poc_language_unclear, ");
+      await mcp.call("secstant_poc_triage", { triage_path: triagePath, findings: [{ finding_key: "issue-1", entry_point: "" }] });
+      const both = await mcp.call("secstant_poc_start", { triage_path: triagePath });
+      expect(both.body.code).toBe("poc_language_unclear");
+      expect(both.body.problems.length).toBeGreaterThan(1);
+      expect(mcp.world.posted).toEqual([]);
+    }
   });
 
   test("row 6: covered issues are skipped, the regenerate answer is asked, then the full list is confirmed before any job starts", async () => {

@@ -9,7 +9,7 @@ import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient, type PocJobRequest } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
 import { ServiceContext } from "../src/service/context";
-import { gather, planJobs, seedFindings, submitJobs, triageProblems, writeContext } from "../src/service/poc";
+import { gather, notReadyCode, planJobs, seedFindings, submitJobs, triageProblems, writeContext } from "../src/service/poc";
 import { draftIssues, parsePoc, reproduceCommand } from "../src/service/poc-issues";
 import { findingLanguage } from "../src/service/poc-sources";
 import { readTriage, writeTriage } from "../src/service/poc-triage";
@@ -67,6 +67,8 @@ function harness() {
 
 type Harness = ReturnType<typeof harness>;
 
+const oldService = (body: PocJobRequest) => (body.format === "patch-v2" ? Response.json(OLD_FORMAT_REFUSAL, { status: 400 }) : null);
+
 async function triaged(tools: Harness, name: string, selected: string[]): Promise<string> {
   const { triage_path } = await writeContext(
     { checkout: fixture.top, codebases: [], withScanGuidance: false, dir: join(fixture.root, name), confirm: { reviewRepo: true, codebases: true, threatModel: true } },
@@ -122,23 +124,32 @@ async function startCommand(tools: Harness, triagePath: string) {
 }
 
 describe("the format of a PoC job", () => {
-  test("an all-Rust job sends the request of the current release, byte for byte", async () => {
+  test("a service without patch-v2 gets an all-Rust job as the request of the current release, byte for byte and under the same key", async () => {
     const tools = harness();
     const triagePath = await triaged(tools, "golden", ["issue-1", "issue-2"]);
-    await start(tools, triagePath);
+    tools.control.answer = oldService;
+    const results = await start(tools, triagePath);
+    expect(results.map((result) => [result.codebase, result.poc_job_id, result.resent])).toEqual([["alpha", "poc_2", false]]);
     const golden = readFileSync(join(import.meta.dir, "fixtures/poc-rust-request.json"), "utf-8")
       .replaceAll("$ALPHA_COMMIT", fixture.commits.alpha)
       .replaceAll("$REVIEW_COMMIT", readTriage(triagePath).review_repo.commit_sha);
-    expect(tools.posted.map((entry) => entry.raw)).toEqual([golden]);
+    const language = (finding: object) => { const { finding_key, ...rest } = finding as { finding_key: string }; return { finding_key, language: "rust", ...rest }; };
+    const body = JSON.parse(golden);
+    expect(tools.posted.map((entry) => entry.raw)).toEqual([JSON.stringify({ ...body, format: "patch-v2", findings: body.findings.map(language) }), golden]);
+    expect(tools.posted[1].key).toBe(tools.posted[0].key);
+    const [job] = readTriage(triagePath).jobs;
+    expect([job.poc_job_id, job.idempotency_key, job.request.format]).toEqual(["poc_2", tools.posted[0].key!, "rust-patch-v1"]);
+    await start(tools, triagePath);
+    expect(tools.posted).toHaveLength(2);
   });
 
-  test("a job with a Go finding is patch-v2 with a language on every finding, and each codebase chooses its own format", async () => {
+  test("every job is patch-v2 with a language on every finding", async () => {
     const tools = harness();
     const triagePath = await triaged(tools, "mixed", ["issue-1", "issue-20", "issue-9"]);
     await start(tools, triagePath);
     expect(tools.posted.map((entry) => sent(entry.body))).toEqual([
       ["alpha", "patch-v2", [["issue-1", "rust"], ["issue-20", "go"]]],
-      ["beta", "rust-patch-v1", [["issue-9", undefined]]],
+      ["beta", "patch-v2", [["issue-9", "rust"]]],
     ]);
     expect(Object.keys(tools.posted[0].body.findings[1]).slice(0, 2)).toEqual(["finding_key", "language"]);
     expect(readTriage(triagePath).jobs.map((job) => job.poc_job_id)).toEqual(["poc_1", "poc_2"]);
@@ -171,6 +182,8 @@ describe("the format of a PoC job", () => {
     ]);
     await expect(plan(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear", fields: { problems: blocking } });
     await expect(startCommand(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear" });
+    expect(notReadyCode(["issue-1: not triaged", ...blocking])).toBe("poc_language_unclear");
+    expect(notReadyCode(["issue-1: not triaged"])).toBe("triage_incomplete");
     expect(tools.posted).toEqual([]);
     expect(readTriage(triagePath).jobs).toEqual([]);
   });
@@ -230,12 +243,60 @@ describe("a service without patch-v2", () => {
   test("the user is told, nothing is charged, no job stays pending and the Rust codebase keeps its job", async () => {
     const tools = harness();
     const triagePath = await triaged(tools, "old-service", ["issue-1", "issue-21"]);
-    tools.control.answer = (body) => (body.format === "patch-v2" ? Response.json(OLD_FORMAT_REFUSAL, { status: 400 }) : null);
+    tools.control.answer = oldService;
     const error = await startCommand(tools, triagePath).then(() => null, (thrown: Error) => thrown);
-    expect(error).toMatchObject({ code: "poc_format_unsupported", status: 400, fields: { started: [{ codebase: "alpha", poc_job_id: "poc_1" }] } });
+    expect(error).toMatchObject({ code: "poc_format_unsupported", status: 400, fields: { started: [{ codebase: "alpha", poc_job_id: "poc_2" }] } });
     expect(error!.message).toContain("the service does not accept Go findings yet, it refused the request of beta with the Go findings issue-21. No job was started for beta and nothing was charged");
-    expect(error!.message).toContain("already started: alpha as poc_1");
-    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"]]);
+    expect(error!.message).toContain("already started: alpha as poc_2");
+    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_2"]]);
+  });
+
+  test("a mixed job is refused whole and never sent as rust-patch-v1", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-service-mixed", ["issue-1", "issue-20"]);
+    tools.control.answer = oldService;
+    await expect(start(tools, triagePath)).rejects.toMatchObject({ code: "poc_format_unsupported" });
+    expect(tools.posted.map((entry) => entry.body.format)).toEqual(["patch-v2"]);
+    expect(readTriage(triagePath).jobs).toEqual([]);
+  });
+
+  test("a lost answer to the second send leaves the rust-patch-v1 request pending, and the next start sends only that under the same key", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-service-lost", ["issue-1"]);
+    tools.control.answer = (body) => oldService(body) ?? lost();
+    await expect(start(tools, triagePath)).rejects.toThrow("stays pending");
+    const [pending] = readTriage(triagePath).jobs;
+    expect([pending.poc_job_id, pending.request.format]).toEqual([null, "rust-patch-v1"]);
+    tools.control.answer = null;
+    const results = await start(tools, triagePath);
+    expect(results.map((result) => result.resent)).toEqual([true]);
+    expect(tools.posted.map((entry) => entry.body.format)).toEqual(["patch-v2", "rust-patch-v1", "rust-patch-v1"]);
+    expect(tools.posted[2]).toEqual(tools.posted[1]);
+    expect(new Set(tools.posted.map((entry) => entry.key)).size).toBe(1);
+  });
+
+  test("a job an earlier patch-v2 send created is not created again, and is found when the service takes patch-v2 again", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "rolled-back", ["issue-1"]);
+    const held = new Map<string | null, string>();
+    let takesV2 = true;
+    let answers = false;
+    tools.control.answer = (body) => {
+      const { key, raw } = tools.posted.at(-1)!;
+      if (!takesV2 && body.format === "patch-v2") return oldService(body);
+      if (held.has(key) && held.get(key) !== raw) return Response.json({ error: { code: "idempotency_conflict", message: "used" } }, { status: 409 });
+      const replayed = held.has(key);
+      held.set(key, raw);
+      return answers ? Response.json({ id: "poc_9", status: "pending", finding_count: 1, instances: 1, replayed }, { status: 202 }) : lost();
+    };
+    await expect(start(tools, triagePath)).rejects.toThrow("stays pending");
+    takesV2 = false;
+    answers = true;
+    await expect(start(tools, triagePath)).rejects.toThrow("the service holds another request under the idempotency key");
+    expect(readTriage(triagePath).jobs[0].request).toEqual(tools.posted[0].body);
+    takesV2 = true;
+    expect((await start(tools, triagePath)).map((result) => [result.poc_job_id, result.replayed])).toEqual([["poc_9", true]]);
+    expect(held.size).toBe(1);
   });
 
   test("another refused field keeps the service's own message", async () => {
@@ -246,14 +307,21 @@ describe("a service without patch-v2", () => {
     expect(readTriage(triagePath).jobs).toEqual([]);
   });
 
-  test("a pending request the service refuses on a resend is removed, and the user is told to check for its job", async () => {
+  test("a pending Go request stays pending under its key when the service refuses its format, as an earlier send may have started a job", async () => {
     const tools = harness();
     const triagePath = await triaged(tools, "old-service-resend", ["issue-21"]);
     tools.control.answer = lost;
     await expect(start(tools, triagePath)).rejects.toThrow("stays pending");
     tools.control.answer = () => Response.json(OLD_FORMAT_REFUSAL, { status: 400 });
-    await expect(start(tools, triagePath)).rejects.toThrow("The pending request of beta was removed. Check secstant poc list --repository example/beta");
-    expect(readTriage(triagePath).jobs).toEqual([]);
+    const refusal = await start(tools, triagePath).then(() => null, (thrown: Error) => thrown);
+    expect(refusal).toMatchObject({ code: "poc_format_unsupported" });
+    expect(refusal!.message).toContain("An earlier send may have started a job, so the request stays pending");
+    expect(refusal!.message).toContain("check secstant poc list --repository example/beta for its job, then run secstant poc start --abandon beta");
+    expect(refusal!.message).not.toContain("nothing was charged");
+    tools.control.answer = null;
+    await start(tools, triagePath);
+    expect(tools.posted[2]).toEqual(tools.posted[0]);
+    expect(readTriage(triagePath).jobs[0].poc_job_id).toBe("poc_3");
   });
 });
 
@@ -284,25 +352,26 @@ describe("a PoC result", () => {
     expect(parsePoc(go, "issue-7", undefined)).toBe('the service result has poc.language "go" for a rust finding');
   });
 
-  test("a Rust result in either format may name its module directory, and without one the command is today's", () => {
+  test("a patch-v2 Rust result may name its module directory, and a rust-patch-v1 result may not", () => {
     const command = "cargo nextest run -p target_state --lib -E 'test(poc_issue_35)' --no-fail-fast --no-tests=fail --no-capture";
     const { language: _language, ...v1 } = rust;
-    for (const [base, language] of [[v1, undefined], [rust, "rust"]] as const) {
-      const print = (extra: object) => {
-        const poc = parsePoc({ ...base, ...extra }, "issue-35", language);
-        return typeof poc === "string" ? poc : reproduceCommand(poc);
-      };
-      expect(print({})).toBe(command);
-      expect(print({ module_dir: "." })).toBe(`cd . && ${command}`);
-      expect(print({ module_dir: "crates/node" })).toBe(`cd crates/node && ${command}`);
-      expect(print({ module_dir: "-dash" })).toBe(`cd ./-dash && ${command}`);
-      expect(print({ module_dir: "a'b;touch hit $(touch hit)" })).toBe(`cd 'a'\\''b;touch hit $(touch hit)' && ${command}`);
-      for (const module_dir of ["/abs", "..", "a/../../b"]) {
-        expect(print({ module_dir })).toBe("the service result is refused, poc.module_dir is not a relative path inside the repository");
-      }
-      expect(print({ module_dir: "a\nb" })).toBe("the service result is refused, poc.module_dir holds a control character");
-      for (const module_dir of ["", null]) expect(print({ module_dir })).toBe("the service result has no poc.module_dir");
+    const printed = (value: object, language: "rust" | undefined) => {
+      const poc = parsePoc(value, "issue-35", language);
+      return typeof poc === "string" ? poc : reproduceCommand(poc);
+    };
+    expect(printed(v1, undefined)).toBe(command);
+    expect(printed({ ...v1, module_dir: "crates/node" }, undefined)).toBe("the service result has poc.module_dir, which is not a field of a rust-patch-v1 finding");
+    const print = (extra: object) => printed({ ...rust, ...extra }, "rust");
+    expect(print({})).toBe(command);
+    expect(print({ module_dir: "." })).toBe(`cd . && ${command}`);
+    expect(print({ module_dir: "crates/node" })).toBe(`cd crates/node && ${command}`);
+    expect(print({ module_dir: "-dash" })).toBe(`cd ./-dash && ${command}`);
+    expect(print({ module_dir: "a'b;touch hit $(touch hit)" })).toBe(`cd 'a'\\''b;touch hit $(touch hit)' && ${command}`);
+    for (const module_dir of ["/abs", "..", "a/../../b"]) {
+      expect(print({ module_dir })).toBe("the service result is refused, poc.module_dir is not a relative path inside the repository");
     }
+    expect(print({ module_dir: "a\nb" })).toBe("the service result is refused, poc.module_dir holds a control character");
+    for (const module_dir of ["", null]) expect(print({ module_dir })).toBe("the service result has no poc.module_dir");
   });
 
   test("Go values outside the contract are refused by name", () => {

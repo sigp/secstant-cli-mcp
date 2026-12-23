@@ -271,6 +271,7 @@ export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage |
   if (value.language !== sent && !(sent === undefined && value.language === "rust")) {
     return value.language === undefined ? "the service result has no poc.language" : `the service result has poc.language ${JSON.stringify(value.language)} for a ${language} finding`;
   }
+  if (sent === undefined && "module_dir" in value) return "the service result has poc.module_dir, which is not a field of a rust-patch-v1 finding";
   const fields = [...POC_FIELDS[language], ...OPTIONAL_POC_FIELDS[language].filter((field) => field in value)];
   const foreign = [...POC_FIELDS.rust, ...POC_FIELDS.go].find((field) => !fields.includes(field) && field in value);
   if (foreign) return `the service result has poc.${foreign}, which is not a field of a ${language} finding`;
