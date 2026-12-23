@@ -141,8 +141,10 @@ export function writeTriage(path: string, triage: TriageFile): void {
 }
 
 function sentRequest(request: unknown, codebase: string): boolean {
-  if (!isObject(request) || request.format !== "rust-patch-v1" || !isObject(request.target) || !Array.isArray(request.findings)) return false;
-  const { target, findings } = request;
+  if (!isObject(request) || !isObject(request.target) || !Array.isArray(request.findings)) return false;
+  const { format, target, findings } = request;
+  const languages: readonly unknown[] | null = format === "rust-patch-v1" ? [undefined] : format === "patch-v2" ? ["rust", "go"] : null;
+  if (!languages) return false;
   return (
     target.label === codebase &&
     isObject(target.repository) &&
@@ -150,7 +152,7 @@ function sentRequest(request: unknown, codebase: string): boolean {
     typeof target.commit_sha === "string" &&
     COMMIT_SHA.test(target.commit_sha) &&
     findings.length > 0 &&
-    findings.every((finding) => isObject(finding) && typeof finding.finding_key === "string" && isObject(finding.triage))
+    findings.every((finding) => isObject(finding) && typeof finding.finding_key === "string" && isObject(finding.triage) && languages.includes(finding.language))
   );
 }
 

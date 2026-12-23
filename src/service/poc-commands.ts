@@ -26,6 +26,7 @@ import {
   gather,
   includeCovered as includeCoveredFindings,
   minimumSeverity,
+  notReadyCode,
   planJobs,
   seedFindings,
   selectedFindings,
@@ -105,7 +106,7 @@ async function startBatch(context: ServiceContext, input: CommandInput, triagePa
   let problems = triageProblems(gathered, { minSeverity });
   if (problems.blocking.length > 0) {
     const terminal = unconfirmedInputs(gathered.triage) ? "\nRun poc start in a terminal to confirm the review repository, the codebases and the threat model." : "";
-    throw new ToolError("triage_incomplete", `the triage file is not ready, nothing was started:\n- ${problems.blocking.join("\n- ")}${terminal}`, null, { problems: problems.blocking });
+    throw new ToolError(notReadyCode(problems.blocking), `the triage file is not ready, nothing was started:\n- ${problems.blocking.join("\n- ")}${terminal}`, null, { problems: problems.blocking });
   }
   if (input.flag("yes")) {
     gathered.triage.selection = { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true };
@@ -118,7 +119,7 @@ async function startBatch(context: ServiceContext, input: CommandInput, triagePa
   gathered = await load();
   problems = triageProblems(gathered, { minSeverity });
   const remaining = [...problems.blocking, ...problems.selection];
-  if (remaining.length > 0) throw new ToolError("triage_incomplete", `nothing was started:\n- ${remaining.join("\n- ")}`, null, { problems: remaining });
+  if (remaining.length > 0) throw new ToolError(notReadyCode(remaining), `nothing was started:\n- ${remaining.join("\n- ")}`, null, { problems: remaining });
   const planned = await context.busy("Checking access to the targets", () => planJobs(triagePath, gathered, { minSeverity, targetToken: targetToken(input), fetch }));
   if (planned.length === 0) throw new ToolError("nothing_selected", "no finding is selected, nothing was started");
   const service = await context.service();
@@ -450,6 +451,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     summary: "Start PoC jobs for the selected findings of a triage file, one job per codebase",
     details: [
       "Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no reference in its codebase.",
+      "Takes Rust and Go findings. The .rs or .go files a finding references in its codebase give its language, and a finding with neither or both is refused with poc_language_unclear.",
       "Asks which issues with an existing PoC to regenerate, then confirms the full list. --yes confirms both with the current selection. Without a terminal it starts only with --yes.",
       "--include-covered selects every issue with an existing PoC rated at or above the minimum severity for regeneration.",
       "In a terminal it asks for one confirmation of the default codebases chosen by the majority of Assets paths, and per issue whose triage differs from its labels whether to keep the labels, take the triage rating or drop it. --yes accepts the default codebases and resolves no label difference.",

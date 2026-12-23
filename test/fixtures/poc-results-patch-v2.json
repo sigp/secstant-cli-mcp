@@ -1,0 +1,30 @@
+{
+  "issue-35": {
+    "language": "rust",
+    "package": "target_state",
+    "test_target": "lib",
+    "test_filter": "test(poc_issue_35)",
+    "cargo_flags": "",
+    "pinned_exit": 0,
+    "fixed_exit": 100,
+    "changed_values": [],
+    "review": { "verdict": "pass", "reason": "ok" },
+    "pinned_output_tail": "p",
+    "fixed_output_tail": "f",
+    "cost_usd": 1.92
+  },
+  "issue-7": {
+    "language": "go",
+    "module_dir": ".",
+    "package": "./node/blockchain",
+    "test_filter": "^TestPoc_issue_7$",
+    "go_flags": "-race",
+    "pinned_exit": 0,
+    "fixed_exit": 100,
+    "changed_values": [],
+    "review": { "verdict": "pass", "reason": "ok" },
+    "pinned_output_tail": "p",
+    "fixed_output_tail": "f",
+    "cost_usd": 1.92
+  }
+}

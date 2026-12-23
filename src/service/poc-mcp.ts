@@ -23,6 +23,7 @@ import {
   inspectCodebases,
   labelDisagreement,
   minimumSeverity,
+  notReadyCode,
   allStarted,
   planJobs,
   refreshExisting,
@@ -59,7 +60,7 @@ import {
 } from "./poc-triage";
 
 export const POC_MCP_INSTRUCTIONS =
-  "PoC tools generate proof of concept tests for open issues of a review repository and for the findings of a scan. Run them from a local checkout of the review repository. Start with secstant_poc_context and follow the `next` of each result. Ask the user every question a `next` names and never answer for them. Triage every candidate before secstant_poc_start. Post only through secstant_poc_issues_post after the user approved the drafts. Review repository access uses SECSTANT_REVIEW_GITHUB_TOKEN or else the user's gh login, which SECSTANT_GH_LOGIN=off disables. When neither exists, give the user the pre-filled token link from the error or tell them to run gh auth login. Never ask the user to paste a token into the conversation.";
+  "PoC tools generate Rust and Go proof of concept tests for open issues of a review repository and for the findings of a scan. Run them from a local checkout of the review repository. Start with secstant_poc_context and follow the `next` of each result. Ask the user every question a `next` names and never answer for them. Triage every candidate before secstant_poc_start. Post only through secstant_poc_issues_post after the user approved the drafts. Review repository access uses SECSTANT_REVIEW_GITHUB_TOKEN or else the user's gh login, which SECSTANT_GH_LOGIN=off disables. When neither exists, give the user the pre-filled token link from the error or tell them to run gh auth login. Never ask the user to paste a token into the conversation.";
 
 export const POC_WAIT_TEXT =
   " A wait_id poc:<id> waits for a PoC job, and poc:<id>,<id> for several. It ends when every job has completed, failed or been cancelled. A PoC job takes an hour or more.";
@@ -712,6 +713,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
         title: "Start PoC jobs for a triaged batch",
         description:
           "Needs a sign-in with PoC access. Starts the PoC jobs of a triaged batch, one job per codebase. Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no code reference in its codebase, and returns the problems. " +
+          "The .rs or .go files a finding references in its codebase give its language. While a selected finding names neither or both, the call returns not_ready with code poc_language_unclear. For an issue, the user can edit its Assets to name files of one language, or drop the finding with selected false. " +
           "First asks, through `next`, which issues with an existing PoC to regenerate: pass the keys the user chose in regenerate, [] for none. Then returns the full list of PoCs with list_sha256. Calling it with list_sha256 asks the user to confirm the list in a dialog and submits only when they accept. A client without dialogs gets the command the user runs in a terminal to start the jobs, and nothing is submitted. " +
           "PoC jobs take no credit from the account. Returns wait_id poc:<id> for secstant_wait.",
         inputSchema: {
@@ -776,12 +778,13 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             if (problems.length > 0) {
               return {
                 status: "not_ready",
+                code: notReadyCode(problems),
                 problems,
                 next: `${nothing} Resolve each problem with secstant_poc_triage, asking the user every question it names, then call secstant_poc_start again. ${questionSteps(gathered.triage.findings).join(" ")}`.trim(),
               };
             }
             const list = selectionList(gathered);
-            if (list.length === 0) return { status: "not_ready", problems: ["no finding is selected"], next: `${nothing} Tell the user that no finding is selected.` };
+            if (list.length === 0) return { status: "not_ready", code: "nothing_selected", problems: ["no finding is selected"], next: `${nothing} Tell the user that no finding is selected.` };
             const skipped = skippedCount(gathered);
             const hash = listHash(list, minSeverity);
             const jobs = new Set(list.map((entry) => entry.codebase)).size;
@@ -827,7 +830,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             }
             gathered = await load();
             if (listHash(selectionList(gathered), minSeverity) !== hash) {
-              return { status: "not_ready", problems: ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
+              return { status: "not_ready", code: "triage_incomplete", problems: ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
             }
             gathered.triage.selection.list_confirmed_by_user = true;
             writeTriage(triagePath, gathered.triage);
@@ -835,7 +838,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
             const remaining = triageProblems(gathered, { minSeverity });
             const all = [...remaining.blocking, ...remaining.selection];
             if (all.length > 0 || listHash(selectionList(gathered), minSeverity) !== hash) {
-              return { status: "not_ready", problems: all.length > 0 ? all : ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
+              return { status: "not_ready", code: notReadyCode(all), problems: all.length > 0 ? all : ["the selection changed during the confirmation"], next: `${nothing} Call secstant_poc_start again.` };
             }
             const planned = await planJobs(triagePath, gathered, { minSeverity, targetToken: checkedToken(process.env.SECSTANT_GITHUB_TOKEN, "SECSTANT_GITHUB_TOKEN") ?? null, fetch });
             const results = await submitJobs(triagePath, planned, await context.service());
