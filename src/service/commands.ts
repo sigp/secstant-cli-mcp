@@ -86,15 +86,24 @@ import {
 } from "./jobs";
 import { SERVICE_MCP_INSTRUCTIONS, ServiceSession, registerServiceTools } from "./mcp";
 import {
-  REMOVAL_TEXT,
+  CLIENT_IDS,
   addToClaudeCode,
   clientCommands,
+  clientSelection,
+  detectClients,
+  installClients,
   installText,
   installedExecutable,
   mcpConfiguration,
   mcpLaunch,
+  pickClients,
+  removalLine,
+  removeClients,
   removeExecutable,
   removeFromClaudeCode,
+  type ClientId,
+  type InstallResult,
+  type RemovalResult,
 } from "./mcp-install";
 import { configDir, pocAccess, readSignIn, storedServices } from "./credentials";
 import { ACCEPT_DELAY, CANNOT_ANSWER, acceptRefusal, acceptResult, amountText, heldRequote, presentHeld, presentRequote, requoteOutcomeText, scanListView, scanView, type RequoteView } from "./requote";
@@ -1223,6 +1232,16 @@ const scanCommands: CommandSpec<ServiceContext>[] = [
   },
 ];
 
+const CLIENT_OPTIONS = {
+  client: {
+    type: "string",
+    multiple: true,
+    description: `MCP clients to change: ${CLIENT_IDS.join(", ")} (repeatable or comma-separated)`,
+    valueName: "name",
+  },
+  all: { type: "boolean", description: "Change every MCP client" },
+} as const;
+
 export const mcpCommands: CommandSpec<ServiceContext>[] = [
   {
     path: ["mcp"],
@@ -1249,29 +1268,86 @@ export const mcpCommands: CommandSpec<ServiceContext>[] = [
   },
   {
     path: ["mcp", "install"],
-    summary: "Add Secstant to Claude Code and show the setup of other MCP clients",
+    summary: "Add Secstant to Claude Code, Codex, VS Code or Antigravity",
     details: [
-      "Keeps an existing Claude Code entry. A matching setup can be installed again safely.",
+      "In a terminal, asks which clients to add Secstant to, with the detected ones marked. --client or --all skips the question.",
+      "Without a terminal and without --client or --all, adds Secstant to Claude Code and prints the setup of the other clients.",
+      "Keeps an existing secstant entry in each client. A matching setup can be installed again safely.",
     ].join("\n"),
+    options: CLIENT_OPTIONS,
     positionals: { max: 0 },
-    async run(context) {
+    async run(context, input) {
       const launch = mcpLaunch();
-      const outcome = addToClaudeCode(launch);
-      context.output({ claude_code: outcome, ...launch, commands: clientCommands(launch), configuration: mcpConfiguration(launch) }, () =>
-        installText(outcome, launch),
-      );
+      const setup = { ...launch, commands: clientCommands(launch), configuration: mcpConfiguration(launch) };
+      const clients = await chosenClients(context, input, "Add Secstant to which MCP clients?");
+      if (clients === "interrupted") return 130;
+      if (clients === null) {
+        const result = addToClaudeCode(launch);
+        context.output({ claude_code: result.outcome, ...setup }, () => installText([result], launch));
+        return 0;
+      }
+      if (!clients.length) return nothingChosen(context);
+      const results = installClients(clients, launch);
+      return reportResults(context, results, setup, () => installText(results, launch));
     },
   },
 ];
 
+/** The clients named by the flags or picked in a terminal, or null when there is neither. */
+async function chosenClients(context: ServiceContext, input: CommandInput, question: string): Promise<ClientId[] | "interrupted" | null> {
+  const named = clientSelection(input);
+  if (named || context.json || !process.stdin.isTTY || !process.stderr.isTTY) return named;
+  context.status.clear();
+  return pickClients(question, detectClients(), { input: process.stdin, output: process.stderr });
+}
+
+function nothingChosen(context: ServiceContext): number {
+  context.output({ clients: [] }, () => "No clients chosen. Nothing was changed.");
+  return 0;
+}
+
+type ClientResult = InstallResult | RemovalResult;
+
+function claudeCodeOutcome(results: readonly ClientResult[]): string | null {
+  return results.find((result) => result.client === "claude-code")?.outcome ?? null;
+}
+
+function reportResults(context: ServiceContext, results: readonly ClientResult[], fields: Record<string, unknown>, human: () => string): number {
+  const failures = results.filter((result) => result.outcome === "failed");
+  const failure = failures.length
+    ? { ok: false, error: failures.map((result) => result.error).join("\n"), code: failures.length === 1 ? failures[0]!.code : "mcp_clients_failed" }
+    : {};
+  const text = context.json ? "" : human();
+  if (context.json || text) context.output({ ...failure, claude_code: claudeCodeOutcome(results), clients: results, ...fields }, () => text);
+  for (const result of failures) process.stderr.write(`error: ${result.error}\n`);
+  return failures.length ? 1 : 0;
+}
+
+function removalText(results: readonly RemovalResult[]): string {
+  return results.flatMap((result) => removalLine(result) ?? []).join("\n");
+}
+
 const mcpUninstallCommand: CommandSpec<ServiceContext> = {
   path: ["mcp", "uninstall"],
-  summary: "Remove Secstant from Claude Code",
-  details: "Other clients are not changed.",
+  summary: "Remove Secstant from Claude Code, Codex, VS Code or Antigravity",
+  details: [
+    "In a terminal, asks which clients to remove Secstant from, with the detected ones marked. --client or --all skips the question.",
+    "Without a terminal and without --client or --all, removes it from Claude Code.",
+    "Removes only a secstant entry that starts this executable.",
+  ].join("\n"),
+  options: CLIENT_OPTIONS,
   positionals: { max: 0 },
-  async run(context) {
-    const outcome = removeFromClaudeCode(mcpLaunch());
-    context.output({ claude_code: outcome }, () => REMOVAL_TEXT[outcome]);
+  async run(context, input) {
+    const clients = await chosenClients(context, input, "Remove Secstant from which MCP clients?");
+    if (clients === "interrupted") return 130;
+    if (clients === null) {
+      const outcome = removeFromClaudeCode(mcpLaunch());
+      context.output({ claude_code: outcome }, () => removalText([{ client: "claude-code", name: "Claude Code", outcome }]));
+      return 0;
+    }
+    if (!clients.length) return nothingChosen(context);
+    const results = removeClients(clients, mcpLaunch());
+    return reportResults(context, results, {}, () => removalText(results));
   },
 };
 
@@ -1302,10 +1378,11 @@ const updateCommand: CommandSpec<ServiceContext> = {
 export const uninstallCommands: CommandSpec<ServiceContext>[] = [
   {
     path: ["uninstall"],
-    summary: "Sign out, remove Secstant from Claude Code and delete this executable",
+    summary: "Sign out, remove Secstant from MCP clients and delete this executable",
     details: [
+      "Removes the secstant entry that starts this executable from Claude Code, Codex, VS Code and Antigravity.",
       "Also deletes the config directory. Asks for no confirmation.",
-      "Other MCP clients, the Claude Desktop extension and PATH are left as they are.",
+      "The Claude Desktop extension and PATH are left as they are.",
     ].join("\n"),
     positionals: { max: 0 },
     async run(context) {
@@ -1321,20 +1398,27 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
         const result = await context.serviceAuth(baseUrl).signOut();
         signedOut.push({ service: serviceLabel(baseUrl), session_ended: result.sessionEnded, tokens_removed: result.tokensRemoved });
       }
-      const claudeCode = removeFromClaudeCode(launch);
+      const clients = removeClients(CLIENT_IDS, launch);
       const directory = configDir();
       const hadDirectory = existsSync(directory);
       rmSync(directory, { recursive: true, force: true });
       const executable = removeExecutable();
       context.output(
-        { signed_out: signedOut, claude_code: claudeCode, config_directory: hadDirectory ? directory : null, executable: executable.path, executable_removed: executable.removed },
+        {
+          signed_out: signedOut,
+          claude_code: claudeCodeOutcome(clients),
+          clients,
+          config_directory: hadDirectory ? directory : null,
+          executable: executable.path,
+          executable_removed: executable.removed,
+        },
         () =>
           [
             ...signedOut.map(
               (entry) =>
                 `Signed out of ${entry.service}.${entry.session_ended ? "" : " The session could not be ended and may stay active until it expires."}${entry.tokens_removed ? "" : " Its tokens could not be removed from the OS keychain (service name: secstant)."}`,
             ),
-            ...(claudeCode === "absent" ? [] : [REMOVAL_TEXT[claudeCode]]),
+            ...clients.flatMap((result) => (result.outcome === "absent" ? [] : (removalLine(result) ?? []))),
             ...(hadDirectory ? [`Removed ${directory}`] : []),
             executable.path === null
               ? "No installed executable to remove (running from source)."
@@ -1342,9 +1426,10 @@ export const uninstallCommands: CommandSpec<ServiceContext>[] = [
                 ? `Removed ${executable.path}`
                 : `Could not remove ${executable.path}${executable.error ? ` (${executable.error})` : ""}. Delete it yourself.`,
             "",
-            "Other MCP clients and the Claude Desktop extension were not changed.",
+            "The Claude Desktop extension was not changed.",
           ].join("\n"),
       );
+      for (const result of clients) if (result.outcome === "failed") context.warn(result.error!);
       return executable.path !== null && !executable.removed ? 1 : 0;
     },
   },

@@ -100,8 +100,19 @@ Sign-in is the only authentication. For CI and automation, use the Secstant API.
 | Client | Setup |
 | --- | --- |
 | Claude Desktop | Open [`secstant.mcpb`](https://github.com/sigp/secstant-cli-mcp/releases/latest/download/secstant.mcpb). The CLI is not needed |
-| Claude Code | `secstant mcp install` |
-| Other clients | Follow what `secstant mcp install` prints |
+| Claude Code, Codex, VS Code, Antigravity | `secstant mcp install` |
+| Other clients | Add the configuration that `secstant mcp install` prints |
+
+In a terminal, `secstant mcp install` lists the clients and marks the ones it detects. Type numbers to change the marks, then press Enter to install. To skip the question, name the clients or choose all of them:
+
+```sh
+secstant mcp install --client codex,antigravity
+secstant mcp install --all
+```
+
+The client names are `claude-code`, `codex`, `vscode` and `antigravity`. Without a terminal or these options, the command adds Claude Code and prints the setup of the others. An existing `secstant` entry with different settings is kept and reported as an error.
+
+`secstant mcp uninstall` takes the same options and removes only entries that start this executable. `secstant uninstall` removes them from all four clients.
 
 Then ask the agent:
 

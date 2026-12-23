@@ -99,7 +99,8 @@ describe("secstant mcp install", () => {
   test("a failed add leaves a custom registration available", async () => {
     const claude = fakeClaudeCode({ registered: true, args: ["other-adapter.ts", "mcp"] });
     const result = await install(claude.bin);
-    expect(result.exitCode).not.toBe(0);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
     expect(claude.calls()).toEqual([ADD]);
     expect(existsSync(join(claude.bin, "registered"))).toBe(true);
   });
@@ -114,10 +115,29 @@ describe("secstant mcp install", () => {
     expect(output.configuration.mcpServers.secstant).toEqual({ command: process.execPath, args: [ENTRY, "mcp"] });
   });
 
+  test("--json reports a failure as ok, error and code alone, and success without a client list", async () => {
+    const kept = await install(fakeClaudeCode({ registered: true, args: ["other-adapter.ts", "mcp"] }).bin, ["--json"]);
+    expect(kept.exitCode).toBe(1);
+    expect(JSON.parse(kept.stdout)).toEqual({
+      ok: false,
+      error: "Kept the existing Claude Code configuration. To replace it, inspect it first, then run: claude mcp remove --scope user secstant",
+      code: "claude_code_failed",
+    });
+    const broken = await install(fakeClaudeCode({ broken: true }).bin, ["--json"]);
+    expect(JSON.parse(broken.stdout)).toEqual({
+      ok: false,
+      error: `\`claude mcp add\` failed with exit code 7 (no configuration directory). Run it yourself: claude ${ADD}`,
+      code: "claude_code_failed",
+    });
+    const added = await install(fakeClaudeCode().bin, ["--json"]);
+    expect(Object.keys(JSON.parse(added.stdout))).toEqual(["claude_code", "command", "args", "commands", "configuration"]);
+  });
+
   test("a Claude Code that refuses reports its output and the command to run by hand", async () => {
     const claude = fakeClaudeCode({ broken: true });
     const result = await install(claude.bin);
-    expect(result.exitCode).not.toBe(0);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
     expect(result.stderr).toContain("exit code 7 (no configuration directory)");
     expect(result.stderr).toContain(`Run it yourself: claude ${ADD}`);
   });
@@ -126,7 +146,7 @@ describe("secstant mcp install", () => {
 describe("the commands printed for MCP clients", () => {
   test("quote a path with a space or a quote for the shell", () => {
     const commands = clientCommands({ command: "/Users/Ada Lovelace/.local/bin/secstant", args: ["mcp"] });
-    expect(commands["Gemini CLI"]).toBe("gemini mcp add --scope user secstant '/Users/Ada Lovelace/.local/bin/secstant' mcp");
+    expect(commands.Antigravity).toBe("agy mcp add secstant -- '/Users/Ada Lovelace/.local/bin/secstant' mcp");
     expect(commands["VS Code"]).toBe(
       `code --add-mcp '{"name":"secstant","type":"stdio","command":"/Users/Ada Lovelace/.local/bin/secstant","args":["mcp"]}'`,
     );
@@ -134,7 +154,7 @@ describe("the commands printed for MCP clients", () => {
   });
 
   test("leave out Claude Code once it was added", () => {
-    const text = installText("added", { command: "/usr/local/bin/secstant", args: ["mcp"] });
+    const text = installText([{ client: "claude-code", name: "Claude Code", outcome: "added" }], { command: "/usr/local/bin/secstant", args: ["mcp"] });
     expect(text).not.toContain("claude mcp add");
     expect(text).toContain("codex mcp add secstant -- /usr/local/bin/secstant mcp");
   });
@@ -234,7 +254,9 @@ describe("secstant uninstall", () => {
     const empty = mkdtempSync(join(root, "bin-"));
     const result = await secstant(empty, ["uninstall", "--json"], mkdtempSync(join(root, "config-")));
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual({ signed_out: [], claude_code: "absent", config_directory: null, executable: null, executable_removed: false });
+    const { clients, ...rest } = JSON.parse(result.stdout);
+    expect(clients.map((client: { outcome: string }) => client.outcome)).toEqual(["absent", "absent", "absent", "absent"]);
+    expect(rest).toEqual({ signed_out: [], claude_code: "absent", config_directory: null, executable: null, executable_removed: false });
     expect(existsSync(process.execPath)).toBe(true);
     expect(existsSync(ENTRY)).toBe(true);
   });
