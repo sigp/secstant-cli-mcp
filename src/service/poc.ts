@@ -23,6 +23,7 @@ import {
   FINDING_KEY,
   checkFences,
   findingLanguage,
+  languageExtensions,
   issueKey,
   issueReferences,
   mapIssue,
@@ -799,13 +800,20 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
 }
 
 const LANGUAGE_UNCLEAR = "poc_language_unclear";
-const LANGUAGE_NAMES: Record<PocLanguage, string> = { rust: "Rust", go: "Go" };
+const LANGUAGE_NAMES: Record<PocLanguage, string> = { rust: "Rust", go: "Go", typescript: "TypeScript", python: "Python", solidity: "Solidity" };
 
 function languageProblem(findingKey: string, references: readonly PocCodeReference[]): string | null {
   const language = findingLanguage(references);
-  if (language === "rust" || language === "go") return null;
-  const files = [...new Set(references.filter((reference) => reference.in_target).map((reference) => reference.file))].join(", ");
-  const found = language === "both" ? "both .rs and .go files" : "no .rs or .go file";
+  if (language !== null && language !== "both") return null;
+  const inTarget = [...new Set(references.filter((reference) => reference.in_target).map((reference) => reference.file))];
+  const files = inTarget.join(", ");
+  const hasRust = inTarget.some((file) => file.endsWith(".rs"));
+  const hasGo = inTarget.some((file) => file.endsWith(".go"));
+  const found = language === "both" && hasRust && hasGo
+    ? "both .rs and .go files"
+    : language === null
+      ? "no .rs or .go file"
+      : `files of more than one language (${languageExtensions(inTarget).join(", ")})`;
   return `${findingKey}: ${LANGUAGE_UNCLEAR}, its code references in the codebase name ${found} (${files}). An issue can name files of one language in its Assets. Otherwise set selected false`;
 }
 
@@ -931,7 +939,7 @@ function asRustPatchV1(request: PocJobRequest): PocJobRequest {
 
 function withLanguage({ finding_key, ...rest }: PocFindingRequest): PocFindingRequest {
   const language = findingLanguage(rest.code_references);
-  return { finding_key, ...(language === "rust" || language === "go" ? { language } : {}), ...rest };
+  return { finding_key, ...(language !== null && language !== "both" ? { language } : {}), ...rest };
 }
 
 export async function planJobs(
@@ -1061,7 +1069,9 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
       const notes: string[] = [];
       const fields: Record<string, unknown> = {};
       const wrongFormat = refusedFormat(job.request, error);
-      const undecided = wrongFormat && resent.has(job.codebase);
+      const wrongLanguage = refusedLanguage(job.request, error);
+      const unsupported = wrongFormat || wrongLanguage;
+      const undecided = unsupported && resent.has(job.codebase);
       if (!undecided && (resent.has(job.codebase) ? refusedOnResend(error) : refused(error))) {
         triage.jobs = triage.jobs.filter((entry) => entry.codebase !== job.codebase || entry.poc_job_id !== null);
         writeTriage(triagePath, triage);
@@ -1091,6 +1101,27 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
           : `Try again after the service is updated, or set selected false for the ${languages} findings to start the Rust findings`;
         throw new ToolError(
           "poc_format_unsupported",
+          [
+            `the service does not accept ${languages} findings yet, it refused the request of ${job.codebase} with the ${languages} findings ${others.map((finding) => finding.finding_key).join(", ")}. ${outcome}`,
+            advice,
+            ...notes,
+          ].join(". "),
+          (error as SecstantApiError).status,
+          fields,
+        );
+      }
+      if (wrongLanguage) {
+        const newFindings = job.request.findings.filter((finding) => finding.language !== "rust" && finding.language !== "go");
+        const others = newFindings.length > 0 ? newFindings : job.request.findings;
+        const languages = [...new Set(others.map((finding) => LANGUAGE_NAMES[finding.language ?? "rust"]))].join(" and ");
+        const outcome = undecided
+          ? `An earlier send may have started a job, so the request stays pending under the idempotency key ${job.idempotency_key}`
+          : `No job was started for ${job.codebase} and nothing was charged`;
+        const advice = undecided
+          ? `Try again after the service is updated. To give the request up, check secstant poc list --repository ${repositoryName(job.request)} for its job, then run secstant poc start --abandon ${job.codebase}`
+          : `Try again after the service is updated, or set selected false for the ${languages} findings`;
+        throw new ToolError(
+          "poc_language_unsupported",
           [
             `the service does not accept ${languages} findings yet, it refused the request of ${job.codebase} with the ${languages} findings ${others.map((finding) => finding.finding_key).join(", ")}. ${outcome}`,
             advice,
@@ -1152,6 +1183,12 @@ export function removePending(triagePath: string, codebase: string, idempotencyK
 function refusedFormat(request: PocJobRequest, error: unknown): boolean {
   if (request.format !== "patch-v2" || !(error instanceof SecstantApiError) || error.status !== 400 || error.code !== "invalid_request") return false;
   return (error.body as { error?: { details?: { field?: unknown } } } | null)?.error?.details?.field === "format";
+}
+
+function refusedLanguage(request: PocJobRequest, error: unknown): boolean {
+  if (request.format !== "patch-v2" || !(error instanceof SecstantApiError) || error.status !== 400 || error.code !== "invalid_request") return false;
+  const field = (error.body as { error?: { details?: { field?: unknown } } } | null)?.error?.details?.field;
+  return typeof field === "string" && field.endsWith(".language");
 }
 
 function conflicted(error: unknown): boolean {

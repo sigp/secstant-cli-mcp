@@ -252,7 +252,7 @@ export interface PocTriage {
   requirements: string[];
 }
 
-export type PocLanguage = "rust" | "go";
+export type PocLanguage = "rust" | "go" | "typescript" | "python" | "solidity";
 
 export interface PocFindingRequest {
   finding_key: string;

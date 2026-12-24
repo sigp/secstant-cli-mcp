@@ -1,0 +1,407 @@
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CommandInput } from "../src/kernel/framework";
+import { HttpTransport } from "../src/kernel/http";
+import { ServiceClient, type PocJobRequest, type PocLanguage } from "../src/service/api";
+import { customerGroup } from "../src/service/commands";
+import { ServiceContext } from "../src/service/context";
+import { gather, notReadyCode, planJobs, seedFindings, submitJobs, triageProblems, writeContext } from "../src/service/poc";
+import { draftIssues, parsePoc, reproduceCommand } from "../src/service/poc-issues";
+import { findingLanguage } from "../src/service/poc-sources";
+import { readTriage, writeTriage } from "../src/service/poc-triage";
+import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
+import served from "./fixtures/poc-results-languages.json";
+
+const SERVICE = "https://service.invalid";
+const configHome = mkdtempSync(join(tmpdir(), "secstant-poc-languages-config-"));
+const settings = { XDG_CONFIG_HOME: configHome, SECSTANT_CREDENTIALS_STORE: "file", SECSTANT_REVIEW_GITHUB_TOKEN: REVIEW_TOKEN };
+const previous = Object.keys(settings).map((name) => [name, process.env[name]] as const);
+let fixture: ReviewCheckout;
+
+beforeAll(() => {
+  Object.assign(process.env, settings);
+  fixture = reviewCheckout();
+});
+
+afterAll(() => {
+  for (const [name, value] of previous) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  rmSync(configHome, { recursive: true, force: true });
+  rmSync(fixture.root, { recursive: true, force: true });
+});
+
+const LANGUAGE_ISSUES = [
+  { number: 20, title: "Go in alpha", body: issueBody(["alpha/node/a.go"]) },
+  { number: 21, title: "Go in beta", body: issueBody(["beta/node/b.go"]) },
+  { number: 30, title: "TypeScript in alpha", body: issueBody(["alpha/src/view.ts", "alpha/package.json"]) },
+  { number: 31, title: "Python in alpha", body: issueBody(["alpha/tool/check.py"]) },
+  { number: 32, title: "Solidity in alpha", body: issueBody(["alpha/src/Vault.sol"]) },
+  { number: 33, title: "TypeScript in beta", body: issueBody(["beta/src/view.ts"]) },
+  { number: 34, title: "Rust and TypeScript in alpha", body: issueBody(["alpha/src/lib.rs", "alpha/src/view.ts"]) },
+  { number: 35, title: "Go and Python in beta", body: issueBody(["beta/node/b.go", "beta/tool/check.py"]) },
+  { number: 36, title: "TypeScript and Python in alpha", body: issueBody(["alpha/src/view.ts", "alpha/tool/check.py"]) },
+  { number: 37, title: "An unknown file in alpha", body: issueBody(["alpha/README.md"]) },
+];
+
+function harness() {
+  const posted: { raw: string; body: PocJobRequest; key: string | null }[] = [];
+  const control: { answer: ((body: PocJobRequest) => Response | null) | null; read: ((path: string) => unknown) | null } = { answer: null, read: null };
+  const stub = githubAndService(
+    SERVICE,
+    (url, init) => {
+      if ((init?.method ?? "GET") === "GET" && control.read) return Response.json(control.read(url.pathname));
+      if (url.pathname !== "/portal/v1/poc/jobs" || init?.method !== "POST") throw new Error(`Unexpected service request: ${url.href}`);
+      const raw = String(init.body);
+      const body = JSON.parse(raw) as PocJobRequest;
+      posted.push({ raw, body, key: new Headers(init.headers).get("Idempotency-Key") });
+      return control.answer?.(body) ?? Response.json({ id: `poc_${posted.length}`, status: "pending", finding_count: body.findings.length, instances: 1, replayed: false }, { status: 202 });
+    },
+    { extraIssues: () => LANGUAGE_ISSUES },
+  );
+  const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+  return { deps: { fetch: stub.fetch, service: async () => client }, client, posted, control };
+}
+
+type Harness = ReturnType<typeof harness>;
+
+async function triaged(tools: Harness, name: string, selected: string[]): Promise<string> {
+  const { triage_path } = await writeContext(
+    { checkout: fixture.top, codebases: [], withScanGuidance: false, dir: join(fixture.root, name), confirm: { reviewRepo: true, codebases: true, threatModel: true } },
+    tools.deps,
+  );
+  const gathered = await gather(triage_path, tools.deps, { includeCovered: false });
+  seedFindings(gathered);
+  gathered.triage.selection = { regenerate_existing_confirmed_by_user: true, list_confirmed_by_user: true };
+  for (const finding of gathered.triage.findings) {
+    if (finding.existing_poc.length > 0) continue;
+    Object.assign(finding, {
+      validity: "valid",
+      impact: "high",
+      likelihood: "medium",
+      severity: "high",
+      rating_source: "labels",
+      entry_point: "P2P peers",
+      trust_boundary: "untrusted",
+      trust_boundary_source: "threat_model",
+      user_answer: null,
+      rationale: "Reachable from any peer.",
+      impact_rationale: "Crashes the node.",
+      likelihood_rationale: "Needs one message.",
+      requirements: ["Default configuration"],
+      label_rating: { impact: "high", likelihood: "medium", severity: "high" },
+      open_questions: [],
+      selected: selected.includes(finding.finding_key),
+    });
+  }
+  writeTriage(triage_path, gathered.triage);
+  return triage_path;
+}
+
+const plan = async (tools: Harness, triagePath: string) =>
+  planJobs(triagePath, await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium", targetToken: TARGET_TOKEN, fetch: tools.deps.fetch });
+const start = async (tools: Harness, triagePath: string) => submitJobs(triagePath, await plan(tools, triagePath), tools.client);
+const sent = (body: PocJobRequest) => [body.target.label, body.format, body.findings.map((finding) => [finding.finding_key, finding.language])];
+const lost = () => Response.json({ error: { code: "portal_unavailable", message: "down" } }, { status: 503 });
+
+function refusedNewLanguage(body: PocJobRequest): Response | null {
+  const index = body.findings.findIndex((finding) => finding.language !== "rust" && finding.language !== "go");
+  if (index < 0) return null;
+  return Response.json({ error: { code: "invalid_request", message: "unsupported language", details: { field: `findings[${index}].language` } } }, { status: 400 });
+}
+
+async function startCommand(tools: Harness, triagePath: string) {
+  const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(tools.deps.fetch, { preconnect: fetch.preconnect }));
+  const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(tools.client);
+  try {
+    const input = new CommandInput([], { json: true, triage: triagePath, yes: true, token: TARGET_TOKEN });
+    const context = new ServiceContext(input);
+    spyOn(context, "info").mockImplementation(() => undefined);
+    spyOn(context, "printJson").mockImplementation(() => undefined);
+    return await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc start")!.run(context, input);
+  } finally {
+    service.mockRestore();
+    network.mockRestore();
+  }
+}
+
+const reference = (file: string, in_target = true) => ({ file, symbol: null, line: null, snippet: null, in_target });
+
+describe("the language of a finding", () => {
+  test("each extension gives its language", () => {
+    for (const [file, language] of [
+      ["src/a.rs", "rust"],
+      ["node/a.go", "go"],
+      ["src/a.ts", "typescript"],
+      ["src/a.tsx", "typescript"],
+      ["src/a.mts", "typescript"],
+      ["src/a.cts", "typescript"],
+      ["tool/a.py", "python"],
+      ["src/A.sol", "solidity"],
+    ] as [string, PocLanguage][]) {
+      expect(findingLanguage([reference(file)])).toBe(language);
+    }
+  });
+
+  test("mixed references follow the precedence and unclear cases", () => {
+    expect(findingLanguage([reference("src/lib.rs"), reference("src/a.ts")])).toBe("rust");
+    expect(findingLanguage([reference("node/a.go"), reference("tool/a.py")])).toBe("go");
+    expect(findingLanguage([reference("src/lib.rs"), reference("node/a.go"), reference("src/A.sol")])).toBe("both");
+    expect(findingLanguage([reference("src/a.ts"), reference("src/b.tsx")])).toBe("typescript");
+    expect(findingLanguage([reference("src/a.ts"), reference("tool/a.py")])).toBe("both");
+    expect(findingLanguage([reference("tool/a.py"), reference("src/A.sol")])).toBe("both");
+    expect(findingLanguage([reference("node/a.go", false), reference("tool/a.py")])).toBe("python");
+    expect(findingLanguage([reference("src/a.ts.txt"), reference("ts"), reference("README.md")])).toBeNull();
+    expect(findingLanguage([])).toBeNull();
+  });
+
+  test("a finding with several new languages or none is refused with poc_language_unclear and nothing is sent", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "unclear", ["issue-1", "issue-36", "issue-37"]);
+    const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium" });
+    expect(blocking).toEqual([
+      "issue-36: poc_language_unclear, its code references in the codebase name files of more than one language (.ts, .py) (src/view.ts, tool/check.py). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "issue-37: poc_language_unclear, its code references in the codebase name no .rs or .go file (README.md). An issue can name files of one language in its Assets. Otherwise set selected false",
+    ]);
+    await expect(plan(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear", fields: { problems: blocking } });
+    await expect(startCommand(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear" });
+    expect(notReadyCode(["issue-1: not triaged", ...blocking])).toBe("poc_language_unclear");
+    expect(tools.posted).toEqual([]);
+    expect(readTriage(triagePath).jobs).toEqual([]);
+  });
+});
+
+describe("the request of a job", () => {
+  test("each language is sent, stored and read again as patch-v2", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "languages", ["issue-1", "issue-20", "issue-30", "issue-31", "issue-32"]);
+    await start(tools, triagePath);
+    const expected = [
+      ["issue-1", "rust"],
+      ["issue-20", "go"],
+      ["issue-30", "typescript"],
+      ["issue-31", "python"],
+      ["issue-32", "solidity"],
+    ];
+    expect(tools.posted.map((entry) => sent(entry.body))).toEqual([["alpha", "patch-v2", expected]]);
+    expect(readTriage(triagePath).jobs[0].request.findings.map((finding) => [finding.finding_key, finding.language])).toEqual(expected);
+  });
+
+  test("rust or go references decide a finding beside files of new languages", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "precedence", ["issue-34", "issue-35"]);
+    await start(tools, triagePath);
+    expect(tools.posted.map((entry) => sent(entry.body))).toEqual([
+      ["alpha", "patch-v2", [["issue-34", "rust"]]],
+      ["beta", "patch-v2", [["issue-35", "go"]]],
+    ]);
+  });
+});
+
+describe("a service without the new languages", () => {
+  test("the user is told, no job stays pending for the refused codebase, and the Rust codebase keeps its job", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-languages", ["issue-1", "issue-33"]);
+    tools.control.answer = refusedNewLanguage;
+    const error = await startCommand(tools, triagePath).then(() => null, (thrown: Error) => thrown);
+    expect(error).toMatchObject({ code: "poc_language_unsupported", status: 400, fields: { started: [{ codebase: "alpha", poc_job_id: "poc_1" }] } });
+    expect(error!.message).toContain("the service does not accept TypeScript findings yet, it refused the request of beta with the TypeScript findings issue-33. No job was started for beta and nothing was charged");
+    expect(error!.message).toContain("Try again after the service is updated, or set selected false for the TypeScript findings");
+    expect(error!.message).toContain("already started: alpha as poc_1");
+    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"]]);
+  });
+
+  test("a mixed job is refused whole and never sent as rust-patch-v1", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-languages-mixed", ["issue-1", "issue-30"]);
+    tools.control.answer = refusedNewLanguage;
+    const error = await start(tools, triagePath).then(() => null, (thrown: Error) => thrown);
+    expect(error).toMatchObject({ code: "poc_language_unsupported" });
+    expect(error!.message).toContain("the TypeScript findings issue-30");
+    expect(error!.message).not.toContain("issue-1");
+    expect(tools.posted.map((entry) => entry.body.format)).toEqual(["patch-v2"]);
+    expect(readTriage(triagePath).jobs).toEqual([]);
+  });
+
+  test("a pending new-language request stays pending under its key when refused, as an earlier send may have started a job", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-languages-resend", ["issue-33"]);
+    tools.control.answer = lost;
+    await expect(start(tools, triagePath)).rejects.toThrow("stays pending");
+    tools.control.answer = refusedNewLanguage;
+    const refusal = await start(tools, triagePath).then(() => null, (thrown: Error) => thrown);
+    expect(refusal).toMatchObject({ code: "poc_language_unsupported" });
+    expect(refusal!.message).toContain("An earlier send may have started a job, so the request stays pending");
+    expect(refusal!.message).toContain("check secstant poc list --repository example/beta for its job, then run secstant poc start --abandon beta");
+    expect(refusal!.message).not.toContain("nothing was charged");
+    tools.control.answer = null;
+    await start(tools, triagePath);
+    expect(tools.posted[2]).toEqual(tools.posted[0]);
+    expect(readTriage(triagePath).jobs[0].poc_job_id).toBe("poc_3");
+  });
+
+  test("another refused field keeps the service's own message", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "other-field", ["issue-30"]);
+    tools.control.answer = () => Response.json({ error: { code: "invalid_request", message: "bad title", details: { field: "findings[0].title" } } }, { status: 400 });
+    await expect(startCommand(tools, triagePath)).rejects.toThrow("bad title");
+    expect(readTriage(triagePath).jobs).toEqual([]);
+  });
+});
+
+describe("a new language PoC result", () => {
+  const typescript = served["issue-30"];
+  const python = served["issue-31"];
+  const solidity = served["issue-32"];
+  const results = [
+    [typescript, "issue-30", "typescript"],
+    [python, "issue-31", "python"],
+    [solidity, "issue-32", "solidity"],
+  ] as const;
+
+  test("the results are accepted and give their commands", () => {
+    const parsed = results.map(([poc, key, language]) => parsePoc(poc, key, language));
+    expect(parsed).toEqual([typescript, python, solidity] as unknown as typeof parsed);
+    expect(parsed.map((poc) => (typeof poc === "string" ? poc : reproduceCommand(poc)))).toEqual([
+      "npx vitest run src/poc_issue_30.test.ts",
+      "python3 -m pytest tests/test_poc_issue_31.py::test_poc_issue_31",
+      "forge test -vvv --match-path test/PocIssue32.t.sol --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'",
+    ]);
+  });
+
+  test("a missing field, a field of another language and a wrong language are refused by name", () => {
+    for (const [poc, key, language] of results) {
+      for (const field of Object.keys(poc)) {
+        const { [field]: _removed, ...rest } = poc as Record<string, unknown>;
+        expect(parsePoc(rest, key, language)).toBe(`the service result has no poc.${field}`);
+        if (field !== "language") expect(parsePoc({ ...poc, [field]: null }, key, language)).toBe(`the service result has no poc.${field}`);
+      }
+    }
+    expect(parsePoc({ ...typescript, go_flags: "" }, "issue-30", "typescript")).toBe("the service result has poc.go_flags, which is not a field of a typescript finding");
+    expect(parsePoc({ ...typescript, test_contract: "PocIssue30" }, "issue-30", "typescript")).toBe("the service result has poc.test_contract, which is not a field of a typescript finding");
+    expect(parsePoc({ ...python, runner: "vitest" }, "issue-31", "python")).toBe("the service result has poc.runner, which is not a field of a python finding");
+    expect(parsePoc({ ...solidity, runner_config: "" }, "issue-32", "solidity")).toBe("the service result has poc.runner_config, which is not a field of a solidity finding");
+    expect(parsePoc(typescript, "issue-30", "python")).toBe('the service result has poc.language "typescript" for a python finding');
+  });
+
+  test("each language refuses values outside its rules by field name", () => {
+    for (const [poc, key, language] of results) {
+      for (const field of ["project_dir", "test_file"] as const) {
+        for (const value of ["/abs", "..", "a/../../b", "a\nb"]) {
+          expect(parsePoc({ ...poc, [field]: value }, key, language)).toStartWith(`the service result is refused, poc.${field} `);
+        }
+      }
+    }
+
+    for (const testFile of ["src/a.ts", "src/a.tsx", "src/a.mts", "src/a.cts"]) {
+      expect(parsePoc({ ...typescript, test_file: testFile }, "issue-30", "typescript")).toEqual({ ...typescript, test_file: testFile });
+    }
+    for (const testFile of ["src/a.js", "src/a.py"]) {
+      expect(parsePoc({ ...typescript, test_file: testFile }, "issue-30", "typescript")).toBe("the service result is refused, poc.test_file does not end in .ts, .tsx, .mts or .cts");
+    }
+    for (const runner of ["mocha", "Vitest", "node"]) {
+      expect(parsePoc({ ...typescript, runner }, "issue-30", "typescript")).toBe("the service result is refused, poc.runner is not vitest or jest");
+    }
+    expect(parsePoc({ ...typescript, runner: "jest" }, "issue-30", "typescript")).toEqual({ ...typescript, runner: "jest" });
+    for (const runnerConfig of ["", "vitest.config.ts", "config/vitest.mts"]) {
+      expect(parsePoc({ ...typescript, runner_config: runnerConfig }, "issue-30", "typescript")).toEqual({ ...typescript, runner_config: runnerConfig });
+    }
+    for (const runnerConfig of ["/abs", "..", "a/../../b", "a\nb"]) {
+      expect(parsePoc({ ...typescript, runner_config: runnerConfig }, "issue-30", "typescript")).toStartWith("the service result is refused, poc.runner_config ");
+    }
+    expect(parsePoc({ ...typescript, test_filter: "poc_issue_31" }, "issue-30", "typescript")).toBe("the service result is refused, poc.test_filter is not poc_issue_30");
+
+    for (const testFile of ["tests/a.js", "tests/a.ts"]) {
+      expect(parsePoc({ ...python, test_file: testFile }, "issue-31", "python")).toBe("the service result is refused, poc.test_file does not end in .py");
+    }
+    expect(parsePoc({ ...python, test_filter: "test_poc_issue_30" }, "issue-31", "python")).toBe("the service result is refused, poc.test_filter is not test_poc_issue_31");
+
+    for (const testFile of ["test/a.ts", "test/a.sol.txt"]) {
+      expect(parsePoc({ ...solidity, test_file: testFile }, "issue-32", "solidity")).toBe("the service result is refused, poc.test_file does not end in .sol");
+    }
+    for (const testContract of ["1Bad", "Bad-Name", "Bad.Name", "A B"]) {
+      expect(parsePoc({ ...solidity, test_contract: testContract }, "issue-32", "solidity")).toBe("the service result is refused, poc.test_contract is not a contract name of letters, digits and underscores");
+    }
+    expect(parsePoc({ ...solidity, test_contract: "_Poc_1" }, "issue-32", "solidity")).toEqual({ ...solidity, test_contract: "_Poc_1" });
+    for (const testFilter of ["test_poc_32", "^test_poc_32\\(\\)$|^test$", "^test_poc_32()$"]) {
+      expect(parsePoc({ ...solidity, test_filter: testFilter }, "issue-32", "solidity")).toBe("the service result is refused, poc.test_filter is not ^test_poc_issue_32\\(\\)$");
+    }
+  });
+});
+
+describe("the printed command for a new language", () => {
+  const parsed = (value: unknown, key: string, language: PocLanguage) => {
+    const poc = parsePoc(value, key, language);
+    if (typeof poc === "string") throw new Error(poc);
+    return poc;
+  };
+
+  test("TypeScript uses each runner with and without project_dir and runner_config", () => {
+    const base = served["issue-30"];
+    const print = (extra: Record<string, unknown>) => reproduceCommand(parsed({ ...base, ...extra }, "issue-30", "typescript"));
+    expect(print({})).toBe("npx vitest run src/poc_issue_30.test.ts");
+    expect(print({ runner: "jest" })).toBe("npx jest --runTestsByPath src/poc_issue_30.test.ts");
+    expect(print({ project_dir: "app" })).toBe("cd app && npx vitest run src/poc_issue_30.test.ts");
+    expect(print({ runner: "jest", project_dir: "app" })).toBe("cd app && npx jest --runTestsByPath src/poc_issue_30.test.ts");
+    expect(print({ runner_config: "vitest.config.ts" })).toBe("npx vitest --config vitest.config.ts run src/poc_issue_30.test.ts");
+    expect(print({ runner: "jest", runner_config: "jest.config.js" })).toBe("npx jest --config jest.config.js --runTestsByPath src/poc_issue_30.test.ts");
+    expect(print({ project_dir: "app", runner_config: "vitest.config.ts" })).toBe("cd app && npx vitest --config vitest.config.ts run src/poc_issue_30.test.ts");
+    expect(print({ project_dir: "app", runner: "jest", runner_config: "jest.config.js" })).toBe("cd app && npx jest --config jest.config.js --runTestsByPath src/poc_issue_30.test.ts");
+  });
+
+  test("Python and Solidity commands use each project directory", () => {
+    const python = served["issue-31"];
+    const solidity = served["issue-32"];
+    expect(reproduceCommand(parsed(python, "issue-31", "python"))).toBe("python3 -m pytest tests/test_poc_issue_31.py::test_poc_issue_31");
+    expect(reproduceCommand(parsed({ ...python, project_dir: "app" }, "issue-31", "python"))).toBe("cd app && python3 -m pytest tests/test_poc_issue_31.py::test_poc_issue_31");
+    expect(reproduceCommand(parsed(solidity, "issue-32", "solidity"))).toBe("forge test -vvv --match-path test/PocIssue32.t.sol --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
+    expect(reproduceCommand(parsed({ ...solidity, project_dir: "app" }, "issue-32", "solidity"))).toBe("cd app && forge test -vvv --match-path test/PocIssue32.t.sol --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
+  });
+
+  test("every value is shell quoted", () => {
+    const typescript = parsed({ ...served["issue-30"], project_dir: "-dash", runner: "jest", runner_config: "a b'c", test_file: "src/poc issue.test.ts" }, "issue-30", "typescript");
+    expect(reproduceCommand(typescript)).toBe("cd ./-dash && npx jest --config 'a b'\\''c' --runTestsByPath 'src/poc issue.test.ts'");
+    const python = parsed({ ...served["issue-31"], project_dir: "a'b;touch hit $(touch hit)", test_file: "tests/poc issue.py" }, "issue-31", "python");
+    expect(reproduceCommand(python)).toBe("cd 'a'\\''b;touch hit $(touch hit)' && python3 -m pytest 'tests/poc issue.py::test_poc_issue_31'");
+    const solidity = parsed({ ...served["issue-32"], project_dir: "with space", test_file: "test/Poc Issue.t.sol" }, "issue-32", "solidity");
+    expect(reproduceCommand(solidity)).toBe("cd 'with space' && forge test -vvv --match-path 'test/Poc Issue.t.sol' --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
+  });
+});
+
+describe("the write-up of a new language", () => {
+  test("a TypeScript finding uses the Go wording and its command", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "writeup", ["issue-30"]);
+    await start(tools, triagePath);
+    const files = ["test.patch", "fix.patch"].map((name) => ({ name, text: `${name}\n`, sha256: createHash("sha256").update(`${name}\n`).digest("hex"), bytes: name.length + 1 }));
+    const findings = [
+      {
+        finding_key: "issue-30",
+        source: { kind: "issue", repository: "example/review", number: 30 },
+        title: "t",
+        status: "confirmed",
+        severity: "high",
+        verdict_reason: null,
+        error: null,
+        files: files.map((file) => file.name),
+      },
+    ];
+    tools.control.read = (path) => {
+      const key = /\/findings\/([^/]+)$/.exec(path)?.[1];
+      if (!key) return { id: "poc_1", status: "completed", format: "patch-v2", target: { repository: "example/alpha", commit_sha: fixture.commits.alpha }, counts: {}, findings };
+      const issue = { title: null, summary: null, trigger: "A peer sends a frame.", impact: null, root_cause: null, poc_description: "The test sends the frame.", fix_description: "Check the length." };
+      return { ...findings.find((finding) => finding.finding_key === key), poc: served["issue-30"], issue, files };
+    };
+    const report = await draftIssues(triagePath, tools.deps);
+    expect(report.problems).toEqual([]);
+    const text = readFileSync(report.drafts.find((draft) => draft.finding_key === "issue-30")!.files[0], "utf-8");
+    expect(text).toContain("npx vitest run src/poc_issue_30.test.ts");
+    expect(text).not.toMatch(/exit (code )?\d/);
+    expect(text).toContain("The test passes on that commit and fails with the fix applied.");
+    expect(text).toContain("The test passes on the pinned commit. With `fix.patch` also applied it fails.");
+  });
+});

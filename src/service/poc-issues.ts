@@ -132,16 +132,49 @@ interface GoPoc {
   go_flags: string;
 }
 
-type PocDetails = (RustPoc | GoPoc) & { pinned_exit: number; fixed_exit: number };
+interface TypeScriptPoc {
+  language: "typescript";
+  project_dir: string;
+  runner: "vitest" | "jest";
+  runner_config: string;
+  test_file: string;
+  test_filter: string;
+}
+
+interface PythonPoc {
+  language: "python";
+  project_dir: string;
+  test_file: string;
+  test_filter: string;
+}
+
+interface SolidityPoc {
+  language: "solidity";
+  project_dir: string;
+  test_file: string;
+  test_contract: string;
+  test_filter: string;
+}
+
+type LanguagePoc = RustPoc | GoPoc | TypeScriptPoc | PythonPoc | SolidityPoc;
+type PocDetails = LanguagePoc & { pinned_exit: number; fixed_exit: number };
 
 const POC_FIELDS: Record<PocLanguage, readonly string[]> = {
   rust: ["package", "test_target", "test_filter", "cargo_flags"],
   go: ["module_dir", "package", "test_filter", "go_flags"],
+  typescript: ["project_dir", "runner", "runner_config", "test_file", "test_filter"],
+  python: ["project_dir", "test_file", "test_filter"],
+  solidity: ["project_dir", "test_file", "test_contract", "test_filter"],
 };
-const OPTIONAL_POC_FIELDS: Record<PocLanguage, readonly string[]> = { rust: ["module_dir"], go: [] };
-const MAY_BE_EMPTY: ReadonlySet<string> = new Set(["cargo_flags", "go_flags"]);
+const OPTIONAL_POC_FIELDS: Record<PocLanguage, readonly string[]> = { rust: ["module_dir"], go: [], typescript: [], python: [], solidity: [] };
+const ALL_POC_FIELDS = [...new Set(Object.values(POC_FIELDS).flat())];
+const MAY_BE_EMPTY: ReadonlySet<string> = new Set(["cargo_flags", "go_flags", "runner_config"]);
 const GO_FLAG = /^(?:-race|-tags=[^\s,]+(?:,[^\s,]+)*)$/;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
+const TYPESCRIPT_TEST_FILE = /\.(?:ts|tsx|mts|cts)$/;
+const PYTHON_TEST_FILE = /\.py$/;
+const SOLIDITY_TEST_FILE = /\.sol$/;
+const TEST_CONTRACT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 interface IssueText {
   trigger: string;
@@ -230,8 +263,7 @@ function goCommand(poc: GoPoc): string {
   return poc.module_dir === "." ? command : inDirectory(poc.module_dir, command);
 }
 
-export function reproduceCommand(poc: RustPoc | GoPoc): string {
-  if (poc.language === "go") return goCommand(poc);
+function rustCommand(poc: RustPoc): string {
   const words = ["cargo", "nextest", "run"];
   words.push(...poc.cargo_flags.split(/\s+/).filter(Boolean).map(shellWord));
   words.push("-p", shellWord(poc.package));
@@ -242,6 +274,37 @@ export function reproduceCommand(poc: RustPoc | GoPoc): string {
   return poc.module_dir === undefined ? command : inDirectory(poc.module_dir, command);
 }
 
+function typescriptCommand(poc: TypeScriptPoc): string {
+  const words = ["npx", shellWord(poc.runner)];
+  if (poc.runner_config !== "") words.push("--config", shellWord(poc.runner_config));
+  words.push(poc.runner === "vitest" ? "run" : "--runTestsByPath", shellWord(poc.test_file));
+  const command = words.join(" ");
+  return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
+}
+
+function pythonCommand(poc: PythonPoc): string {
+  const command = ["python3", "-m", "pytest", shellWord(`${poc.test_file}::${poc.test_filter}`)].join(" ");
+  return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
+}
+
+function solidityCommand(poc: SolidityPoc): string {
+  const words = ["forge", "test", "-vvv", "--match-path", shellWord(poc.test_file), "--match-contract", shellWord(`^${poc.test_contract}$`), "--match-test", shellWord(poc.test_filter)];
+  const command = words.join(" ");
+  return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
+}
+
+const POC_COMMANDS: Record<PocLanguage, (poc: LanguagePoc) => string> = {
+  rust: (poc) => rustCommand(poc as RustPoc),
+  go: (poc) => goCommand(poc as GoPoc),
+  typescript: (poc) => typescriptCommand(poc as TypeScriptPoc),
+  python: (poc) => pythonCommand(poc as PythonPoc),
+  solidity: (poc) => solidityCommand(poc as SolidityPoc),
+};
+
+export function reproduceCommand(poc: LanguagePoc): string {
+  return POC_COMMANDS[poc.language ?? "rust"](poc);
+}
+
 function githubBlob(repository: string, commit: string, file: string, start: number, end: number): string {
   const path = file.split("/").map(encodeURIComponent).join("/");
   return `https://github.com/${repository}/blob/${commit}/${path}#L${start}${end > start ? `-L${end}` : ""}`;
@@ -249,9 +312,13 @@ function githubBlob(repository: string, commit: string, file: string, start: num
 
 const climbs = (path: string) => path.split("/").includes("..");
 
+function relativePathProblem(field: string, path: string): string | null {
+  if (path.startsWith("/") || climbs(path)) return `poc.${field} is not a relative path inside the repository`;
+  return CONTROL_CHARACTER.test(path) ? `poc.${field} holds a control character` : null;
+}
+
 function moduleDirProblem(directory: string): string | null {
-  if (directory.startsWith("/") || climbs(directory)) return "poc.module_dir is not a relative path inside the repository";
-  return CONTROL_CHARACTER.test(directory) ? "poc.module_dir holds a control character" : null;
+  return relativePathProblem("module_dir", directory);
 }
 
 function goProblem(poc: GoPoc, findingKey: string): string | null {
@@ -265,6 +332,63 @@ function goProblem(poc: GoPoc, findingKey: string): string | null {
   return null;
 }
 
+function testName(findingKey: string): string {
+  return findingKey.replace(/-/g, "_");
+}
+
+function typescriptProblem(poc: TypeScriptPoc, findingKey: string): string | null {
+  const project = relativePathProblem("project_dir", poc.project_dir);
+  if (project) return project;
+  const file = relativePathProblem("test_file", poc.test_file);
+  if (file) return file;
+  if (!TYPESCRIPT_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .ts, .tsx, .mts or .cts";
+  if (poc.runner !== "vitest" && poc.runner !== "jest") return "poc.runner is not vitest or jest";
+  if (poc.runner_config !== "") {
+    const config = relativePathProblem("runner_config", poc.runner_config);
+    if (config) return config;
+  }
+  const expected = `poc_${testName(findingKey)}`;
+  if (poc.test_filter !== expected) return `poc.test_filter is not ${expected}`;
+  return null;
+}
+
+function pythonProblem(poc: PythonPoc, findingKey: string): string | null {
+  const project = relativePathProblem("project_dir", poc.project_dir);
+  if (project) return project;
+  const file = relativePathProblem("test_file", poc.test_file);
+  if (file) return file;
+  if (!PYTHON_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .py";
+  const expected = `test_poc_${testName(findingKey)}`;
+  if (poc.test_filter !== expected) return `poc.test_filter is not ${expected}`;
+  return null;
+}
+
+function solidityProblem(poc: SolidityPoc, findingKey: string): string | null {
+  const project = relativePathProblem("project_dir", poc.project_dir);
+  if (project) return project;
+  const file = relativePathProblem("test_file", poc.test_file);
+  if (file) return file;
+  if (!SOLIDITY_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .sol";
+  if (!TEST_CONTRACT.test(poc.test_contract)) return "poc.test_contract is not a contract name of letters, digits and underscores";
+  const expected = `^test_poc_${testName(findingKey)}\\(\\)$`;
+  if (poc.test_filter !== expected) return `poc.test_filter is not ${expected}`;
+  return null;
+}
+
+const POC_CHECKS: Record<PocLanguage, (poc: PocDetails, findingKey: string) => string | null> = {
+  rust: (poc) => {
+    const rust = poc as RustPoc;
+    return rust.module_dir === undefined ? null : moduleDirProblem(rust.module_dir);
+  },
+  go: (poc, findingKey) => {
+    const go = poc as GoPoc;
+    return (go.module_dir === undefined ? null : moduleDirProblem(go.module_dir)) ?? goProblem(go, findingKey);
+  },
+  typescript: (poc, findingKey) => typescriptProblem(poc as TypeScriptPoc, findingKey),
+  python: (poc, findingKey) => pythonProblem(poc as PythonPoc, findingKey),
+  solidity: (poc, findingKey) => solidityProblem(poc as SolidityPoc, findingKey),
+};
+
 export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage | undefined): PocDetails | string {
   if (!isObject(value)) return "the service result has no poc";
   const language = sent ?? "rust";
@@ -273,7 +397,7 @@ export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage |
   }
   if (sent === undefined && "module_dir" in value) return "the service result has poc.module_dir, which is not a field of a rust-patch-v1 finding";
   const fields = [...POC_FIELDS[language], ...OPTIONAL_POC_FIELDS[language].filter((field) => field in value)];
-  const foreign = [...POC_FIELDS.rust, ...POC_FIELDS.go].find((field) => !fields.includes(field) && field in value);
+  const foreign = ALL_POC_FIELDS.find((field) => !fields.includes(field) && field in value);
   if (foreign) return `the service result has poc.${foreign}, which is not a field of a ${language} finding`;
   for (const field of ["pinned_exit", "fixed_exit"] as const) {
     if (!Number.isInteger(value[field])) return `the service result has no poc.${field}`;
@@ -285,7 +409,7 @@ export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage |
     return `the service reports confirmed with pinned exit ${String(value.pinned_exit)} and fixed exit ${String(value.fixed_exit)}, a confirmed PoC has 0 and 100`;
   }
   const poc = value as unknown as PocDetails;
-  const problem = (poc.module_dir === undefined ? null : moduleDirProblem(poc.module_dir)) ?? (poc.language === "go" ? goProblem(poc, findingKey) : null);
+  const problem = POC_CHECKS[language](poc, findingKey);
   return problem ? `the service result is refused, ${problem}` : poc;
 }
 
@@ -579,7 +703,7 @@ function sameRating(a: Rating, b: Rating): boolean {
 
 export function renderWriteUp(parts: CommentParts): { full: string; first: string; second: string; testBlock: string; fixBlock: string } {
   const short = parts.commit.slice(0, 12);
-  const go = parts.poc.language === "go";
+  const go = parts.poc.language !== undefined && parts.poc.language !== "rust";
   const testBlock = collapsed("test.patch", parts.testPatch);
   const fixBlock = collapsed("fix.patch", parts.fixPatch);
   const head: string[] = [

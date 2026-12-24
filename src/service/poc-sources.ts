@@ -190,12 +190,30 @@ export function issueReferences(parsed: ParsedIssue, codebase: string, codebaseK
   return references;
 }
 
-const LANGUAGE_EXTENSIONS: readonly [string, PocLanguage][] = [[".rs", "rust"], [".go", "go"]];
+const LANGUAGE_EXTENSIONS: readonly [string, PocLanguage][] = [
+  [".rs", "rust"],
+  [".go", "go"],
+  [".ts", "typescript"],
+  [".tsx", "typescript"],
+  [".mts", "typescript"],
+  [".cts", "typescript"],
+  [".py", "python"],
+  [".sol", "solidity"],
+];
 
 export function findingLanguage(references: readonly PocCodeReference[]): PocLanguage | "both" | null {
   const files = references.filter((reference) => reference.in_target).map((reference) => reference.file);
-  const found = LANGUAGE_EXTENSIONS.filter(([extension]) => files.some((file) => file.endsWith(extension))).map(([, language]) => language);
-  return found.length > 1 ? "both" : (found[0] ?? null);
+  if (files.some((file) => file.endsWith(".rs"))) {
+    return files.some((file) => file.endsWith(".go")) ? "both" : "rust";
+  }
+  if (files.some((file) => file.endsWith(".go"))) return "go";
+  const found = new Set(LANGUAGE_EXTENSIONS.filter(([extension]) => files.some((file) => file.endsWith(extension))).map(([, language]) => language));
+  if (found.size > 1) return "both";
+  return found.values().next().value ?? null;
+}
+
+export function languageExtensions(files: readonly string[]): string[] {
+  return [...new Set(LANGUAGE_EXTENSIONS.filter(([extension]) => files.some((file) => file.endsWith(extension))).map(([extension]) => extension))];
 }
 
 function normalisedLines(text: string): string[] {

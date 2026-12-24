@@ -143,7 +143,7 @@ export function writeTriage(path: string, triage: TriageFile): void {
 function sentRequest(request: unknown, codebase: string): boolean {
   if (!isObject(request) || !isObject(request.target) || !Array.isArray(request.findings)) return false;
   const { format, target, findings } = request;
-  const languages: readonly unknown[] | null = format === "rust-patch-v1" ? [undefined] : format === "patch-v2" ? ["rust", "go"] : null;
+  const languages: readonly unknown[] | null = format === "rust-patch-v1" ? [undefined] : format === "patch-v2" ? ["rust", "go", "typescript", "python", "solidity"] : null;
   if (!languages) return false;
   return (
     target.label === codebase &&
