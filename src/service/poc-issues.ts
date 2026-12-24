@@ -318,12 +318,11 @@ function relativePathProblem(field: string, path: string): string | null {
 }
 
 const PATH_PART = /^[A-Za-z0-9_.][A-Za-z0-9_.+~@-]*$/;
-const SCOPED_PATH_PART = /^@[A-Za-z0-9_.+~@-]+$/;
 
 function languagePathProblem(field: string, path: string): string | null {
   const basic = relativePathProblem(field, path);
   if (basic) return basic;
-  if (path.split("/").some((part) => part === ".." || part.includes("...") || !(PATH_PART.test(part) || SCOPED_PATH_PART.test(part)))) {
+  if (path.split("/").some((part) => part === ".." || part.includes("...") || !PATH_PART.test(part))) {
     return `poc.${field} holds a path part that is not allowed`;
   }
   return null;

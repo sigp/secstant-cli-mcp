@@ -384,29 +384,29 @@ describe("a new language PoC result", () => {
     }
   });
   test("path fields follow the scanner rule", () => {
-    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts"];
+    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x"];
     for (const [poc, key, language] of results) {
       for (const value of invalid) {
         expect(parsePoc({ ...poc, project_dir: value }, key, language)).toStartWith("the service result is refused, poc.project_dir ");
         expect(parsePoc({ ...poc, test_file: value }, key, language)).toStartWith("the service result is refused, poc.test_file ");
       }
-      for (const value of [".", "packages/core", "@scope/pkg"]) {
+      for (const value of [".", "packages/core", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
         expect(parsePoc({ ...poc, project_dir: value }, key, language)).toEqual({ ...poc, project_dir: value });
       }
     }
-    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts"]) {
+    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x"]) {
       expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toStartWith("the service result is refused, poc.runner_config ");
     }
-    for (const value of ["src/a-b.test.ts", "@scope/pkg/x.ts"]) {
+    for (const value of ["src/a-b.test.ts", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
       expect(parsePoc({ ...typescript, test_file: value }, "issue-30", "typescript")).toEqual({ ...typescript, test_file: value });
     }
-    for (const value of ["test/a-b.py", "@scope/pkg/x.py"]) {
+    for (const value of ["test/a-b.py", "packages/core@2/x.py", "a.b/c_d/e-f.py"]) {
       expect(parsePoc({ ...python, test_file: value }, "issue-31", "python")).toEqual({ ...python, test_file: value });
     }
-    for (const value of ["test/a-b.sol", "@scope/pkg/x.sol"]) {
+    for (const value of ["test/a-b.sol", "packages/core@2/x.sol", "a.b/c_d/e-f.sol"]) {
       expect(parsePoc({ ...solidity, test_file: value }, "issue-32", "solidity")).toEqual({ ...solidity, test_file: value });
     }
-    for (const value of ["vitest.config.ts", "config/vitest.config.ts", "@scope/pkg/vitest.config.ts"]) {
+    for (const value of ["vitest.config.ts", "config/vitest.config.ts", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
       expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toEqual({ ...typescript, runner_config: value });
     }
   });
