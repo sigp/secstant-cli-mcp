@@ -251,11 +251,25 @@ const TRIAGE_OPTION: OptionSpecs = {
   triage: { type: "string", description: "Triage file (default: the latest batch in the checkout)", valueName: "file" },
 };
 
+const REASON_WIDTH = 60;
+
+function findingReason(finding: PocJob["findings"][number]): string | null | undefined {
+  return finding.error ? `${finding.error.code}: ${finding.error.message}` : finding.verdict_reason;
+}
+
+function reasonCell(reason: string | null | undefined): string {
+  return reason === null || reason === undefined ? "-" : String(reason).replace(/\s+/g, " ");
+}
+
 function jobText(job: PocJob): string {
   const counts = Object.entries(job.counts)
     .filter(([, count]) => count > 0)
     .map(([status, count]) => `${count} ${status}`)
     .join(", ");
+  const cut = job.findings.flatMap((finding) => {
+    const reason = reasonCell(findingReason(finding));
+    return Bun.stringWidth(reason) > REASON_WIDTH ? [`${finding.finding_key}: ${reason}`] : [];
+  });
   return [
     renderKeyValues([
       ["poc job", job.id],
@@ -273,8 +287,9 @@ function jobText(job: PocJob): string {
       { header: "status", value: (finding) => finding.status },
       { header: "severity", value: (finding) => finding.severity },
       { header: "title", value: (finding) => finding.title, maxWidth: 60 },
-      { header: "reason", value: (finding) => finding.error ? `${finding.error.code}: ${finding.error.message}` : finding.verdict_reason, maxWidth: 60 },
+      { header: "reason", value: (finding) => findingReason(finding), maxWidth: REASON_WIDTH },
     ]),
+    ...(cut.length > 0 ? ["", ...cut] : []),
   ].join("\n");
 }
 

@@ -721,6 +721,13 @@ function ratingText(rating: Rating): string {
   return `${capitalised(rating.severity)} (impact ${rating.impact}, likelihood ${rating.likelihood})`;
 }
 
+function inlineCode(text: string): string {
+  let longest = 0;
+  for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+  const fence = "`".repeat(longest + 1);
+  return `${fence}${text.startsWith("`") ? " " : ""}${text}${text.endsWith("`") ? " " : ""}${fence}`;
+}
+
 function sameRating(a: Rating, b: Rating): boolean {
   return a.severity === b.severity && a.impact === b.impact && a.likelihood === b.likelihood;
 }
@@ -766,7 +773,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "3. Run the following from the checkout.",
     "",
     backtickFence(reproduceCommand(parts.poc), ""),
-    ...(environmentNote === undefined ? [] : [`Environment note: ${environmentNote}`]),
+    ...(environmentNote === undefined ? [] : [`Environment note: ${inlineCode(environmentNote)}`]),
     "",
     `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${exitCodes ? " with exit code 100" : ""}.`,
     "",

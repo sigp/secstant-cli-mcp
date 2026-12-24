@@ -519,9 +519,35 @@ describe("an environment note", () => {
       expect(without).not.toContain("Environment note:");
       const withNote = renderWriteUp(parts({ ...parsed, environment_note: note })).full;
       const block = ["```", reproduceCommand(parsed), "```"].join("\n");
-      expect(withNote).toContain(`${block}\nEnvironment note: ${note}\n\nThe test passes on the pinned commit.`);
-      expect(withNote.replace(`Environment note: ${note}\n`, "")).toBe(without);
+      expect(withNote).toContain(`${block}\nEnvironment note: \`${note}\`\n\nThe test passes on the pinned commit.`);
+      expect(withNote.replace(`Environment note: \`${note}\`\n`, "")).toBe(without);
     }
+  });
+
+  test("the write-up puts package names in inline code and fences backticks with a longer run", () => {
+    const parts = (environmentNote: string) => ({
+      marker: `<!-- secstant-poc issue-30 ${"a".repeat(64)} -->`,
+      repository: "example/alpha",
+      commit: "0".repeat(40),
+      summary: null,
+      rating: { impact: "high", likelihood: "medium", severity: "high" },
+      labelRating: null,
+      trigger: "A peer sends a frame.",
+      impact: null,
+      requirements: ["Default configuration"],
+      rootCause: null,
+      poc: { ...served["issue-30"], environment_note: environmentNote },
+      pocDescription: "The test sends the frame.",
+      fixDescription: "Check the length.",
+      testPatch: "test.patch\n",
+      fixPatch: "fix.patch\n",
+    }) as unknown as Parameters<typeof renderWriteUp>[0];
+    const scoped = "npm installed without the frozen lock in root ., because package-lock.json is out of date with package.json. Not pinned by the lock: @types/node@22.0.0";
+    expect(renderWriteUp(parts(scoped)).full).toContain(`Environment note: \`${scoped}\`\n`);
+    const withTick = "npm installed; package `vault` is unpinned";
+    expect(renderWriteUp(parts(withTick)).full).toContain(`Environment note: \`\`${withTick}\`\`\n`);
+    const atEnds = "`vault` is unpinned";
+    expect(renderWriteUp(parts(atEnds)).full).toContain("Environment note: `` `vault` is unpinned``\n");
   });
 
   test("the draft shows the note directly after the reproduce command, and without it the draft is byte for byte as before", async () => {
@@ -557,8 +583,8 @@ describe("an environment note", () => {
     const withReport = await draftIssues(triagePath, tools.deps);
     expect(withReport.problems).toEqual([]);
     const withText = readFileSync(withReport.drafts.find((draft) => draft.finding_key === "issue-30")!.files[0], "utf-8");
-    expect(withText).toContain(`Environment note: ${note}\n\nThe test passes on the pinned commit.`);
-    expect(withText.replace(`Environment note: ${note}\n`, "")).toBe(withoutText);
+    expect(withText).toContain(`Environment note: \`${note}\`\n\nThe test passes on the pinned commit.`);
+    expect(withText.replace(`Environment note: \`${note}\`\n`, "")).toBe(withoutText);
   });
 });
 
@@ -771,5 +797,103 @@ describe("an environment failure", () => {
       service.mockRestore();
       network.mockRestore();
     }
+  });
+});
+
+describe("poc show finding reasons", () => {
+  const baseJob = (id: string, findings: unknown[], overrides: Record<string, unknown> = {}) => ({
+    id,
+    status: "completed",
+    format: "patch-v2",
+    target: { label: "alpha", repository: "example/alpha", clone_url: "https://github.com/example/alpha", commit_sha: "a".repeat(40) },
+    model: null,
+    created_date: "2026-12-18T02:10:00Z",
+    completed_date: "2026-12-18T02:11:00Z",
+    estimated_completion_seconds: null,
+    instances: 1,
+    created_by: { user_id: "usr_1" },
+    counts: {},
+    cost_usd: null,
+    error: null,
+    findings,
+    ...overrides,
+  });
+  const finding = (key: string, number: number, title: string, status: string, reason: string | null, error: { code: string; message: string } | null = null) => ({
+    finding_key: key,
+    source: { kind: "issue", repository: "example/review", number },
+    title,
+    status,
+    severity: "high",
+    verdict_reason: reason,
+    error,
+    files: [],
+  });
+
+  async function showJob(job: ReturnType<typeof baseJob>): Promise<string> {
+    const stub = githubAndService(SERVICE, (url) => {
+      if (url.pathname === `/portal/v1/poc/jobs/${job.id}`) return Response.json(job);
+      throw new Error(`Unexpected service request: ${url.href}`);
+    });
+    const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
+    const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(client);
+    try {
+      const input = new CommandInput([job.id], {});
+      const context = new ServiceContext(input);
+      const printed: string[] = [];
+      spyOn(context, "print").mockImplementation((text: string) => void printed.push(text));
+      const code = await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc show")!.run(context, input);
+      expect(code).toBe(job.status === "failed" ? 1 : 0);
+      return printed.join("\n");
+    } finally {
+      service.mockRestore();
+      network.mockRestore();
+    }
+  }
+
+  test("a completed job prints the whole reason of a cut finding below the table", async () => {
+    const message = "poc-patch failed: compiled_image_missing: compiled target image unavailable for build tier 'partial'; dynamic/proof stages require a fresh full or scoped build";
+    const job = baseJob("poc_reason", [
+      finding("issue-30", 30, "View trusts a frame", "confirmed", "shown on pinned code, gone with the fix"),
+      finding("issue-1", 1, "Frame length overflows", "error", null, { code: "poc_failed", message }),
+    ], { counts: { confirmed: 1, error: 1 } });
+    const text = await showJob(job);
+    const line = text.split("\n").find((entry) => entry.startsWith("issue-1: "));
+    expect(line).toBe(`issue-1: poc_failed: ${message}`);
+    expect(line).toContain("compiled target image unavailable for build tier 'partial'; dynamic/proof stages require a fresh full or scoped build");
+    expect(text).toContain(`\n\nissue-1: poc_failed: ${message}`);
+  });
+
+  test("a job whose reasons are 60 characters or shorter prints the same text as before", async () => {
+    const job = baseJob("poc_short", [
+      finding("issue-30", 30, "View trusts a frame", "confirmed", "shown on pinned code, gone with the fix"),
+      finding("issue-1", 1, "Frame length overflows", "error", null, { code: "poc_failed", message: "short message" }),
+    ], { counts: { confirmed: 1, error: 1 } });
+    const expected = [
+      "poc job   poc_short",
+      "status    completed",
+      "target    example/alpha @ aaaaaaaaaaaa",
+      "created   2026-12-18 02:10 by usr_1",
+      "model     -",
+      "findings  2: 1 confirmed, 1 error",
+      "cost      -",
+      "error     -",
+      "",
+      "FINDING   STATUS     SEVERITY  TITLE                   REASON",
+      "issue-30  confirmed  high      View trusts a frame     shown on pinned code, gone with the fix",
+      "issue-1   error      high      Frame length overflows  poc_failed: short message",
+    ].join("\n");
+    expect(await showJob(job)).toBe(expected);
+  });
+
+  test("a Go finding with a long verdict reason and no error prints the whole reason", async () => {
+    const verdict = "the test failed because the target left a child process running after the timeout and the runner reported process_left";
+    const job = baseJob("poc_go_reason", [
+      finding("issue-20", 20, "Go test left a process", "confirmed", verdict),
+    ], { counts: { confirmed: 1 } });
+    const text = await showJob(job);
+    const line = text.split("\n").find((entry) => entry.startsWith("issue-20: "));
+    expect(line).toBe(`issue-20: ${verdict}`);
+    expect(text).toContain(`\n\nissue-20: ${verdict}`);
   });
 });

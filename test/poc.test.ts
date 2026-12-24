@@ -334,6 +334,9 @@ describe("poc fetch", () => {
       expect(jsonWithout.findings[0].environment_note).toBeUndefined();
       expect(jsonWith.findings[0].environment_note).toBe(note);
       expect({ ...jsonWith, findings: jsonWith.findings.map(({ environment_note: _note, ...rest }) => rest) }).toEqual(jsonWithout);
+      const mention = "Not pinned by the lock: @types/node@22.0.0";
+      expect(await run(mention, false)).toContain(`Environment note: ${mention}`);
+      expect(((await run(mention, true)) as { findings: Record<string, unknown>[] }).findings[0].environment_note).toBe(mention);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
