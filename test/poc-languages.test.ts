@@ -14,6 +14,7 @@ import { findingLanguage } from "../src/service/poc-sources";
 import { readTriage, writeTriage } from "../src/service/poc-triage";
 import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 import served from "./fixtures/poc-results-languages.json";
+import languageResults from "./fixtures/poc-language-results.json";
 
 const SERVICE = "https://service.invalid";
 const configHome = mkdtempSync(join(tmpdir(), "secstant-poc-languages-config-"));
@@ -46,6 +47,8 @@ const LANGUAGE_ISSUES = [
   { number: 35, title: "Go and Python in beta", body: issueBody(["beta/node/b.go", "beta/tool/check.py"]) },
   { number: 36, title: "TypeScript and Python in alpha", body: issueBody(["alpha/src/view.ts", "alpha/tool/check.py"]) },
   { number: 37, title: "An unknown file in alpha", body: issueBody(["alpha/README.md"]) },
+  { number: 38, title: "Solidity in beta", body: issueBody(["beta/src/Vault.sol"]) },
+  { number: 39, title: "Rust in workbook", body: issueBody(["workbook/src/lib.rs"]) },
 ];
 
 function harness() {
@@ -159,13 +162,26 @@ describe("the language of a finding", () => {
     expect(findingLanguage([])).toBeNull();
   });
 
+  test("a quoted snippet decides a new language before all in-target references", () => {
+    const ref = (file: string, in_target = true, snippet: string | null = null) => ({ file, symbol: null, line: null, snippet, in_target });
+    expect(findingLanguage([ref("contracts/Vault.sol", true, "contract Vault {}"), ref("test/vault.test.ts")])).toBe("solidity");
+    expect(findingLanguage([ref("contracts/Vault.sol"), ref("test/vault.test.ts", true, "test(1)")])).toBe("typescript");
+    expect(findingLanguage([ref("contracts/Vault.sol", true, "contract Vault {}"), ref("test/vault.test.ts", true, "test(1)")])).toBe("both");
+    expect(findingLanguage([ref("contracts/Vault.sol"), ref("test/vault.test.ts")])).toBe("both");
+    expect(findingLanguage([ref("contracts/Vault.sol")])).toBe("solidity");
+    expect(findingLanguage([ref("src/lib.rs", true, "fn main() {}"), ref("contracts/Vault.sol", true, "contract Vault {}")])).toBe("rust");
+    expect(findingLanguage([ref("src/lib.rs", true, "fn main() {}"), ref("node/a.go", true, "func main() {}"), ref("contracts/Vault.sol", true, "x")])).toBe("both");
+    expect(findingLanguage([ref("src/lib.rs", false, "fn main() {}"), ref("contracts/Vault.sol", true, "contract Vault {}")])).toBe("solidity");
+    expect(findingLanguage([ref("contracts/Vault.sol", true, "contract Vault {}"), ref("test/vault.test.ts", false, "test(1)")])).toBe("solidity");
+  });
+
   test("a finding with several new languages or none is refused with poc_language_unclear and nothing is sent", async () => {
     const tools = harness();
     const triagePath = await triaged(tools, "unclear", ["issue-1", "issue-36", "issue-37"]);
     const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium" });
     expect(blocking).toEqual([
       "issue-36: poc_language_unclear, its code references in the codebase name files of more than one language (.ts, .py) (src/view.ts, tool/check.py). An issue can name files of one language in its Assets. Otherwise set selected false",
-      "issue-37: poc_language_unclear, its code references in the codebase name no .rs or .go file (README.md). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "issue-37: poc_language_unclear, its code references in the codebase name no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file (README.md). An issue can name files of one language in its Assets. Otherwise set selected false",
     ]);
     await expect(plan(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear", fields: { problems: blocking } });
     await expect(startCommand(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear" });
@@ -212,6 +228,42 @@ describe("a service without the new languages", () => {
     expect(error!.message).toContain("the service does not accept TypeScript findings yet, it refused the request of beta with the TypeScript findings issue-33. No job was started for beta and nothing was charged");
     expect(error!.message).toContain("Try again after the service is updated, or set selected false for the TypeScript findings");
     expect(error!.message).toContain("already started: alpha as poc_1");
+    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"]]);
+  });
+
+  test("a refused Solidity codebase does not stop the codebase after it", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-languages-middle", ["issue-1", "issue-38", "issue-39"]);
+    tools.control.answer = refusedNewLanguage;
+    const error = await startCommand(tools, triagePath).then(() => null, (thrown: Error) => thrown);
+    expect(tools.posted.map((entry) => entry.body.target.label)).toEqual(["alpha", "beta", "workbook"]);
+    expect(error).toMatchObject({
+      code: "poc_language_unsupported",
+      status: 400,
+      fields: { started: [{ codebase: "alpha", poc_job_id: "poc_1" }, { codebase: "workbook", poc_job_id: "poc_3" }] },
+    });
+    expect(error!.message).toContain("beta");
+    expect(error!.message).toContain("Solidity findings issue-38");
+    expect(error!.message).toContain("No job was started for beta and nothing was charged");
+    expect(error!.message).toContain("alpha as poc_1");
+    expect(error!.message).toContain("workbook as poc_3");
+    expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"], ["workbook", "poc_3"]]);
+  });
+
+  test("a refused request with only Rust and Go findings keeps the current message and stops the loop", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "old-languages-rust-go", ["issue-1", "issue-21"]);
+    tools.control.answer = (body) => {
+      const index = body.findings.findIndex((finding) => finding.language === "go");
+      if (index < 0) return null;
+      return Response.json({ error: { code: "invalid_request", message: "unsupported language", details: { field: `findings[${index}].language` } } }, { status: 400 });
+    };
+    const error = await startCommand(tools, triagePath).then(() => null, (thrown: Error) => thrown);
+    expect(error).toMatchObject({ code: "poc_language_unsupported", status: 400, fields: { started: [{ codebase: "alpha", poc_job_id: "poc_1" }] } });
+    expect(error!.message).toBe(
+      "the service does not accept Go findings yet, it refused the request of beta with the Go findings issue-21. No job was started for beta and nothing was charged. Try again after the service is updated, or set selected false for the Go findings. already started: alpha as poc_1, run poc start again to retry the rest",
+    );
+    expect(tools.posted.map((entry) => entry.body.target.label)).toEqual(["alpha", "beta"]);
     expect(readTriage(triagePath).jobs.map((job) => [job.codebase, job.poc_job_id])).toEqual([["alpha", "poc_1"]]);
   });
 
@@ -331,6 +383,33 @@ describe("a new language PoC result", () => {
       expect(parsePoc({ ...solidity, test_filter: testFilter }, "issue-32", "solidity")).toBe("the service result is refused, poc.test_filter is not ^test_poc_issue_32\\(\\)$");
     }
   });
+  test("path fields follow the scanner rule", () => {
+    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts"];
+    for (const [poc, key, language] of results) {
+      for (const value of invalid) {
+        expect(parsePoc({ ...poc, project_dir: value }, key, language)).toStartWith("the service result is refused, poc.project_dir ");
+        expect(parsePoc({ ...poc, test_file: value }, key, language)).toStartWith("the service result is refused, poc.test_file ");
+      }
+      for (const value of [".", "packages/core", "@scope/pkg"]) {
+        expect(parsePoc({ ...poc, project_dir: value }, key, language)).toEqual({ ...poc, project_dir: value });
+      }
+    }
+    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts"]) {
+      expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toStartWith("the service result is refused, poc.runner_config ");
+    }
+    for (const value of ["src/a-b.test.ts", "@scope/pkg/x.ts"]) {
+      expect(parsePoc({ ...typescript, test_file: value }, "issue-30", "typescript")).toEqual({ ...typescript, test_file: value });
+    }
+    for (const value of ["test/a-b.py", "@scope/pkg/x.py"]) {
+      expect(parsePoc({ ...python, test_file: value }, "issue-31", "python")).toEqual({ ...python, test_file: value });
+    }
+    for (const value of ["test/a-b.sol", "@scope/pkg/x.sol"]) {
+      expect(parsePoc({ ...solidity, test_file: value }, "issue-32", "solidity")).toEqual({ ...solidity, test_file: value });
+    }
+    for (const value of ["vitest.config.ts", "config/vitest.config.ts", "@scope/pkg/vitest.config.ts"]) {
+      expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toEqual({ ...typescript, runner_config: value });
+    }
+  });
 });
 
 describe("the printed command for a new language", () => {
@@ -363,12 +442,12 @@ describe("the printed command for a new language", () => {
   });
 
   test("every value is shell quoted", () => {
-    const typescript = parsed({ ...served["issue-30"], project_dir: "-dash", runner: "jest", runner_config: "a b'c", test_file: "src/poc issue.test.ts" }, "issue-30", "typescript");
-    expect(reproduceCommand(typescript)).toBe("cd ./-dash && npx jest --config 'a b'\\''c' --runTestsByPath 'src/poc issue.test.ts'");
-    const python = parsed({ ...served["issue-31"], project_dir: "a'b;touch hit $(touch hit)", test_file: "tests/poc issue.py" }, "issue-31", "python");
-    expect(reproduceCommand(python)).toBe("cd 'a'\\''b;touch hit $(touch hit)' && python3 -m pytest 'tests/poc issue.py::test_poc_issue_31'");
-    const solidity = parsed({ ...served["issue-32"], project_dir: "with space", test_file: "test/Poc Issue.t.sol" }, "issue-32", "solidity");
-    expect(reproduceCommand(solidity)).toBe("cd 'with space' && forge test -vvv --match-path 'test/Poc Issue.t.sol' --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
+    const typescript = parsed({ ...served["issue-30"], project_dir: "a~b", runner: "jest", runner_config: "config/a~b.ts", test_file: "src/a~b.test.ts" }, "issue-30", "typescript");
+    expect(reproduceCommand(typescript)).toBe("cd 'a~b' && npx jest --config 'config/a~b.ts' --runTestsByPath 'src/a~b.test.ts'");
+    const python = parsed({ ...served["issue-31"], project_dir: "a~b", test_file: "tests/a~b.py" }, "issue-31", "python");
+    expect(reproduceCommand(python)).toBe("cd 'a~b' && python3 -m pytest 'tests/a~b.py::test_poc_issue_31'");
+    const solidity = parsed({ ...served["issue-32"], project_dir: "a~b", test_file: "test/a~b.t.sol" }, "issue-32", "solidity");
+    expect(reproduceCommand(solidity)).toBe("cd 'a~b' && forge test -vvv --match-path 'test/a~b.t.sol' --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
   });
 });
 
@@ -432,6 +511,75 @@ describe("the write-up of a new language", () => {
       }).full;
       expect(text).toContain(reproduceCommand(poc));
       for (const exit of ["(exit 0)", "(exit 100)", "with exit code 100"]) expect(text).not.toContain(exit);
+    }
+  });
+});
+
+describe("the shared result fixture", () => {
+  const fixturePath = join(import.meta.dir, "fixtures/poc-language-results.json");
+
+  test("the fixture matches the contract hash and each result is accepted only for its own language", () => {
+    const raw = readFileSync(fixturePath, "utf-8");
+    expect(createHash("sha256").update(raw).digest("hex")).toBe("3f059d5a5592f86eb7e911e223397c82e8c6fad1f3f61611472ebe7134f9946b");
+    expect(languageResults.finding_key).toBe("issue-7");
+    const expected = {
+      typescript: "cd packages/core && npx vitest --config vitest.config.ts run src/poc_issue_7.test.ts",
+      python: "python3 -m pytest tests/test_poc_issue_7.py::test_poc_issue_7",
+      solidity: "forge test -vvv --match-path test/PocIssue7.t.sol --match-contract '^PocIssue7$' --match-test '^test_poc_issue_7\\(\\)$'",
+    } as const;
+    for (const language of ["typescript", "python", "solidity"] as const) {
+      const result = languageResults.results[language];
+      const poc = parsePoc(result, "issue-7", language);
+      expect(typeof poc).not.toBe("string");
+      expect(poc).toEqual(result);
+      if (typeof poc === "string") throw new Error(poc);
+      expect(reproduceCommand(poc)).toBe(expected[language]);
+      for (const other of ["rust", "go", "typescript", "python", "solidity"] as const) {
+        if (other === language) continue;
+        expect(parsePoc(result, "issue-7", other)).toBe(`the service result has poc.language ${JSON.stringify(language)} for a ${other} finding`);
+      }
+    }
+  });
+});
+
+describe("an environment failure", () => {
+  test("poc show displays the code and the reason line", async () => {
+    const line = "No matching distribution found for examplepkg==9.9.9";
+    const job = {
+      id: "poc_env",
+      status: "failed",
+      format: "patch-v2",
+      target: { label: "alpha", repository: "example/alpha", clone_url: "https://github.com/example/alpha", commit_sha: "a".repeat(40) },
+      model: null,
+      created_date: "2026-12-18T02:10:00Z",
+      completed_date: "2026-12-18T02:11:00Z",
+      estimated_completion_seconds: null,
+      instances: 1,
+      created_by: { user_id: "usr_1" },
+      counts: { error: 1 },
+      cost_usd: null,
+      error: { code: "poc_environment_failed", message: `the job environment build failed at step install.\n${line}` },
+      findings: [],
+    };
+    const stub = githubAndService(SERVICE, (url) => {
+      if (url.pathname === "/portal/v1/poc/jobs/poc_env") return Response.json(job);
+      throw new Error(`Unexpected service request: ${url.href}`);
+    });
+    const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
+    const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(client);
+    try {
+      const input = new CommandInput(["poc_env"], {});
+      const context = new ServiceContext(input);
+      const printed: string[] = [];
+      spyOn(context, "print").mockImplementation((text: string) => void printed.push(text));
+      const code = await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc show")!.run(context, input);
+      expect(code).toBe(1);
+      expect(printed.join("\n")).toContain("poc_environment_failed");
+      expect(printed.join("\n")).toContain(line);
+    } finally {
+      service.mockRestore();
+      network.mockRestore();
     }
   });
 });

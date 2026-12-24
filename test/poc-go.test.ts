@@ -178,7 +178,7 @@ describe("the format of a PoC job", () => {
     const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium" });
     expect(blocking).toEqual([
       "issue-22: poc_language_unclear, its code references in the codebase name both .rs and .go files (src/lib.rs, node/a.go). An issue can name files of one language in its Assets. Otherwise set selected false",
-      "issue-23: poc_language_unclear, its code references in the codebase name no .rs or .go file (Cargo.toml). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "issue-23: poc_language_unclear, its code references in the codebase name no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file (Cargo.toml). An issue can name files of one language in its Assets. Otherwise set selected false",
     ]);
     await expect(plan(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear", fields: { problems: blocking } });
     await expect(startCommand(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear" });

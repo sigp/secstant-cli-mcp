@@ -201,13 +201,22 @@ const LANGUAGE_EXTENSIONS: readonly [string, PocLanguage][] = [
   [".sol", "solidity"],
 ];
 
+function newLanguages(files: readonly string[]): Set<PocLanguage> {
+  return new Set(
+    LANGUAGE_EXTENSIONS.filter(([extension, language]) => language !== "rust" && language !== "go" && files.some((file) => file.endsWith(extension))).map(([, language]) => language),
+  );
+}
+
 export function findingLanguage(references: readonly PocCodeReference[]): PocLanguage | "both" | null {
-  const files = references.filter((reference) => reference.in_target).map((reference) => reference.file);
+  const inTarget = references.filter((reference) => reference.in_target);
+  const files = inTarget.map((reference) => reference.file);
   if (files.some((file) => file.endsWith(".rs"))) {
     return files.some((file) => file.endsWith(".go")) ? "both" : "rust";
   }
   if (files.some((file) => file.endsWith(".go"))) return "go";
-  const found = new Set(LANGUAGE_EXTENSIONS.filter(([extension]) => files.some((file) => file.endsWith(extension))).map(([, language]) => language));
+  const quoted = newLanguages(inTarget.filter((reference) => reference.snippet !== null).map((reference) => reference.file));
+  if (quoted.size === 1) return quoted.values().next().value ?? null;
+  const found = newLanguages(files);
   if (found.size > 1) return "both";
   return found.values().next().value ?? null;
 }

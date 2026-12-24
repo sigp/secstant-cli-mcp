@@ -317,6 +317,18 @@ function relativePathProblem(field: string, path: string): string | null {
   return CONTROL_CHARACTER.test(path) ? `poc.${field} holds a control character` : null;
 }
 
+const PATH_PART = /^[A-Za-z0-9_.][A-Za-z0-9_.+~@-]*$/;
+const SCOPED_PATH_PART = /^@[A-Za-z0-9_.+~@-]+$/;
+
+function languagePathProblem(field: string, path: string): string | null {
+  const basic = relativePathProblem(field, path);
+  if (basic) return basic;
+  if (path.split("/").some((part) => part === ".." || part.includes("...") || !(PATH_PART.test(part) || SCOPED_PATH_PART.test(part)))) {
+    return `poc.${field} holds a path part that is not allowed`;
+  }
+  return null;
+}
+
 function moduleDirProblem(directory: string): string | null {
   return relativePathProblem("module_dir", directory);
 }
@@ -337,14 +349,14 @@ function testName(findingKey: string): string {
 }
 
 function typescriptProblem(poc: TypeScriptPoc, findingKey: string): string | null {
-  const project = relativePathProblem("project_dir", poc.project_dir);
+  const project = languagePathProblem("project_dir", poc.project_dir);
   if (project) return project;
-  const file = relativePathProblem("test_file", poc.test_file);
+  const file = languagePathProblem("test_file", poc.test_file);
   if (file) return file;
   if (!TYPESCRIPT_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .ts, .tsx, .mts or .cts";
   if (poc.runner !== "vitest" && poc.runner !== "jest") return "poc.runner is not vitest or jest";
   if (poc.runner_config !== "") {
-    const config = relativePathProblem("runner_config", poc.runner_config);
+    const config = languagePathProblem("runner_config", poc.runner_config);
     if (config) return config;
   }
   const expected = `poc_${testName(findingKey)}`;
@@ -353,9 +365,9 @@ function typescriptProblem(poc: TypeScriptPoc, findingKey: string): string | nul
 }
 
 function pythonProblem(poc: PythonPoc, findingKey: string): string | null {
-  const project = relativePathProblem("project_dir", poc.project_dir);
+  const project = languagePathProblem("project_dir", poc.project_dir);
   if (project) return project;
-  const file = relativePathProblem("test_file", poc.test_file);
+  const file = languagePathProblem("test_file", poc.test_file);
   if (file) return file;
   if (!PYTHON_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .py";
   const expected = `test_poc_${testName(findingKey)}`;
@@ -364,9 +376,9 @@ function pythonProblem(poc: PythonPoc, findingKey: string): string | null {
 }
 
 function solidityProblem(poc: SolidityPoc, findingKey: string): string | null {
-  const project = relativePathProblem("project_dir", poc.project_dir);
+  const project = languagePathProblem("project_dir", poc.project_dir);
   if (project) return project;
-  const file = relativePathProblem("test_file", poc.test_file);
+  const file = languagePathProblem("test_file", poc.test_file);
   if (file) return file;
   if (!SOLIDITY_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .sol";
   if (!TEST_CONTRACT.test(poc.test_contract)) return "poc.test_contract is not a contract name of letters, digits and underscores";

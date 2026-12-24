@@ -812,7 +812,7 @@ function languageProblem(findingKey: string, references: readonly PocCodeReferen
   const found = language === "both" && hasRust && hasGo
     ? "both .rs and .go files"
     : language === null
-      ? "no .rs or .go file"
+      ? "no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file"
       : `files of more than one language (${languageExtensions(inTarget).join(", ")})`;
   return `${findingKey}: ${LANGUAGE_UNCLEAR}, its code references in the codebase name ${found} (${files}). An issue can name files of one language in its Assets. Otherwise set selected false`;
 }
@@ -1033,6 +1033,7 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
   const triage = readTriage(triagePath);
   const resent = new Set(triage.jobs.filter((entry) => !entry.poc_job_id).map((entry) => entry.codebase));
   const results: SubmittedJob[] = [];
+  const languageRefusals: { codebase: string; findings: string[]; languages: string[]; status: number }[] = [];
   for (const plannedJob of planned) {
     let job = plannedJob;
     if (job.poc_job_id) {
@@ -1084,6 +1085,16 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
         notes.push(
           `the request of ${job.codebase} under the idempotency key ${job.idempotency_key} ${status} and stays pending, poc start sends it again with the same key. To give it up, check secstant poc list --repository ${repositoryName(job.request)} for a job that may already exist, then run secstant poc start --abandon ${job.codebase}`,
         );
+      }
+      const newFindings = job.request.findings.filter((finding) => finding.language !== "rust" && finding.language !== "go");
+      if (wrongLanguage && !undecided && newFindings.length > 0) {
+        languageRefusals.push({
+          codebase: job.codebase,
+          findings: newFindings.map((finding) => finding.finding_key),
+          languages: [...new Set(newFindings.map((finding) => LANGUAGE_NAMES[finding.language!]))],
+          status: (error as SecstantApiError).status,
+        });
+        continue;
       }
       const done = results.filter((result) => result.submitted);
       if (done.length > 0) {
@@ -1149,6 +1160,30 @@ export async function submitJobs(triagePath: string, planned: readonly PlannedJo
       submitted: true,
       resent: resent.has(job.codebase),
     });
+  }
+  if (languageRefusals.length > 0) {
+    const done = results.filter((result) => result.submitted);
+    const notes: string[] = [];
+    const fields: Record<string, unknown> = {};
+    if (done.length > 0) {
+      notes.push(`already started: ${done.map((result) => `${result.codebase} as ${result.poc_job_id}`).join(", ")}, run poc start again to retry the rest`);
+      fields.started = done.map((result) => ({ codebase: result.codebase, poc_job_id: result.poc_job_id }));
+    }
+    const allLanguages = [...new Set(languageRefusals.flatMap((refusal) => refusal.languages))].join(" and ");
+    const refused = languageRefusals
+      .map((refusal) => `the request of ${refusal.codebase} with the ${refusal.languages.join(" and ")} findings ${refusal.findings.join(", ")}`)
+      .join(" and ");
+    const names = languageRefusals.map((refusal) => refusal.codebase).join(", ");
+    throw new ToolError(
+      "poc_language_unsupported",
+      [
+        `the service does not accept ${allLanguages} findings yet, it refused ${refused}. No job was started for ${names} and nothing was charged`,
+        `Try again after the service is updated, or set selected false for the ${allLanguages} findings`,
+        ...notes,
+      ].join(". "),
+      languageRefusals[0].status,
+      fields,
+    );
   }
   return results;
 }

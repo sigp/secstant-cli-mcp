@@ -92,7 +92,13 @@ function counts(findings: { status: string }[]) {
   return { confirmed: of("confirmed"), not_reproduced: of("not_reproduced"), inconclusive: 0, dismissed: 0, failed_review: 0, error: 0, cancelled: of("cancelled"), pending: 0, running: of("running") };
 }
 
-function pocJob(id: string, status: string, findings: { finding_key: string; status: string }[]) {
+function pocJob(
+  id: string,
+  status: string,
+  findings: { finding_key: string; status: string }[],
+  error: { code: string; message: string } | null = null,
+  findingError: { code: string; message: string } | null = null,
+) {
   return {
     id,
     status,
@@ -106,14 +112,14 @@ function pocJob(id: string, status: string, findings: { finding_key: string; sta
     created_by: { user_id: "usr_1" },
     counts: counts(findings),
     cost_usd: null,
-    error: null,
+    error,
     findings: findings.map((finding) => ({
       ...finding,
       source: { kind: "issue", repository: "example/review", number: 1 },
       title: "Frame length overflows",
       severity: "high",
       verdict_reason: finding.status === "confirmed" ? "shown on pinned code, gone with the fix" : finding.status === "not_reproduced" ? "the test passed with no fix" : null,
-      error: null,
+      error: findingError,
       files: finding.status === "confirmed" ? ["test.patch"] : [],
     })),
   };
@@ -125,10 +131,12 @@ interface World {
   jobStatus: Map<string, string[]>;
   scan: typeof SCAN;
   extraIssues: { number: number; title: string; body: string }[];
+  jobError: { code: string; message: string } | null;
+  findingError: { code: string; message: string } | null;
 }
 
 function harness() {
-  const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN), extraIssues: [] };
+  const world: World = { posted: [], jobReads: [], jobStatus: new Map(), scan: structuredClone(SCAN), extraIssues: [], jobError: null, findingError: null };
   let next = 1;
   const stub = githubAndService(SERVICE, (url, init) => {
     if (url.pathname === "/portal/v1/poc/jobs" && init?.method === "POST") {
@@ -148,7 +156,7 @@ function harness() {
           : status === "cancelled"
             ? [{ finding_key: "issue-9", status: "cancelled" }]
             : [{ finding_key: "issue-1", status: "running" }];
-      return Response.json(pocJob(job[1], status, findings));
+      return Response.json(pocJob(job[1], status, findings, world.jobError, world.findingError));
     }
     const finding = /^\/portal\/v1\/poc\/jobs\/(poc_[0-9]+)\/findings\/issue-1$/.exec(url.pathname);
     if (finding) {
@@ -1000,6 +1008,27 @@ describe("1.5 prompts, step 6, and the results", () => {
     expect(results.body.next).toContain("secstant_poc_issue_drafts");
     expect(results.body.next).toContain("list every finding that is not confirmed with its status and verdict reason");
     expect(existsSync(join(triagePath, "..", "pocs", "issue-1", "test.patch"))).toBe(true);
+  });
+
+  test("an environment failure is shown by secstant_wait and secstant_poc_get with its code and reason line", async () => {
+    const line = "No matching distribution found for examplepkg==9.9.9";
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    mcp.answers.push("accept");
+    const started = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(started.body.status).toBe("started");
+    mcp.world.jobError = { code: "poc_environment_failed", message: `the job environment build failed at step install.\n${line}` };
+    mcp.world.findingError = mcp.world.jobError;
+    mcp.world.jobStatus.set("poc_1", ["failed"]);
+    const waited = await mcp.call("secstant_wait", { wait_id: started.body.wait_id, timeout_seconds: 5 });
+    expect(waited.body.jobs[0].error).toMatchObject({ code: "poc_environment_failed" });
+    expect(waited.body.jobs[0].error.message).toContain(line);
+    const results = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+    expect(results.body.jobs[0].error).toMatchObject({ code: "poc_environment_failed" });
+    expect(results.body.jobs[0].error.message).toContain(line);
+    expect(results.body.not_confirmed[0].error).toMatchObject({ code: "poc_environment_failed" });
+    expect(results.body.not_confirmed[0].error.message).toContain(line);
   });
 });
 
