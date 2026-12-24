@@ -1030,6 +1030,21 @@ describe("1.5 prompts, step 6, and the results", () => {
     expect(results.body.not_confirmed[0].error).toMatchObject({ code: "poc_environment_failed" });
     expect(results.body.not_confirmed[0].error.message).toContain(line);
   });
+
+  test("a finding error on an incomplete build is shown whole by secstant_poc_get", async () => {
+    const message = "poc-patch failed: compiled_image_missing: compiled target image unavailable for build tier 'partial'; dynamic/proof stages require a fresh full or scoped build";
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    mcp.answers.push("accept");
+    const started = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(started.body.status).toBe("started");
+    mcp.world.findingError = { code: "poc_failed", message };
+    mcp.world.jobStatus.set("poc_1", ["failed"]);
+    const results = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+    expect(results.body.jobs[0].findings[0].error).toEqual({ code: "poc_failed", message });
+    expect(results.body.not_confirmed.find((finding: { finding_key: string }) => finding.finding_key === "issue-1").error).toEqual({ code: "poc_failed", message });
+  });
 });
 
 describe("start confirmations and work files", () => {

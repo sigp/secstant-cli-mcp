@@ -451,7 +451,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     summary: "Start PoC jobs for the selected findings of a triage file, one job per codebase",
     details: [
       "Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no reference in its codebase.",
-      "Takes Rust, Go, TypeScript, Python and Solidity findings. In-target .rs or .go files decide the language first. Otherwise the in-target references with a snippet decide when they name one new language, then all in-target references; a finding naming none of the five or more than one new language is refused with poc_language_unclear.",
+      "Takes Rust, Go, TypeScript, Python and Solidity findings. In-target .rs or .go files decide the language first. Otherwise test references are dropped when the finding has product code in TypeScript, Python or Solidity; the remaining references with a snippet decide when they name one new language, then all remaining references; a finding naming none of the five or more than one new language is refused with poc_language_unclear.",
       "Asks which issues with an existing PoC to regenerate, then confirms the full list. --yes confirms both with the current selection. Without a terminal it starts only with --yes.",
       "--include-covered selects every issue with an existing PoC rated at or above the minimum severity for regeneration.",
       "In a terminal it asks for one confirmation of the default codebases chosen by the majority of Assets paths, and per issue whose triage differs from its labels whether to keep the labels, take the triage rating or drop it. --yes accepts the default codebases and resolves no label difference.",

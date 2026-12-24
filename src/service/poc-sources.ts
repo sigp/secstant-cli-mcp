@@ -201,9 +201,26 @@ const LANGUAGE_EXTENSIONS: readonly [string, PocLanguage][] = [
   [".sol", "solidity"],
 ];
 
-function newLanguages(files: readonly string[]): Set<PocLanguage> {
+export function newLanguages(files: readonly string[]): Set<PocLanguage> {
   return new Set(
     LANGUAGE_EXTENSIONS.filter(([extension, language]) => language !== "rust" && language !== "go" && files.some((file) => file.endsWith(extension))).map(([, language]) => language),
+  );
+}
+
+const TEST_DIRECTORIES: ReadonlySet<string> = new Set(["test", "tests", "__tests__", "e2e", "mock", "mocks", "__mocks__", "fixtures"]);
+
+export function isTestReference(file: string): boolean {
+  const parts = file.split("/");
+  const name = parts[parts.length - 1] ?? "";
+  if (parts.slice(0, -1).some((part) => TEST_DIRECTORIES.has(part.toLowerCase()))) return true;
+  return (
+    /^.*\.test\..*$/.test(name) ||
+    /^.*\.spec\..*$/.test(name) ||
+    /^test_.*\.py$/.test(name) ||
+    /^.*_test\.py$/.test(name) ||
+    name === "conftest.py" ||
+    /^.*\.t\.sol$/.test(name) ||
+    /^.*\.s\.sol$/.test(name)
   );
 }
 
@@ -214,9 +231,12 @@ export function findingLanguage(references: readonly PocCodeReference[]): PocLan
     return files.some((file) => file.endsWith(".go")) ? "both" : "rust";
   }
   if (files.some((file) => file.endsWith(".go"))) return "go";
-  const quoted = newLanguages(inTarget.filter((reference) => reference.snippet !== null).map((reference) => reference.file));
+  const kept = inTarget.some((reference) => !isTestReference(reference.file) && newLanguages([reference.file]).size > 0)
+    ? inTarget.filter((reference) => !isTestReference(reference.file))
+    : inTarget;
+  const quoted = newLanguages(kept.filter((reference) => reference.snippet !== null).map((reference) => reference.file));
   if (quoted.size === 1) return quoted.values().next().value ?? null;
-  const found = newLanguages(files);
+  const found = newLanguages(kept.map((reference) => reference.file));
   if (found.size > 1) return "both";
   return found.values().next().value ?? null;
 }

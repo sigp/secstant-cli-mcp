@@ -23,7 +23,8 @@ import {
   FINDING_KEY,
   checkFences,
   findingLanguage,
-  languageExtensions,
+  isTestReference,
+  newLanguages,
   issueKey,
   issueReferences,
   mapIssue,
@@ -802,18 +803,24 @@ export function triageProblems(gathered: Gathered, options: { minSeverity: Sever
 const LANGUAGE_UNCLEAR = "poc_language_unclear";
 const LANGUAGE_NAMES: Record<PocLanguage, string> = { rust: "Rust", go: "Go", typescript: "TypeScript", python: "Python", solidity: "Solidity" };
 
-function languageProblem(findingKey: string, references: readonly PocCodeReference[]): string | null {
+export function languageProblem(findingKey: string, references: readonly PocCodeReference[]): string | null {
   const language = findingLanguage(references);
   if (language !== null && language !== "both") return null;
-  const inTarget = [...new Set(references.filter((reference) => reference.in_target).map((reference) => reference.file))];
-  const files = inTarget.join(", ");
-  const hasRust = inTarget.some((file) => file.endsWith(".rs"));
-  const hasGo = inTarget.some((file) => file.endsWith(".go"));
-  const found = language === "both" && hasRust && hasGo
-    ? "both .rs and .go files"
-    : language === null
-      ? "no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file"
-      : `files of more than one language (${languageExtensions(inTarget).join(", ")})`;
+  const inTarget = references.filter((reference) => reference.in_target);
+  const files = [...new Set(inTarget.map((reference) => reference.file))].join(", ");
+  const hasRust = inTarget.some((reference) => reference.file.endsWith(".rs"));
+  const hasGo = inTarget.some((reference) => reference.file.endsWith(".go"));
+  let found: string;
+  if (language === "both" && hasRust && hasGo) {
+    found = "both .rs and .go files";
+  } else if (language === null) {
+    found = "no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file";
+  } else {
+    const product = inTarget.some((reference) => !isTestReference(reference.file) && newLanguages([reference.file]).size > 0);
+    const kept = product ? inTarget.filter((reference) => !isTestReference(reference.file)) : inTarget;
+    const names = [...newLanguages(kept.map((reference) => reference.file))].map((entry) => LANGUAGE_NAMES[entry]).sort();
+    found = `${product ? "product code" : "test files"} in ${names.join(" and ")}`;
+  }
   return `${findingKey}: ${LANGUAGE_UNCLEAR}, its code references in the codebase name ${found} (${files}). An issue can name files of one language in its Assets. Otherwise set selected false`;
 }
 
@@ -937,7 +944,7 @@ function asRustPatchV1(request: PocJobRequest): PocJobRequest {
   return { ...request, format: "rust-patch-v1", findings: request.findings.map(({ language: _language, ...finding }) => finding) };
 }
 
-function withLanguage({ finding_key, ...rest }: PocFindingRequest): PocFindingRequest {
+export function withLanguage({ finding_key, ...rest }: PocFindingRequest): PocFindingRequest {
   const language = findingLanguage(rest.code_references);
   return { finding_key, ...(language !== null && language !== "both" ? { language } : {}), ...rest };
 }

@@ -8,12 +8,13 @@ import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient, type PocJobRequest, type PocLanguage } from "../src/service/api";
 import { customerGroup } from "../src/service/commands";
 import { ServiceContext } from "../src/service/context";
-import { gather, notReadyCode, planJobs, seedFindings, submitJobs, triageProblems, writeContext } from "../src/service/poc";
+import { gather, languageProblem, notReadyCode, planJobs, seedFindings, submitJobs, triageProblems, withLanguage, writeContext } from "../src/service/poc";
 import { draftIssues, parsePoc, renderWriteUp, reproduceCommand } from "../src/service/poc-issues";
-import { findingLanguage } from "../src/service/poc-sources";
+import { findingLanguage, isTestReference } from "../src/service/poc-sources";
 import { readTriage, writeTriage } from "../src/service/poc-triage";
 import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
 import served from "./fixtures/poc-results-languages.json";
+import languageCases from "./fixtures/poc-language-cases.json";
 import languageResults from "./fixtures/poc-language-results.json";
 
 const SERVICE = "https://service.invalid";
@@ -165,9 +166,9 @@ describe("the language of a finding", () => {
   test("a quoted snippet decides a new language before all in-target references", () => {
     const ref = (file: string, in_target = true, snippet: string | null = null) => ({ file, symbol: null, line: null, snippet, in_target });
     expect(findingLanguage([ref("contracts/Vault.sol", true, "contract Vault {}"), ref("test/vault.test.ts")])).toBe("solidity");
-    expect(findingLanguage([ref("contracts/Vault.sol"), ref("test/vault.test.ts", true, "test(1)")])).toBe("typescript");
-    expect(findingLanguage([ref("contracts/Vault.sol", true, "contract Vault {}"), ref("test/vault.test.ts", true, "test(1)")])).toBe("both");
-    expect(findingLanguage([ref("contracts/Vault.sol"), ref("test/vault.test.ts")])).toBe("both");
+    expect(findingLanguage([ref("contracts/Vault.sol"), ref("test/vault.test.ts", true, "test(1)")])).toBe("solidity");
+    expect(findingLanguage([ref("contracts/Vault.sol", true, "contract Vault {}"), ref("test/vault.test.ts", true, "test(1)")])).toBe("solidity");
+    expect(findingLanguage([ref("contracts/Vault.sol"), ref("test/vault.test.ts")])).toBe("solidity");
     expect(findingLanguage([ref("contracts/Vault.sol")])).toBe("solidity");
     expect(findingLanguage([ref("src/lib.rs", true, "fn main() {}"), ref("contracts/Vault.sol", true, "contract Vault {}")])).toBe("rust");
     expect(findingLanguage([ref("src/lib.rs", true, "fn main() {}"), ref("node/a.go", true, "func main() {}"), ref("contracts/Vault.sol", true, "x")])).toBe("both");
@@ -180,7 +181,7 @@ describe("the language of a finding", () => {
     const triagePath = await triaged(tools, "unclear", ["issue-1", "issue-36", "issue-37"]);
     const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium" });
     expect(blocking).toEqual([
-      "issue-36: poc_language_unclear, its code references in the codebase name files of more than one language (.ts, .py) (src/view.ts, tool/check.py). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "issue-36: poc_language_unclear, its code references in the codebase name product code in Python and TypeScript (src/view.ts, tool/check.py). An issue can name files of one language in its Assets. Otherwise set selected false",
       "issue-37: poc_language_unclear, its code references in the codebase name no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file (README.md). An issue can name files of one language in its Assets. Otherwise set selected false",
     ]);
     await expect(plan(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear", fields: { problems: blocking } });
@@ -188,6 +189,67 @@ describe("the language of a finding", () => {
     expect(notReadyCode(["issue-1: not triaged", ...blocking])).toBe("poc_language_unclear");
     expect(tools.posted).toEqual([]);
     expect(readTriage(triagePath).jobs).toEqual([]);
+  });
+  test("test references are recognised by directory and file name", () => {
+    for (const file of [
+      "test/a.ts",
+      "Tests/a.ts",
+      "src/__tests__/a.ts",
+      "src/a.test.ts",
+      "src/a.spec.tsx",
+      "tests/test_x.py",
+      "pkg/x_test.py",
+      "conftest.py",
+      "test/V.t.sol",
+      "script/D.s.sol",
+    ]) {
+      expect(isTestReference(file)).toBe(true);
+    }
+    for (const file of ["src/a.ts", "contracts/Vault.sol", "scripts/deploy.ts", "app/latest.py", "src/contest.ts", "src/testing.ts"]) {
+      expect(isTestReference(file)).toBe(false);
+    }
+  });
+
+  test("the shared cases give their language or refusal, and product code decides the message", () => {
+    const fixturePath = join(import.meta.dir, "fixtures/poc-language-cases.json");
+    const raw = readFileSync(fixturePath, "utf-8");
+    expect(createHash("sha256").update(raw).digest("hex")).toBe("a922870faadb3ef0aaf694611e9bee2d21e9cfcfd4148aed91f0632ce11261a1");
+    expect(languageCases.cases).toHaveLength(14);
+    const exactMessages: Record<string, string> = {
+      "product code in two languages, both quoted":
+        "issue-7: poc_language_unclear, its code references in the codebase name product code in Solidity and TypeScript (contracts/Vault.sol, scripts/deploy.ts). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "product code in two languages, none quoted":
+        "issue-7: poc_language_unclear, its code references in the codebase name product code in Python and Solidity (contracts/Vault.sol, app/vault.py). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "test files of two languages and no product code":
+        "issue-7: poc_language_unclear, its code references in the codebase name test files in Solidity and TypeScript (test/a.test.ts, test/B.t.sol). An issue can name files of one language in its Assets. Otherwise set selected false",
+    };
+    for (const entry of languageCases.cases) {
+      const language = findingLanguage(entry.code_references);
+      if ("language" in entry) {
+        expect(language).toBe(entry.language);
+        const request = {
+          finding_key: "issue-7",
+          source: { kind: "issue" as const, repository: "example/review", number: 7 },
+          title: entry.name,
+          body: "",
+          code_references: entry.code_references,
+          details: null,
+          triage: {} as PocFindingRequest["triage"],
+        };
+        expect(withLanguage(request).language).toBe(entry.language);
+      } else if (entry.refused === "rust and go" || entry.refused === "two languages") {
+        expect(language).toBe("both");
+      } else {
+        expect(entry.refused).toBe("no language");
+        expect(language).toBeNull();
+      }
+      if ("refused" in entry && entry.refused === "two languages") {
+        const problem = languageProblem("issue-7", entry.code_references);
+        expect(problem).not.toBeNull();
+        expect(problem).toContain(entry.languages.join(" and "));
+        expect(problem).toBe(exactMessages[entry.name]);
+      }
+    }
   });
 });
 

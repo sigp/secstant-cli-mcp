@@ -1,0 +1,282 @@
+{
+  "cases": [
+    {
+      "name": "rust finding that quotes a TypeScript client",
+      "code_references": [
+        {
+          "file": "sdk/client.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": "send()",
+          "in_target": true
+        },
+        {
+          "file": "alpha/src/lib.rs",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "rust"
+    },
+    {
+      "name": "rust fence with a go asset",
+      "code_references": [
+        {
+          "file": "alpha/src/lib.rs",
+          "symbol": null,
+          "line": null,
+          "snippet": "fn f() {}",
+          "in_target": true
+        },
+        {
+          "file": "beta/main.go",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "refused": "rust and go"
+    },
+    {
+      "name": "go finding",
+      "code_references": [
+        {
+          "file": "node/chain.go",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "go"
+    },
+    {
+      "name": "solidity finding that quotes a TypeScript exploit test",
+      "code_references": [
+        {
+          "file": "test/Vault.test.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": "drains()",
+          "in_target": true
+        },
+        {
+          "file": "contracts/Vault.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "solidity"
+    },
+    {
+      "name": "python finding that quotes a TypeScript end to end test",
+      "code_references": [
+        {
+          "file": "e2e/vault.spec.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": "it()",
+          "in_target": true
+        },
+        {
+          "file": "app/vault.py",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "python"
+    },
+    {
+      "name": "one language in two files",
+      "code_references": [
+        {
+          "file": "src/a.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        },
+        {
+          "file": "src/b.tsx",
+          "symbol": null,
+          "line": null,
+          "snippet": "const b = 1;",
+          "in_target": true
+        }
+      ],
+      "language": "typescript"
+    },
+    {
+      "name": "one language, test file only",
+      "code_references": [
+        {
+          "file": "tests/test_vault.py",
+          "symbol": null,
+          "line": null,
+          "snippet": "def test_x(): pass",
+          "in_target": true
+        }
+      ],
+      "language": "python"
+    },
+    {
+      "name": "product code in two languages, one quoted",
+      "code_references": [
+        {
+          "file": "contracts/Vault.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": "function withdraw()",
+          "in_target": true
+        },
+        {
+          "file": "scripts/deploy.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "solidity"
+    },
+    {
+      "name": "product code in two languages, both quoted",
+      "code_references": [
+        {
+          "file": "contracts/Vault.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": "function withdraw()",
+          "in_target": true
+        },
+        {
+          "file": "scripts/deploy.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": "deploy()",
+          "in_target": true
+        }
+      ],
+      "refused": "two languages",
+      "languages": [
+        "Solidity",
+        "TypeScript"
+      ]
+    },
+    {
+      "name": "product code in two languages, none quoted",
+      "code_references": [
+        {
+          "file": "contracts/Vault.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        },
+        {
+          "file": "app/vault.py",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "refused": "two languages",
+      "languages": [
+        "Python",
+        "Solidity"
+      ]
+    },
+    {
+      "name": "test files of two languages and no product code",
+      "code_references": [
+        {
+          "file": "test/a.test.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        },
+        {
+          "file": "test/B.t.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "refused": "two languages",
+      "languages": [
+        "Solidity",
+        "TypeScript"
+      ]
+    },
+    {
+      "name": "test files of two languages, one quoted",
+      "code_references": [
+        {
+          "file": "test/a.test.ts",
+          "symbol": null,
+          "line": null,
+          "snippet": "it()",
+          "in_target": true
+        },
+        {
+          "file": "test/B.t.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "typescript"
+    },
+    {
+      "name": "reference outside the target is not read",
+      "code_references": [
+        {
+          "file": "Vault.sol",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": false
+        },
+        {
+          "file": "app/vault.py",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "language": "python"
+    },
+    {
+      "name": "no file of a supported language",
+      "code_references": [
+        {
+          "file": "README.md",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        },
+        {
+          "file": "docs/design.txt",
+          "symbol": null,
+          "line": null,
+          "snippet": null,
+          "in_target": true
+        }
+      ],
+      "refused": "no language"
+    }
+  ]
+}
