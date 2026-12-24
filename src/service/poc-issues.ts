@@ -5,7 +5,7 @@ import { ToolError } from "../kernel/errors";
 import { SecstantApiError } from "../kernel/http";
 import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocLanguage, type PocJob, type ServiceClient, type PocScanFindings } from "./api";
 import { githubRateLimited } from "./github";
-import { POC_FILE_NAMES } from "./poc";
+import { POC_FILE_NAMES, cleanEnvironmentNote } from "./poc";
 import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
 import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
@@ -286,7 +286,8 @@ function typescriptCommand(poc: TypeScriptPoc): string {
 }
 
 function pythonCommand(poc: PythonPoc): string {
-  const command = ["python3", "-m", "pytest", shellWord(`${poc.test_file}::${poc.test_filter}`)].join(" ");
+  const testFile = poc.test_file.startsWith("@") ? `./${poc.test_file}` : poc.test_file;
+  const command = ["python3", "-m", "pytest", shellWord(`${testFile}::${poc.test_filter}`)].join(" ");
   return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
 }
 
@@ -320,7 +321,7 @@ function relativePathProblem(field: string, path: string): string | null {
   return CONTROL_CHARACTER.test(path) ? `poc.${field} holds a control character` : null;
 }
 
-const PATH_PART = /^[A-Za-z0-9_.][A-Za-z0-9_.+~@-]*$/;
+const PATH_PART = /^[A-Za-z0-9_.@][A-Za-z0-9_.+~@-]*$/;
 
 function languagePathProblem(field: string, path: string): string | null {
   const basic = relativePathProblem(field, path);
@@ -416,23 +417,30 @@ export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage |
   for (const field of ["pinned_exit", "fixed_exit"] as const) {
     if (!Number.isInteger(value[field])) return `the service result has no poc.${field}`;
   }
+  let hasEnvironmentNote = false;
+  let environmentNote: string | undefined;
   for (const field of fields) {
     if (field === "environment_note") {
-      if (typeof value[field] !== "string" || value[field].length < 1) return `the service result has no poc.${field}`;
+      if (typeof value[field] !== "string") return `the service result has no poc.${field}`;
+      hasEnvironmentNote = true;
+      const cleaned = cleanEnvironmentNote(value[field]);
+      environmentNote = cleaned === "" ? undefined : cleaned;
     } else if (MAY_BE_EMPTY.has(field) ? typeof value[field] !== "string" : !text(value[field])) {
       return `the service result has no poc.${field}`;
     }
   }
-  if (typeof value.environment_note === "string" && value.environment_note.length > 4000) {
+  if (environmentNote !== undefined && environmentNote.length > 4000) {
     return "the service result is refused, poc.environment_note is longer than 4000 characters";
-  }
-  if (typeof value.environment_note === "string" && /[\u0000-\u001f\u007f-\u009f]/.test(value.environment_note)) {
-    return "the service result is refused, poc.environment_note holds a control character";
   }
   if (value.pinned_exit !== 0 || value.fixed_exit !== 100) {
     return `the service reports confirmed with pinned exit ${String(value.pinned_exit)} and fixed exit ${String(value.fixed_exit)}, a confirmed PoC has 0 and 100`;
   }
-  const poc = value as unknown as PocDetails;
+  const copy: Record<string, unknown> = { ...value };
+  if (hasEnvironmentNote) {
+    if (environmentNote === undefined) delete copy.environment_note;
+    else copy.environment_note = environmentNote;
+  }
+  const poc = copy as unknown as PocDetails;
   const problem = POC_CHECKS[language](poc, findingKey);
   return problem ? `the service result is refused, ${problem}` : poc;
 }

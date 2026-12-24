@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CommandInput } from "../src/kernel/framework";
 import { HttpTransport } from "../src/kernel/http";
 import { ServiceClient, type PocJobRequest, type PocLanguage } from "../src/service/api";
@@ -195,18 +195,67 @@ describe("the language of a finding", () => {
       "test/a.ts",
       "Tests/a.ts",
       "src/__tests__/a.ts",
+      "packages/a/__tests__/x.ts",
       "src/a.test.ts",
       "src/a.spec.tsx",
       "tests/test_x.py",
       "pkg/x_test.py",
       "conftest.py",
-      "test/V.t.sol",
+      "test/Vault.t.sol",
       "script/D.s.sol",
     ]) {
       expect(isTestReference(file)).toBe(true);
     }
-    for (const file of ["src/a.ts", "contracts/Vault.sol", "scripts/deploy.ts", "app/latest.py", "src/contest.ts", "src/testing.ts"]) {
+    for (const file of [
+      "src/a.ts",
+      "contracts/Vault.sol",
+      "contracts/Attest.sol",
+      "src/latest/Vault.sol",
+      "scripts/deploy.ts",
+      "app/latest.py",
+      "src/contest.ts",
+      "src/testing.ts",
+    ]) {
       expect(isTestReference(file)).toBe(false);
+    }
+  });
+
+  test("a checkout below a tests directory does not make a reference a test reference", async () => {
+    const base = mkdtempSync(join(tmpdir(), "secstant-tests-checkout-"));
+    try {
+      const target = join(base, "tests", "repo");
+      mkdirSync(dirname(target), { recursive: true });
+      cpSync(fixture.root, target, { recursive: true });
+      const checkoutPath = join(target, "review");
+      const body = issueBody(null, ['```solidity title="contracts/Vault.sol::drain()"', "function drain() external {}", "```"]);
+      const stub = githubAndService(
+        SERVICE,
+        (url) => {
+          throw new Error(`Unexpected service request: ${url.href}`);
+        },
+        { extraIssues: () => [{ number: 40, title: "Drain", body }] },
+      );
+      const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+      const deps = { fetch: stub.fetch, service: async () => client };
+      const { triage_path } = await writeContext(
+        { checkout: checkoutPath, codebases: ["alpha"], withScanGuidance: false, dir: join(base, "batch"), confirm: { reviewRepo: true, codebases: true, threatModel: true } },
+        deps,
+      );
+      const first = await gather(triage_path, deps, { includeCovered: false });
+      seedFindings(first);
+      const finding = first.triage.findings.find((entry) => entry.finding_key === "issue-40")!;
+      finding.codebase = "alpha";
+      finding.codebase_source = "user";
+      writeTriage(triage_path, first.triage);
+      const gathered = await gather(triage_path, deps, { includeCovered: false });
+      const candidate = gathered.candidates.find((entry) => entry.finding_key === "issue-40")!;
+      expect(gathered.checkout.top).toContain(join("tests", "repo"));
+      expect(candidate.code_references).toHaveLength(1);
+      expect(candidate.code_references[0].file).toBe("contracts/Vault.sol");
+      expect(isTestReference(candidate.code_references[0].file)).toBe(false);
+      expect(findingLanguage(candidate.code_references)).toBe("solidity");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 
@@ -446,29 +495,29 @@ describe("a new language PoC result", () => {
     }
   });
   test("path fields follow the scanner rule", () => {
-    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x"];
+    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts"];
     for (const [poc, key, language] of results) {
       for (const value of invalid) {
         expect(parsePoc({ ...poc, project_dir: value }, key, language)).toStartWith("the service result is refused, poc.project_dir ");
         expect(parsePoc({ ...poc, test_file: value }, key, language)).toStartWith("the service result is refused, poc.test_file ");
       }
-      for (const value of [".", "packages/core", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
+      for (const value of [".", "packages/core", "packages/@scope/name", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
         expect(parsePoc({ ...poc, project_dir: value }, key, language)).toEqual({ ...poc, project_dir: value });
       }
     }
-    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x"]) {
+    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts"]) {
       expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toStartWith("the service result is refused, poc.runner_config ");
     }
-    for (const value of ["src/a-b.test.ts", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
+    for (const value of ["src/a-b.test.ts", "packages/@scope/name.ts", "@scope/pkg/x.ts", "a/@scope/x.ts", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
       expect(parsePoc({ ...typescript, test_file: value }, "issue-30", "typescript")).toEqual({ ...typescript, test_file: value });
     }
-    for (const value of ["test/a-b.py", "packages/core@2/x.py", "a.b/c_d/e-f.py"]) {
+    for (const value of ["test/a-b.py", "packages/@scope/name.py", "@scope/pkg/x.py", "a/@scope/x.py", "packages/core@2/x.py", "a.b/c_d/e-f.py"]) {
       expect(parsePoc({ ...python, test_file: value }, "issue-31", "python")).toEqual({ ...python, test_file: value });
     }
-    for (const value of ["test/a-b.sol", "packages/core@2/x.sol", "a.b/c_d/e-f.sol"]) {
+    for (const value of ["test/a-b.sol", "packages/@scope/name.sol", "@scope/pkg/x.sol", "a/@scope/x.sol", "packages/core@2/x.sol", "a.b/c_d/e-f.sol"]) {
       expect(parsePoc({ ...solidity, test_file: value }, "issue-32", "solidity")).toEqual({ ...solidity, test_file: value });
     }
-    for (const value of ["vitest.config.ts", "config/vitest.config.ts", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
+    for (const value of ["vitest.config.ts", "config/vitest.config.ts", "packages/@scope/name", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
       expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toEqual({ ...typescript, runner_config: value });
     }
   });
@@ -482,16 +531,50 @@ describe("an environment note", () => {
     [served["issue-32"], "issue-32", "solidity"],
   ] as const;
 
-  test("TypeScript, Python and Solidity accept a note of 1 to 4000 characters and refuse any other value", () => {
+  test("TypeScript, Python and Solidity clean control characters, treat an empty note as absent and refuse an invalid or long note", () => {
+    const dirty = "npm installed\u001b[31m without\u0007 the frozen lock";
+    const cleaned = "npm installed[31m without the frozen lock";
     for (const [poc, key, language] of results) {
       expect(parsePoc({ ...poc, environment_note: note }, key, language)).toEqual({ ...poc, environment_note: note });
       expect(parsePoc({ ...poc, environment_note: "x".repeat(4000) }, key, language)).toEqual({ ...poc, environment_note: "x".repeat(4000) });
-      for (const value of [null, 42, "", "x".repeat(4001), "a\nb", "a\tb", "a\u0000b", "a\u001bb"]) {
+      expect(parsePoc({ ...poc, environment_note: dirty }, key, language)).toEqual({ ...poc, environment_note: cleaned });
+      expect(parsePoc({ ...poc, environment_note: "a\nb\tc\u0000\u001b\u007f\u0085\u009f" }, key, language)).toEqual({ ...poc, environment_note: "abc" });
+      expect(parsePoc({ ...poc, environment_note: "x".repeat(4000) + "\u0007" }, key, language)).toEqual({ ...poc, environment_note: "x".repeat(4000) });
+      expect(parsePoc({ ...poc, environment_note: "\u0000\u0007\u001b\u007f\u0085\u009f" }, key, language)).toEqual(poc);
+      expect(parsePoc({ ...poc, environment_note: "" }, key, language)).toEqual(poc);
+      for (const value of [null, 42, "x".repeat(4001)]) {
         const problem = parsePoc({ ...poc, environment_note: value }, key, language);
         expect(typeof problem).toBe("string");
         expect(problem).toContain("environment_note");
       }
     }
+  });
+
+  test("the write-up uses the cleaned environment note in inline code", () => {
+    const dirty = "npm installed\u001b[31m without\u0007 the frozen lock";
+    const cleaned = "npm installed[31m without the frozen lock";
+    const parsed = parsePoc({ ...served["issue-30"], environment_note: dirty }, "issue-30", "typescript");
+    if (typeof parsed === "string") throw new Error(parsed);
+    const text = renderWriteUp({
+      marker: `<!-- secstant-poc issue-30 ${"a".repeat(64)} -->`,
+      repository: "example/alpha",
+      commit: "0".repeat(40),
+      summary: null,
+      rating: { impact: "high", likelihood: "medium", severity: "high" },
+      labelRating: null,
+      trigger: "A peer sends a frame.",
+      impact: null,
+      requirements: ["Default configuration"],
+      rootCause: null,
+      poc: parsed,
+      pocDescription: "The test sends the frame.",
+      fixDescription: "Check the length.",
+      testPatch: "test.patch\n",
+      fixPatch: "fix.patch\n",
+    }).full;
+    expect(text).toContain(`Environment note: \`${cleaned}\`\n`);
+    expect(text).not.toContain("\u001b");
+    expect(text).not.toContain("\u0007");
   });
 
   test("the write-up shows the note directly after the reproduce command and leaves output unchanged without it", () => {
@@ -613,6 +696,8 @@ describe("the printed command for a new language", () => {
     const solidity = served["issue-32"];
     expect(reproduceCommand(parsed(python, "issue-31", "python"))).toBe("python3 -m pytest tests/test_poc_issue_31.py::test_poc_issue_31");
     expect(reproduceCommand(parsed({ ...python, project_dir: "app" }, "issue-31", "python"))).toBe("cd app && python3 -m pytest tests/test_poc_issue_31.py::test_poc_issue_31");
+    const scoped = parsed({ ...python, test_file: "@scope/tests/test_poc_issue_7.py", test_filter: "test_poc_issue_7" }, "issue-7", "python");
+    expect(reproduceCommand(scoped)).toBe("python3 -m pytest ./@scope/tests/test_poc_issue_7.py::test_poc_issue_7");
     expect(reproduceCommand(parsed(solidity, "issue-32", "solidity"))).toBe("forge test -vvv --match-path test/PocIssue32.t.sol --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
     expect(reproduceCommand(parsed({ ...solidity, project_dir: "app" }, "issue-32", "solidity"))).toBe("cd app && forge test -vvv --match-path test/PocIssue32.t.sol --match-contract '^PocIssue32$' --match-test '^test_poc_issue_32\\(\\)$'");
   });
@@ -696,7 +781,7 @@ describe("the shared result fixture", () => {
 
   test("the fixture matches the contract hash and each result is accepted only for its own language", () => {
     const raw = readFileSync(fixturePath, "utf-8");
-    expect(createHash("sha256").update(raw).digest("hex")).toBe("3f059d5a5592f86eb7e911e223397c82e8c6fad1f3f61611472ebe7134f9946b");
+    expect(createHash("sha256").update(raw).digest("hex")).toBe("f3cb1bc4848cef7db4abb3c493bac82f4517068d37dd02c5423348c35ec25005");
     expect(languageResults.finding_key).toBe("issue-7");
     const expected = {
       typescript: "cd packages/core && npx vitest --config vitest.config.ts run src/poc_issue_7.test.ts",
@@ -715,6 +800,33 @@ describe("the shared result fixture", () => {
         expect(parsePoc(result, "issue-7", other)).toBe(`the service result has poc.language ${JSON.stringify(language)} for a ${other} finding`);
       }
     }
+  });
+
+  test("the shared environment note example parses, prints its command and stands in inline code in the draft write-up", () => {
+    const example = languageResults.environment_note_example;
+    const parsed = parsePoc(example, "issue-7", "typescript");
+    expect(typeof parsed).not.toBe("string");
+    expect(parsed).toEqual(example);
+    if (typeof parsed === "string") throw new Error(parsed);
+    expect(reproduceCommand(parsed)).toStartWith("cd packages/@scope/core && ");
+    const text = renderWriteUp({
+      marker: `<!-- secstant-poc issue-7 ${"a".repeat(64)} -->`,
+      repository: "example/alpha",
+      commit: "0".repeat(40),
+      summary: null,
+      rating: { impact: "high", likelihood: "medium", severity: "high" },
+      labelRating: null,
+      trigger: "A peer sends a frame.",
+      impact: null,
+      requirements: ["Default configuration"],
+      rootCause: null,
+      poc: parsed,
+      pocDescription: "The test sends the frame.",
+      fixDescription: "Check the length.",
+      testPatch: "test.patch\n",
+      fixPatch: "fix.patch\n",
+    }).full;
+    expect(text).toContain(`Environment note: \`${example.environment_note}\`\n`);
   });
 });
 

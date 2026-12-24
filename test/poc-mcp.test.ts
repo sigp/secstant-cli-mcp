@@ -1051,6 +1051,25 @@ describe("1.5 prompts, step 6, and the results", () => {
     expect(after.environment_note).toBe(note);
   });
 
+  test("secstant_poc_get removes control characters from environment_note and omits a note that is empty after cleaning", async () => {
+    const dirty = "npm installed\u001b[31m without\u0007 the frozen lock";
+    const cleaned = "npm installed[31m without the frozen lock";
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    mcp.answers.push("accept");
+    const started = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(started.body.status).toBe("started");
+    mcp.world.findingPoc = { language: "typescript", project_dir: ".", runner: "vitest", runner_config: "", test_file: "src/poc_issue_1.test.ts", test_filter: "poc_issue_1", pinned_exit: 0, fixed_exit: 100, environment_note: dirty };
+    const withControl = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+    const cleanedFinding = withControl.body.jobs[0].findings.find((finding: { finding_key: string }) => finding.finding_key === "issue-1");
+    expect(cleanedFinding.environment_note).toBe(cleaned);
+    mcp.world.findingPoc = { language: "typescript", project_dir: ".", runner: "vitest", runner_config: "", test_file: "src/poc_issue_1.test.ts", test_filter: "poc_issue_1", pinned_exit: 0, fixed_exit: 100, environment_note: "\u0000\u0007\u001b\u007f\u0085\u009f" };
+    const emptied = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+    const emptyFinding = emptied.body.jobs[0].findings.find((finding: { finding_key: string }) => finding.finding_key === "issue-1");
+    expect(emptyFinding.environment_note).toBeUndefined();
+  });
+
   test("a finding error on an incomplete build is shown whole by secstant_poc_get", async () => {
     const message = "poc-patch failed: compiled_image_missing: compiled target image unavailable for build tier 'partial'; dynamic/proof stages require a fresh full or scoped build";
     const mcp = await connect({ staff: true, dialogs: true });

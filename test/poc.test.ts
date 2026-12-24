@@ -19,6 +19,7 @@ import { workLock } from "../src/service/work-files";
 import { createHash } from "node:crypto";
 import { emptyFinding, readTriage, writeTriage, type TriageFile, type TriageFinding } from "../src/service/poc-triage";
 import { ALPHA_LIB, CLOSED_ISSUES, ISSUES, PRIVATE_REPOSITORIES, REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type GithubOptions, type ReviewCheckout } from "./fixtures/review-checkout";
+import languageResults from "./fixtures/poc-language-results.json";
 
 const SERVICE = "https://service.invalid";
 const configHome = mkdtempSync(join(tmpdir(), "secstant-poc-config-"));
@@ -337,6 +338,89 @@ describe("poc fetch", () => {
       const mention = "Not pinned by the lock: @types/node@22.0.0";
       expect(await run(mention, false)).toContain(`Environment note: ${mention}`);
       expect(((await run(mention, true)) as { findings: Record<string, unknown>[] }).findings[0].environment_note).toBe(mention);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the shared environment note example prints exactly in poc fetch text", async () => {
+    const example = languageResults.environment_note_example;
+    const dir = mkdtempSync(join(tmpdir(), "secstant-fetch-shared-note-"));
+    const text = "diff --git a/x b/x\n";
+    const job = { id: "poc_1", status: "completed", findings: [{ finding_key: "issue-7", status: "confirmed", files: ["test.patch"] }] };
+    const result = {
+      finding_key: "issue-7",
+      status: "confirmed",
+      poc: example,
+      files: [{ name: "test.patch", text, sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) }],
+    };
+    const stub = githubAndService(SERVICE, (url) => {
+      if (url.pathname === "/portal/v1/poc/jobs/poc_1") return Response.json(job);
+      if (url.pathname === "/portal/v1/poc/jobs/poc_1/findings/issue-7") return Response.json(result);
+      throw new Error(`Unexpected service request: ${url.href}`);
+    });
+    const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
+    const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(client);
+    try {
+      const input = new CommandInput(["poc_1"], { dir });
+      const context = new ServiceContext(input);
+      const printed: string[] = [];
+      spyOn(context, "print").mockImplementation((value: string) => void printed.push(value));
+      await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc fetch")!.run(context, input);
+      expect(printed[0].split("\n")).toContain(`Environment note: ${example.environment_note}`);
+    } finally {
+      service.mockRestore();
+      network.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("poc fetch removes control characters from environment_note and omits a note that is empty after cleaning", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "secstant-fetch-control-"));
+    const dirty = "npm installed\u001b[31m without\u0007 the frozen lock";
+    const cleaned = "npm installed[31m without the frozen lock";
+    const run = async (environmentNote: string, json: boolean) => {
+      const text = "diff --git a/x b/x\n";
+      const job = { id: "poc_1", status: "completed", findings: [{ finding_key: "issue-1", status: "confirmed", files: ["test.patch"] }] };
+      const result = {
+        finding_key: "issue-1",
+        status: "confirmed",
+        poc: { environment_note: environmentNote },
+        files: [{ name: "test.patch", text, sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) }],
+      };
+      const stub = githubAndService(SERVICE, (url) => {
+        if (url.pathname === "/portal/v1/poc/jobs/poc_1") return Response.json(job);
+        if (url.pathname === "/portal/v1/poc/jobs/poc_1/findings/issue-1") return Response.json(result);
+        throw new Error(`Unexpected service request: ${url.href}`);
+      });
+      const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+      const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
+      const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(client);
+      try {
+        const input = new CommandInput(["poc_1"], { dir, ...(json ? { json: true } : {}) });
+        const context = new ServiceContext(input);
+        const printed: unknown[] = [];
+        if (json) spyOn(context, "printJson").mockImplementation((value) => void printed.push(value));
+        else spyOn(context, "print").mockImplementation((value: string) => void printed.push(value));
+        await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc fetch")!.run(context, input);
+        return printed[0];
+      } finally {
+        service.mockRestore();
+        network.mockRestore();
+      }
+    };
+    try {
+      const text = (await run(dirty, false)) as string;
+      expect(text.split("\n")).toContain(`Environment note: ${cleaned}`);
+      expect(text).not.toContain("\u001b");
+      expect(text).not.toContain("\u0007");
+      const json = (await run(dirty, true)) as { findings: Record<string, unknown>[] };
+      expect(json.findings[0].environment_note).toBe(cleaned);
+      const emptyText = (await run("\u0000\u0007\u001b\u007f\u0085\u009f", false)) as string;
+      expect(emptyText).not.toContain("Environment note:");
+      const emptyJson = (await run("\u0000\u0007\u001b\u007f\u0085\u009f", true)) as { findings: Record<string, unknown>[] };
+      expect(emptyJson.findings[0].environment_note).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

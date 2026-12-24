@@ -96,6 +96,10 @@ function sha256(text: string): string {
   return createHash("sha256").update(text, "utf-8").digest("hex");
 }
 
+export function cleanEnvironmentNote(note: string): string {
+  return note.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+}
+
 function batchId(): string {
   const now = new Date();
   const pad = (value: number) => String(value).padStart(2, "0");
@@ -1310,7 +1314,9 @@ export async function fetchJobFiles(service: ServiceClient, jobId: string, workD
       return file;
     });
     for (const file of verified) workWrite(workDir, join(directory, file.name), file.text);
-    const note = result.poc && typeof result.poc.environment_note === "string" ? result.poc.environment_note : undefined;
+    const rawNote = result.poc && typeof result.poc.environment_note === "string" ? result.poc.environment_note : undefined;
+    const cleanedNote = rawNote === undefined ? undefined : cleanEnvironmentNote(rawNote);
+    const note = cleanedNote === "" ? undefined : cleanedNote;
     findings.push({
       finding_key: entry.finding_key,
       status: result.status,
