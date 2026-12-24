@@ -474,6 +474,94 @@ describe("a new language PoC result", () => {
   });
 });
 
+describe("an environment note", () => {
+  const note = "npm installed without the frozen lock in root ., because package-lock.json is out of date with package.json. Not pinned by the lock: is-number@7.0.0";
+  const results = [
+    [served["issue-30"], "issue-30", "typescript"],
+    [served["issue-31"], "issue-31", "python"],
+    [served["issue-32"], "issue-32", "solidity"],
+  ] as const;
+
+  test("TypeScript, Python and Solidity accept a note of 1 to 4000 characters and refuse any other value", () => {
+    for (const [poc, key, language] of results) {
+      expect(parsePoc({ ...poc, environment_note: note }, key, language)).toEqual({ ...poc, environment_note: note });
+      expect(parsePoc({ ...poc, environment_note: "x".repeat(4000) }, key, language)).toEqual({ ...poc, environment_note: "x".repeat(4000) });
+      for (const value of [null, 42, "", "x".repeat(4001), "a\nb", "a\tb", "a\u0000b", "a\u001bb"]) {
+        const problem = parsePoc({ ...poc, environment_note: value }, key, language);
+        expect(typeof problem).toBe("string");
+        expect(problem).toContain("environment_note");
+      }
+    }
+  });
+
+  test("the write-up shows the note directly after the reproduce command and leaves output unchanged without it", () => {
+    const parts = (poc: unknown) => ({
+      marker: `<!-- secstant-poc issue-30 ${"a".repeat(64)} -->`,
+      repository: "example/alpha",
+      commit: "0".repeat(40),
+      summary: null,
+      rating: { impact: "high", likelihood: "medium", severity: "high" },
+      labelRating: null,
+      trigger: "A peer sends a frame.",
+      impact: null,
+      requirements: ["Default configuration"],
+      rootCause: null,
+      poc,
+      pocDescription: "The test sends the frame.",
+      fixDescription: "Check the length.",
+      testPatch: "test.patch\n",
+      fixPatch: "fix.patch\n",
+    }) as unknown as Parameters<typeof renderWriteUp>[0];
+    for (const [poc, key, language] of results) {
+      const parsed = parsePoc(poc, key, language);
+      if (typeof parsed === "string") throw new Error(parsed);
+      const without = renderWriteUp(parts(parsed)).full;
+      expect(without).not.toContain("Environment note:");
+      const withNote = renderWriteUp(parts({ ...parsed, environment_note: note })).full;
+      const block = ["```", reproduceCommand(parsed), "```"].join("\n");
+      expect(withNote).toContain(`${block}\nEnvironment note: ${note}\n\nThe test passes on the pinned commit.`);
+      expect(withNote.replace(`Environment note: ${note}\n`, "")).toBe(without);
+    }
+  });
+
+  test("the draft shows the note directly after the reproduce command, and without it the draft is byte for byte as before", async () => {
+    const tools = harness();
+    const triagePath = await triaged(tools, "env-note-draft", ["issue-30"]);
+    await start(tools, triagePath);
+    const files = ["test.patch", "fix.patch"].map((name) => ({ name, text: `${name}\n`, sha256: createHash("sha256").update(`${name}\n`).digest("hex"), bytes: name.length + 1 }));
+    const findings = [
+      {
+        finding_key: "issue-30",
+        source: { kind: "issue", repository: "example/review", number: 30 },
+        title: "t",
+        status: "confirmed",
+        severity: "high",
+        verdict_reason: null,
+        error: null,
+        files: files.map((file) => file.name),
+      },
+    ];
+    let current: Record<string, unknown> = {};
+    tools.control.read = (path) => {
+      const key = /\/findings\/([^/]+)$/.exec(path)?.[1];
+      if (!key) return { id: "poc_1", status: "completed", format: "patch-v2", target: { repository: "example/alpha", commit_sha: fixture.commits.alpha }, counts: {}, findings };
+      const issue = { title: null, summary: null, trigger: "A peer sends a frame.", impact: null, root_cause: null, poc_description: "The test sends the frame.", fix_description: "Check the length." };
+      return { ...findings.find((finding) => finding.finding_key === key), poc: { ...served["issue-30"], ...current }, issue, files };
+    };
+    const withoutReport = await draftIssues(triagePath, tools.deps);
+    expect(withoutReport.problems).toEqual([]);
+    const draftFile = withoutReport.drafts.find((draft) => draft.finding_key === "issue-30")!.files[0];
+    const withoutText = readFileSync(draftFile, "utf-8");
+    expect(withoutText).not.toContain("Environment note:");
+    current = { environment_note: note };
+    const withReport = await draftIssues(triagePath, tools.deps);
+    expect(withReport.problems).toEqual([]);
+    const withText = readFileSync(withReport.drafts.find((draft) => draft.finding_key === "issue-30")!.files[0], "utf-8");
+    expect(withText).toContain(`Environment note: ${note}\n\nThe test passes on the pinned commit.`);
+    expect(withText.replace(`Environment note: ${note}\n`, "")).toBe(withoutText);
+  });
+});
+
 describe("the printed command for a new language", () => {
   const parsed = (value: unknown, key: string, language: PocLanguage) => {
     const poc = parsePoc(value, key, language);
@@ -605,6 +693,46 @@ describe("the shared result fixture", () => {
 });
 
 describe("an environment failure", () => {
+  test("poc show displays a failed job's whole error and the same error of a Rust finding", async () => {
+    const message = "poc-patch failed: compiled_image_missing: compiled target image unavailable for build tier 'partial'; dynamic/proof stages require a fresh full or scoped build";
+    const error = { code: "poc_failed", message };
+    const job = {
+      id: "poc_failed",
+      status: "failed",
+      format: "patch-v2",
+      target: { label: "alpha", repository: "example/alpha", clone_url: "https://github.com/example/alpha", commit_sha: "a".repeat(40) },
+      model: null,
+      created_date: "2026-12-18T02:10:00Z",
+      completed_date: "2026-12-18T02:11:00Z",
+      estimated_completion_seconds: null,
+      instances: 1,
+      created_by: { user_id: "usr_1" },
+      counts: { error: 1 },
+      cost_usd: null,
+      error,
+      findings: [{ finding_key: "issue-1", source: { kind: "issue", repository: "example/review", number: 1 }, title: "Frame length overflows", status: "error", severity: "high", verdict_reason: null, error, files: [] }],
+    };
+    const stub = githubAndService(SERVICE, (url) => {
+      if (url.pathname === "/portal/v1/poc/jobs/poc_failed") return Response.json(job);
+      throw new Error(`Unexpected service request: ${url.href}`);
+    });
+    const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+    const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
+    const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(client);
+    try {
+      const input = new CommandInput(["poc_failed"], {});
+      const context = new ServiceContext(input);
+      const printed: string[] = [];
+      spyOn(context, "print").mockImplementation((text: string) => void printed.push(text));
+      const code = await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc show")!.run(context, input);
+      expect(code).toBe(1);
+      expect(printed.join("\n")).toContain("compiled target image unavailable for build tier 'partial'; dynamic/proof stages require a fresh full or scoped build");
+    } finally {
+      service.mockRestore();
+      network.mockRestore();
+    }
+  });
+
   test("poc show displays the code and the reason line", async () => {
     const line = "No matching distribution found for examplepkg==9.9.9";
     const job = {

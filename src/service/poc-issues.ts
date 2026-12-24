@@ -139,6 +139,7 @@ interface TypeScriptPoc {
   runner_config: string;
   test_file: string;
   test_filter: string;
+  environment_note?: string;
 }
 
 interface PythonPoc {
@@ -146,6 +147,7 @@ interface PythonPoc {
   project_dir: string;
   test_file: string;
   test_filter: string;
+  environment_note?: string;
 }
 
 interface SolidityPoc {
@@ -154,6 +156,7 @@ interface SolidityPoc {
   test_file: string;
   test_contract: string;
   test_filter: string;
+  environment_note?: string;
 }
 
 type LanguagePoc = RustPoc | GoPoc | TypeScriptPoc | PythonPoc | SolidityPoc;
@@ -166,8 +169,8 @@ const POC_FIELDS: Record<PocLanguage, readonly string[]> = {
   python: ["project_dir", "test_file", "test_filter"],
   solidity: ["project_dir", "test_file", "test_contract", "test_filter"],
 };
-const OPTIONAL_POC_FIELDS: Record<PocLanguage, readonly string[]> = { rust: ["module_dir"], go: [], typescript: [], python: [], solidity: [] };
-const ALL_POC_FIELDS = [...new Set(Object.values(POC_FIELDS).flat())];
+const OPTIONAL_POC_FIELDS: Record<PocLanguage, readonly string[]> = { rust: ["module_dir"], go: [], typescript: ["environment_note"], python: ["environment_note"], solidity: ["environment_note"] };
+const ALL_POC_FIELDS = [...new Set([...Object.values(POC_FIELDS).flat(), ...Object.values(OPTIONAL_POC_FIELDS).flat()])];
 const MAY_BE_EMPTY: ReadonlySet<string> = new Set(["cargo_flags", "go_flags", "runner_config"]);
 const GO_FLAG = /^(?:-race|-tags=[^\s,]+(?:,[^\s,]+)*)$/;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
@@ -414,7 +417,17 @@ export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage |
     if (!Number.isInteger(value[field])) return `the service result has no poc.${field}`;
   }
   for (const field of fields) {
-    if (MAY_BE_EMPTY.has(field) ? typeof value[field] !== "string" : !text(value[field])) return `the service result has no poc.${field}`;
+    if (field === "environment_note") {
+      if (typeof value[field] !== "string" || value[field].length < 1) return `the service result has no poc.${field}`;
+    } else if (MAY_BE_EMPTY.has(field) ? typeof value[field] !== "string" : !text(value[field])) {
+      return `the service result has no poc.${field}`;
+    }
+  }
+  if (typeof value.environment_note === "string" && value.environment_note.length > 4000) {
+    return "the service result is refused, poc.environment_note is longer than 4000 characters";
+  }
+  if (typeof value.environment_note === "string" && /[\u0000-\u001f\u007f-\u009f]/.test(value.environment_note)) {
+    return "the service result is refused, poc.environment_note holds a control character";
   }
   if (value.pinned_exit !== 0 || value.fixed_exit !== 100) {
     return `the service reports confirmed with pinned exit ${String(value.pinned_exit)} and fixed exit ${String(value.fixed_exit)}, a confirmed PoC has 0 and 100`;
@@ -715,6 +728,7 @@ function sameRating(a: Rating, b: Rating): boolean {
 export function renderWriteUp(parts: CommentParts): { full: string; first: string; second: string; testBlock: string; fixBlock: string } {
   const short = parts.commit.slice(0, 12);
   const exitCodes = parts.poc.language === undefined || parts.poc.language === "rust";
+  const environmentNote = "environment_note" in parts.poc ? parts.poc.environment_note : undefined;
   const testBlock = collapsed("test.patch", parts.testPatch);
   const fixBlock = collapsed("fix.patch", parts.fixPatch);
   const head: string[] = [
@@ -752,6 +766,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "3. Run the following from the checkout.",
     "",
     backtickFence(reproduceCommand(parts.poc), ""),
+    ...(environmentNote === undefined ? [] : [`Environment note: ${environmentNote}`]),
     "",
     `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${exitCodes ? " with exit code 100" : ""}.`,
     "",

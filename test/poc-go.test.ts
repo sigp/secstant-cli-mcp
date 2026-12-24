@@ -338,6 +338,12 @@ describe("a PoC result", () => {
     ]);
   });
 
+  test("an environment_note on a Rust or Go result is refused as an unknown field", () => {
+    const note = "npm installed without the frozen lock in root ., because package-lock.json is out of date with package.json.";
+    expect(parsePoc({ ...rust, environment_note: note }, "issue-35", "rust")).toBe("the service result has poc.environment_note, which is not a field of a rust finding");
+    expect(parsePoc({ ...go, environment_note: note }, "issue-7", "go")).toBe("the service result has poc.environment_note, which is not a field of a go finding");
+  });
+
   test("a missing field, a field of the other language and a wrong language are refused by name", () => {
     for (const field of ["module_dir", "package", "test_filter", "go_flags", "pinned_exit", "fixed_exit", "language"]) {
       const { [field]: _removed, ...rest } = go as Record<string, unknown>;

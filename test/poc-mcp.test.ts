@@ -133,6 +133,7 @@ interface World {
   extraIssues: { number: number; title: string; body: string }[];
   jobError: { code: string; message: string } | null;
   findingError: { code: string; message: string } | null;
+  findingPoc?: Record<string, unknown>;
 }
 
 function harness() {
@@ -163,6 +164,7 @@ function harness() {
       return Response.json({
         finding_key: "issue-1",
         status: "confirmed",
+        ...(world.findingPoc === undefined ? {} : { poc: world.findingPoc }),
         files: [{ name: "test.patch", text: TEST_PATCH, sha256: createHash("sha256").update(TEST_PATCH).digest("hex"), bytes: Buffer.byteLength(TEST_PATCH) }],
       });
     }
@@ -1029,6 +1031,24 @@ describe("1.5 prompts, step 6, and the results", () => {
     expect(results.body.jobs[0].error.message).toContain(line);
     expect(results.body.not_confirmed[0].error).toMatchObject({ code: "poc_environment_failed" });
     expect(results.body.not_confirmed[0].error.message).toContain(line);
+  });
+
+  test("secstant_poc_get passes a confirmed result's environment_note through when present", async () => {
+    const note = "npm installed without the frozen lock in root ., because package-lock.json is out of date with package.json. Not pinned by the lock: is-number@7.0.0";
+    const mcp = await connect({ staff: true, dialogs: true });
+    const triagePath = await triagedBatch(mcp, ["issue-1"]);
+    const list = await mcp.call("secstant_poc_start", { triage_path: triagePath, regenerate: [] });
+    mcp.answers.push("accept");
+    const started = await mcp.call("secstant_poc_start", { triage_path: triagePath, list_sha256: list.body.list_sha256 });
+    expect(started.body.status).toBe("started");
+    const without = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+    const before = without.body.jobs[0].findings.find((finding: { finding_key: string }) => finding.finding_key === "issue-1");
+    expect(before).toBeDefined();
+    expect(before.environment_note).toBeUndefined();
+    mcp.world.findingPoc = { language: "typescript", project_dir: ".", runner: "vitest", runner_config: "", test_file: "src/poc_issue_1.test.ts", test_filter: "poc_issue_1", pinned_exit: 0, fixed_exit: 100, environment_note: note };
+    const withNote = await mcp.call("secstant_poc_get", { triage_path: triagePath });
+    const after = withNote.body.jobs[0].findings.find((finding: { finding_key: string }) => finding.finding_key === "issue-1");
+    expect(after.environment_note).toBe(note);
   });
 
   test("a finding error on an incomplete build is shown whole by secstant_poc_get", async () => {

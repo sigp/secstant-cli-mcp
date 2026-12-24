@@ -563,6 +563,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
             { header: "status", value: (row) => row.status },
             { header: "saved", value: (row) => row.directory ?? row.skipped, maxWidth: 80 },
           ]),
+          ...findings.flatMap((row) => (row.environment_note === undefined ? [] : [`Environment note: ${row.environment_note}`])),
         ].join("\n"),
       );
     },

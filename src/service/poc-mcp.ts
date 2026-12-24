@@ -902,6 +902,7 @@ export function registerPocTools(server: McpServer, session: ServiceSession): vo
                   error: finding.error,
                   directory: saved?.directory ?? null,
                   files: saved?.files ?? [],
+                  ...(saved?.environment_note === undefined ? {} : { environment_note: saved.environment_note }),
                 };
               }),
             });

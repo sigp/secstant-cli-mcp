@@ -1278,6 +1278,7 @@ export interface FetchedFinding {
   directory: string | null;
   files: string[];
   skipped: string | null;
+  environment_note?: string;
 }
 
 export async function fetchJobFiles(service: ServiceClient, jobId: string, workDir: string): Promise<{ job: PocJob; findings: FetchedFinding[] }> {
@@ -1309,7 +1310,15 @@ export async function fetchJobFiles(service: ServiceClient, jobId: string, workD
       return file;
     });
     for (const file of verified) workWrite(workDir, join(directory, file.name), file.text);
-    findings.push({ finding_key: entry.finding_key, status: result.status, directory, files: verified.map((file) => file.name), skipped: null });
+    const note = result.poc && typeof result.poc.environment_note === "string" ? result.poc.environment_note : undefined;
+    findings.push({
+      finding_key: entry.finding_key,
+      status: result.status,
+      directory,
+      files: verified.map((file) => file.name),
+      skipped: null,
+      ...(note === undefined ? {} : { environment_note: note }),
+    });
   }
   return { job, findings };
 }

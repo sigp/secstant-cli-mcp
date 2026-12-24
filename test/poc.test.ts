@@ -290,6 +290,55 @@ describe("poc fetch", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  test("passes environment_note through in JSON and text when present, and keeps both unchanged without it", async () => {
+    const note = "npm installed without the frozen lock in root ., because package-lock.json is out of date with package.json. Not pinned by the lock: is-number@7.0.0";
+    const dir = mkdtempSync(join(tmpdir(), "secstant-fetch-note-"));
+    const run = async (environmentNote: string | undefined, json: boolean) => {
+      const text = "diff --git a/x b/x\n";
+      const job = { id: "poc_1", status: "completed", findings: [{ finding_key: "issue-1", status: "confirmed", files: ["test.patch"] }] };
+      const result = {
+        finding_key: "issue-1",
+        status: "confirmed",
+        ...(environmentNote === undefined ? {} : { poc: { environment_note: environmentNote } }),
+        files: [{ name: "test.patch", text, sha256: createHash("sha256").update(text).digest("hex"), bytes: Buffer.byteLength(text) }],
+      };
+      const stub = githubAndService(SERVICE, (url) => {
+        if (url.pathname === "/portal/v1/poc/jobs/poc_1") return Response.json(job);
+        if (url.pathname === "/portal/v1/poc/jobs/poc_1/findings/issue-1") return Response.json(result);
+        throw new Error(`Unexpected service request: ${url.href}`);
+      });
+      const client = new ServiceClient(new HttpTransport({ baseUrl: SERVICE, fetchImplementation: stub.fetch, retryBudgetMs: 0 }));
+      const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(stub.fetch, { preconnect: fetch.preconnect }));
+      const service = spyOn(ServiceContext.prototype, "service").mockResolvedValue(client);
+      try {
+        const input = new CommandInput(["poc_1"], { dir, ...(json ? { json: true } : {}) });
+        const context = new ServiceContext(input);
+        const printed: unknown[] = [];
+        if (json) spyOn(context, "printJson").mockImplementation((value) => void printed.push(value));
+        else spyOn(context, "print").mockImplementation((value: string) => void printed.push(value));
+        await customerGroup.commands.find((entry) => entry.path.join(" ") === "poc fetch")!.run(context, input);
+        return printed[0];
+      } finally {
+        service.mockRestore();
+        network.mockRestore();
+      }
+    };
+    try {
+      const textWithout = (await run(undefined, false)) as string;
+      const textWith = (await run(note, false)) as string;
+      expect(textWithout).not.toContain("Environment note:");
+      expect(textWith).toContain(`Environment note: ${note}`);
+      expect(textWith.replace(`\nEnvironment note: ${note}`, "")).toBe(textWithout);
+      const jsonWithout = (await run(undefined, true)) as { findings: Record<string, unknown>[] };
+      const jsonWith = (await run(note, true)) as { findings: Record<string, unknown>[] };
+      expect(jsonWithout.findings[0].environment_note).toBeUndefined();
+      expect(jsonWith.findings[0].environment_note).toBe(note);
+      expect({ ...jsonWith, findings: jsonWith.findings.map(({ environment_note: _note, ...rest }) => rest) }).toEqual(jsonWithout);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("refuses a file name outside the PoC set, a bad finding key and a hash mismatch", async () => {
     const dir = mkdtempSync(join(tmpdir(), "secstant-fetch-"));
     await expect(fetchJobFiles(fetchHarness([{ name: "../escape", text: "x" }]), "poc_1", dir)).rejects.toThrow("not a PoC file name");
