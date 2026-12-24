@@ -703,7 +703,7 @@ function sameRating(a: Rating, b: Rating): boolean {
 
 export function renderWriteUp(parts: CommentParts): { full: string; first: string; second: string; testBlock: string; fixBlock: string } {
   const short = parts.commit.slice(0, 12);
-  const go = parts.poc.language !== undefined && parts.poc.language !== "rust";
+  const exitCodes = parts.poc.language === undefined || parts.poc.language === "rust";
   const testBlock = collapsed("test.patch", parts.testPatch);
   const fixBlock = collapsed("fix.patch", parts.fixPatch);
   const head: string[] = [
@@ -711,7 +711,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "",
     "## Verdict",
     "",
-    `Confirmed on \`${parts.repository}\` at \`${parts.commit}\`. The test passes on that commit${go ? "" : " (exit 0)"} and fails with the fix applied${go ? "" : " (exit 100)"}.`,
+    `Confirmed on \`${parts.repository}\` at \`${parts.commit}\`. The test passes on that commit${exitCodes ? " (exit 0)" : ""} and fails with the fix applied${exitCodes ? " (exit 100)" : ""}.`,
   ];
   if (parts.summary) head.push("", "## Summary", "", parts.summary.trim());
   head.push("", "## Severity", "", `${ratingText(parts.rating)}.`);
@@ -742,7 +742,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "",
     backtickFence(reproduceCommand(parts.poc), ""),
     "",
-    `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${go ? "" : " with exit code 100"}.`,
+    `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${exitCodes ? " with exit code 100" : ""}.`,
     "",
     testBlock,
     "",

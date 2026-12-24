@@ -9,7 +9,7 @@ import { ServiceClient, type PocJobRequest, type PocLanguage } from "../src/serv
 import { customerGroup } from "../src/service/commands";
 import { ServiceContext } from "../src/service/context";
 import { gather, notReadyCode, planJobs, seedFindings, submitJobs, triageProblems, writeContext } from "../src/service/poc";
-import { draftIssues, parsePoc, reproduceCommand } from "../src/service/poc-issues";
+import { draftIssues, parsePoc, renderWriteUp, reproduceCommand } from "../src/service/poc-issues";
 import { findingLanguage } from "../src/service/poc-sources";
 import { readTriage, writeTriage } from "../src/service/poc-triage";
 import { REVIEW_TOKEN, TARGET_TOKEN, githubAndService, issueBody, reviewCheckout, type ReviewCheckout } from "./fixtures/review-checkout";
@@ -403,5 +403,35 @@ describe("the write-up of a new language", () => {
     expect(text).not.toMatch(/exit (code )?\d/);
     expect(text).toContain("The test passes on that commit and fails with the fix applied.");
     expect(text).toContain("The test passes on the pinned commit. With `fix.patch` also applied it fails.");
+  });
+
+  test("TypeScript, Python and Solidity pocs omit the Rust exit codes", () => {
+    for (const [key, language] of [
+      ["issue-30", "typescript"],
+      ["issue-31", "python"],
+      ["issue-32", "solidity"],
+    ] as const) {
+      const poc = parsePoc(served[key], key, language);
+      if (typeof poc === "string") throw new Error(poc);
+      const text = renderWriteUp({
+        marker: `<!-- secstant-poc ${key} ${"a".repeat(64)} -->`,
+        repository: "example/alpha",
+        commit: "0".repeat(40),
+        summary: null,
+        rating: { impact: "high", likelihood: "medium", severity: "high" },
+        labelRating: null,
+        trigger: "A peer sends a frame.",
+        impact: null,
+        requirements: ["Default configuration"],
+        rootCause: null,
+        poc,
+        pocDescription: "The test sends the frame.",
+        fixDescription: "Check the length.",
+        testPatch: "test.patch\n",
+        fixPatch: "fix.patch\n",
+      }).full;
+      expect(text).toContain(reproduceCommand(poc));
+      for (const exit of ["(exit 0)", "(exit 100)", "with exit code 100"]) expect(text).not.toContain(exit);
+    }
   });
 });
