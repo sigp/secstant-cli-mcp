@@ -495,17 +495,18 @@ describe("a new language PoC result", () => {
     }
   });
   test("path fields follow the scanner rule", () => {
-    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts"];
+    const invalid = ["-x", "--help", "a/--x.ts", "a/-b/c.py", "a b/c.sol", "a/.../b.ts", "a/./b.test.ts", "a/.", "./a", "a//b.ts", "a/"];
     for (const [poc, key, language] of results) {
       for (const value of invalid) {
         expect(parsePoc({ ...poc, project_dir: value }, key, language)).toStartWith("the service result is refused, poc.project_dir ");
         expect(parsePoc({ ...poc, test_file: value }, key, language)).toStartWith("the service result is refused, poc.test_file ");
       }
+      expect(parsePoc({ ...poc, test_file: "." }, key, language)).toStartWith("the service result is refused, poc.test_file ");
       for (const value of [".", "packages/core", "packages/@scope/name", "@scope/pkg/x.ts", "a/@scope/x.ts", "@x", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
         expect(parsePoc({ ...poc, project_dir: value }, key, language)).toEqual({ ...poc, project_dir: value });
       }
     }
-    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts"]) {
+    for (const value of ["-x", "--help", "a/--x.ts", "a/-b/config.ts", "a b/config.ts", "a/.../config.ts", "a/./config.ts", "a/.", "."]) {
       expect(parsePoc({ ...typescript, runner_config: value }, "issue-30", "typescript")).toStartWith("the service result is refused, poc.runner_config ");
     }
     for (const value of ["src/a-b.test.ts", "packages/@scope/name.ts", "@scope/pkg/x.ts", "a/@scope/x.ts", "packages/core@2/x.ts", "a.b/c_d/e-f.ts"]) {
