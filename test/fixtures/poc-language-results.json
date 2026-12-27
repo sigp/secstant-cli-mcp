@@ -1,0 +1,9 @@
+{
+  "finding_key": "issue-7",
+  "results": {
+    "typescript": {"language": "typescript", "project_dir": "packages/core", "runner": "vitest", "runner_config": "vitest.config.ts", "test_file": "src/poc_issue_7.test.ts", "test_filter": "poc_issue_7", "pinned_exit": 0, "fixed_exit": 100},
+    "python": {"language": "python", "project_dir": ".", "test_file": "tests/test_poc_issue_7.py", "test_filter": "test_poc_issue_7", "pinned_exit": 0, "fixed_exit": 100},
+    "solidity": {"language": "solidity", "project_dir": ".", "test_file": "test/PocIssue7.t.sol", "test_contract": "PocIssue7", "test_filter": "^test_poc_issue_7\\(\\)$", "pinned_exit": 0, "fixed_exit": 100}
+  },
+  "environment_note_example": {"language": "typescript", "project_dir": "packages/@scope/core", "runner": "jest", "runner_config": "jest.config.js", "test_file": "__tests__/poc_issue_7.test.ts", "test_filter": "poc_issue_7", "pinned_exit": 0, "fixed_exit": 100, "environment_note": "npm installed without the frozen lock in root packages/@scope/core, because package-lock.json is out of date with package.json. Not pinned by the lock: is-number@7.0.0, @types/node@22.0.0"}
+}

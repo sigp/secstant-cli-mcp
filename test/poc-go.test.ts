@@ -178,7 +178,7 @@ describe("the format of a PoC job", () => {
     const { blocking } = triageProblems(await gather(triagePath, tools.deps, { includeCovered: false }), { minSeverity: "medium" });
     expect(blocking).toEqual([
       "issue-22: poc_language_unclear, its code references in the codebase name both .rs and .go files (src/lib.rs, node/a.go). An issue can name files of one language in its Assets. Otherwise set selected false",
-      "issue-23: poc_language_unclear, its code references in the codebase name no .rs or .go file (Cargo.toml). An issue can name files of one language in its Assets. Otherwise set selected false",
+      "issue-23: poc_language_unclear, its code references in the codebase name no .rs, .go, .ts, .tsx, .mts, .cts, .py or .sol file (Cargo.toml). An issue can name files of one language in its Assets. Otherwise set selected false",
     ]);
     await expect(plan(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear", fields: { problems: blocking } });
     await expect(startCommand(tools, triagePath)).rejects.toMatchObject({ code: "poc_language_unclear" });
@@ -336,6 +336,12 @@ describe("a PoC result", () => {
       "go test -count=1 -timeout=0 -vet=off -v -run '^TestPoc_issue_7$' -race ./node/blockchain",
       "cargo nextest run -p target_state --lib -E 'test(poc_issue_35)' --no-fail-fast --no-tests=fail --no-capture",
     ]);
+  });
+
+  test("an environment_note on a Rust or Go result is refused as an unknown field", () => {
+    const note = "npm installed without the frozen lock in root ., because package-lock.json is out of date with package.json.";
+    expect(parsePoc({ ...rust, environment_note: note }, "issue-35", "rust")).toBe("the service result has poc.environment_note, which is not a field of a rust finding");
+    expect(parsePoc({ ...go, environment_note: note }, "issue-7", "go")).toBe("the service result has poc.environment_note, which is not a field of a go finding");
   });
 
   test("a missing field, a field of the other language and a wrong language are refused by name", () => {

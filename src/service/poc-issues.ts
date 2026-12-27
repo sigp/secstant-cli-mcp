@@ -5,7 +5,7 @@ import { ToolError } from "../kernel/errors";
 import { SecstantApiError } from "../kernel/http";
 import { POC_JOB_STATUSES_DONE, type PocFindingResult, type PocLanguage, type PocJob, type ServiceClient, type PocScanFindings } from "./api";
 import { githubRateLimited } from "./github";
-import { POC_FILE_NAMES } from "./poc";
+import { POC_FILE_NAMES, cleanEnvironmentNote } from "./poc";
 import { invalidateGhToken, refusedMessage, resolveReviewToken, reviewTokenMissingMessage } from "./github-token";
 import { FINDING_KEY, axisLabel, githubPages, levelWord, overlappingIssues, parseIssueBody, readIssueComments, readIssues, repoPath, splitKey, type Issue, type IssueComment, type Overlap } from "./poc-sources";
 import { readTriage, requestConflicts, writeTriage, type TriageCodebase, type TriageFile, type TriageFinding } from "./poc-triage";
@@ -132,16 +132,52 @@ interface GoPoc {
   go_flags: string;
 }
 
-type PocDetails = (RustPoc | GoPoc) & { pinned_exit: number; fixed_exit: number };
+interface TypeScriptPoc {
+  language: "typescript";
+  project_dir: string;
+  runner: "vitest" | "jest";
+  runner_config: string;
+  test_file: string;
+  test_filter: string;
+  environment_note?: string;
+}
+
+interface PythonPoc {
+  language: "python";
+  project_dir: string;
+  test_file: string;
+  test_filter: string;
+  environment_note?: string;
+}
+
+interface SolidityPoc {
+  language: "solidity";
+  project_dir: string;
+  test_file: string;
+  test_contract: string;
+  test_filter: string;
+  environment_note?: string;
+}
+
+type LanguagePoc = RustPoc | GoPoc | TypeScriptPoc | PythonPoc | SolidityPoc;
+type PocDetails = LanguagePoc & { pinned_exit: number; fixed_exit: number };
 
 const POC_FIELDS: Record<PocLanguage, readonly string[]> = {
   rust: ["package", "test_target", "test_filter", "cargo_flags"],
   go: ["module_dir", "package", "test_filter", "go_flags"],
+  typescript: ["project_dir", "runner", "runner_config", "test_file", "test_filter"],
+  python: ["project_dir", "test_file", "test_filter"],
+  solidity: ["project_dir", "test_file", "test_contract", "test_filter"],
 };
-const OPTIONAL_POC_FIELDS: Record<PocLanguage, readonly string[]> = { rust: ["module_dir"], go: [] };
-const MAY_BE_EMPTY: ReadonlySet<string> = new Set(["cargo_flags", "go_flags"]);
+const OPTIONAL_POC_FIELDS: Record<PocLanguage, readonly string[]> = { rust: ["module_dir"], go: [], typescript: ["environment_note"], python: ["environment_note"], solidity: ["environment_note"] };
+const ALL_POC_FIELDS = [...new Set([...Object.values(POC_FIELDS).flat(), ...Object.values(OPTIONAL_POC_FIELDS).flat()])];
+const MAY_BE_EMPTY: ReadonlySet<string> = new Set(["cargo_flags", "go_flags", "runner_config"]);
 const GO_FLAG = /^(?:-race|-tags=[^\s,]+(?:,[^\s,]+)*)$/;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
+const TYPESCRIPT_TEST_FILE = /\.(?:ts|tsx|mts|cts)$/;
+const PYTHON_TEST_FILE = /\.py$/;
+const SOLIDITY_TEST_FILE = /\.sol$/;
+const TEST_CONTRACT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 interface IssueText {
   trigger: string;
@@ -230,8 +266,7 @@ function goCommand(poc: GoPoc): string {
   return poc.module_dir === "." ? command : inDirectory(poc.module_dir, command);
 }
 
-export function reproduceCommand(poc: RustPoc | GoPoc): string {
-  if (poc.language === "go") return goCommand(poc);
+function rustCommand(poc: RustPoc): string {
   const words = ["cargo", "nextest", "run"];
   words.push(...poc.cargo_flags.split(/\s+/).filter(Boolean).map(shellWord));
   words.push("-p", shellWord(poc.package));
@@ -242,6 +277,38 @@ export function reproduceCommand(poc: RustPoc | GoPoc): string {
   return poc.module_dir === undefined ? command : inDirectory(poc.module_dir, command);
 }
 
+function typescriptCommand(poc: TypeScriptPoc): string {
+  const words = ["npx", shellWord(poc.runner)];
+  if (poc.runner_config !== "") words.push("--config", shellWord(poc.runner_config));
+  words.push(poc.runner === "vitest" ? "run" : "--runTestsByPath", shellWord(poc.test_file));
+  const command = words.join(" ");
+  return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
+}
+
+function pythonCommand(poc: PythonPoc): string {
+  const testFile = poc.test_file.startsWith("@") ? `./${poc.test_file}` : poc.test_file;
+  const command = ["python3", "-m", "pytest", shellWord(`${testFile}::${poc.test_filter}`)].join(" ");
+  return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
+}
+
+function solidityCommand(poc: SolidityPoc): string {
+  const words = ["forge", "test", "-vvv", "--match-path", shellWord(poc.test_file), "--match-contract", shellWord(`^${poc.test_contract}$`), "--match-test", shellWord(poc.test_filter)];
+  const command = words.join(" ");
+  return poc.project_dir === "." ? command : inDirectory(poc.project_dir, command);
+}
+
+const POC_COMMANDS: Record<PocLanguage, (poc: LanguagePoc) => string> = {
+  rust: (poc) => rustCommand(poc as RustPoc),
+  go: (poc) => goCommand(poc as GoPoc),
+  typescript: (poc) => typescriptCommand(poc as TypeScriptPoc),
+  python: (poc) => pythonCommand(poc as PythonPoc),
+  solidity: (poc) => solidityCommand(poc as SolidityPoc),
+};
+
+export function reproduceCommand(poc: LanguagePoc): string {
+  return POC_COMMANDS[poc.language ?? "rust"](poc);
+}
+
 function githubBlob(repository: string, commit: string, file: string, start: number, end: number): string {
   const path = file.split("/").map(encodeURIComponent).join("/");
   return `https://github.com/${repository}/blob/${commit}/${path}#L${start}${end > start ? `-L${end}` : ""}`;
@@ -249,9 +316,24 @@ function githubBlob(repository: string, commit: string, file: string, start: num
 
 const climbs = (path: string) => path.split("/").includes("..");
 
+function relativePathProblem(field: string, path: string): string | null {
+  if (path.startsWith("/") || climbs(path)) return `poc.${field} is not a relative path inside the repository`;
+  return CONTROL_CHARACTER.test(path) ? `poc.${field} holds a control character` : null;
+}
+
+const PATH_PART = /^[A-Za-z0-9_.@][A-Za-z0-9_.+~@-]*$/;
+
+function languagePathProblem(field: string, path: string): string | null {
+  const basic = relativePathProblem(field, path);
+  if (basic || (field === "project_dir" && path === ".")) return basic;
+  if (path.split("/").some((part) => part === "." || part.includes("...") || !PATH_PART.test(part))) {
+    return `poc.${field} holds a path part that is not allowed`;
+  }
+  return null;
+}
+
 function moduleDirProblem(directory: string): string | null {
-  if (directory.startsWith("/") || climbs(directory)) return "poc.module_dir is not a relative path inside the repository";
-  return CONTROL_CHARACTER.test(directory) ? "poc.module_dir holds a control character" : null;
+  return relativePathProblem("module_dir", directory);
 }
 
 function goProblem(poc: GoPoc, findingKey: string): string | null {
@@ -265,6 +347,63 @@ function goProblem(poc: GoPoc, findingKey: string): string | null {
   return null;
 }
 
+function testName(findingKey: string): string {
+  return findingKey.replace(/-/g, "_");
+}
+
+function typescriptProblem(poc: TypeScriptPoc, findingKey: string): string | null {
+  const project = languagePathProblem("project_dir", poc.project_dir);
+  if (project) return project;
+  const file = languagePathProblem("test_file", poc.test_file);
+  if (file) return file;
+  if (!TYPESCRIPT_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .ts, .tsx, .mts or .cts";
+  if (poc.runner !== "vitest" && poc.runner !== "jest") return "poc.runner is not vitest or jest";
+  if (poc.runner_config !== "") {
+    const config = languagePathProblem("runner_config", poc.runner_config);
+    if (config) return config;
+  }
+  const expected = `poc_${testName(findingKey)}`;
+  if (poc.test_filter !== expected) return `poc.test_filter is not ${expected}`;
+  return null;
+}
+
+function pythonProblem(poc: PythonPoc, findingKey: string): string | null {
+  const project = languagePathProblem("project_dir", poc.project_dir);
+  if (project) return project;
+  const file = languagePathProblem("test_file", poc.test_file);
+  if (file) return file;
+  if (!PYTHON_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .py";
+  const expected = `test_poc_${testName(findingKey)}`;
+  if (poc.test_filter !== expected) return `poc.test_filter is not ${expected}`;
+  return null;
+}
+
+function solidityProblem(poc: SolidityPoc, findingKey: string): string | null {
+  const project = languagePathProblem("project_dir", poc.project_dir);
+  if (project) return project;
+  const file = languagePathProblem("test_file", poc.test_file);
+  if (file) return file;
+  if (!SOLIDITY_TEST_FILE.test(poc.test_file)) return "poc.test_file does not end in .sol";
+  if (!TEST_CONTRACT.test(poc.test_contract)) return "poc.test_contract is not a contract name of letters, digits and underscores";
+  const expected = `^test_poc_${testName(findingKey)}\\(\\)$`;
+  if (poc.test_filter !== expected) return `poc.test_filter is not ${expected}`;
+  return null;
+}
+
+const POC_CHECKS: Record<PocLanguage, (poc: PocDetails, findingKey: string) => string | null> = {
+  rust: (poc) => {
+    const rust = poc as RustPoc;
+    return rust.module_dir === undefined ? null : moduleDirProblem(rust.module_dir);
+  },
+  go: (poc, findingKey) => {
+    const go = poc as GoPoc;
+    return (go.module_dir === undefined ? null : moduleDirProblem(go.module_dir)) ?? goProblem(go, findingKey);
+  },
+  typescript: (poc, findingKey) => typescriptProblem(poc as TypeScriptPoc, findingKey),
+  python: (poc, findingKey) => pythonProblem(poc as PythonPoc, findingKey),
+  solidity: (poc, findingKey) => solidityProblem(poc as SolidityPoc, findingKey),
+};
+
 export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage | undefined): PocDetails | string {
   if (!isObject(value)) return "the service result has no poc";
   const language = sent ?? "rust";
@@ -273,19 +412,36 @@ export function parsePoc(value: unknown, findingKey: string, sent: PocLanguage |
   }
   if (sent === undefined && "module_dir" in value) return "the service result has poc.module_dir, which is not a field of a rust-patch-v1 finding";
   const fields = [...POC_FIELDS[language], ...OPTIONAL_POC_FIELDS[language].filter((field) => field in value)];
-  const foreign = [...POC_FIELDS.rust, ...POC_FIELDS.go].find((field) => !fields.includes(field) && field in value);
+  const foreign = ALL_POC_FIELDS.find((field) => !fields.includes(field) && field in value);
   if (foreign) return `the service result has poc.${foreign}, which is not a field of a ${language} finding`;
   for (const field of ["pinned_exit", "fixed_exit"] as const) {
     if (!Number.isInteger(value[field])) return `the service result has no poc.${field}`;
   }
+  let hasEnvironmentNote = false;
+  let environmentNote: string | undefined;
   for (const field of fields) {
-    if (MAY_BE_EMPTY.has(field) ? typeof value[field] !== "string" : !text(value[field])) return `the service result has no poc.${field}`;
+    if (field === "environment_note") {
+      if (typeof value[field] !== "string") return `the service result has no poc.${field}`;
+      hasEnvironmentNote = true;
+      const cleaned = cleanEnvironmentNote(value[field]);
+      environmentNote = cleaned === "" ? undefined : cleaned;
+    } else if (MAY_BE_EMPTY.has(field) ? typeof value[field] !== "string" : !text(value[field])) {
+      return `the service result has no poc.${field}`;
+    }
+  }
+  if (environmentNote !== undefined && environmentNote.length > 4000) {
+    return "the service result is refused, poc.environment_note is longer than 4000 characters";
   }
   if (value.pinned_exit !== 0 || value.fixed_exit !== 100) {
     return `the service reports confirmed with pinned exit ${String(value.pinned_exit)} and fixed exit ${String(value.fixed_exit)}, a confirmed PoC has 0 and 100`;
   }
-  const poc = value as unknown as PocDetails;
-  const problem = (poc.module_dir === undefined ? null : moduleDirProblem(poc.module_dir)) ?? (poc.language === "go" ? goProblem(poc, findingKey) : null);
+  const copy: Record<string, unknown> = { ...value };
+  if (hasEnvironmentNote) {
+    if (environmentNote === undefined) delete copy.environment_note;
+    else copy.environment_note = environmentNote;
+  }
+  const poc = copy as unknown as PocDetails;
+  const problem = POC_CHECKS[language](poc, findingKey);
   return problem ? `the service result is refused, ${problem}` : poc;
 }
 
@@ -573,13 +729,21 @@ function ratingText(rating: Rating): string {
   return `${capitalised(rating.severity)} (impact ${rating.impact}, likelihood ${rating.likelihood})`;
 }
 
+function inlineCode(text: string): string {
+  let longest = 0;
+  for (const match of text.matchAll(/`+/g)) longest = Math.max(longest, match[0].length);
+  const fence = "`".repeat(longest + 1);
+  return `${fence}${text.startsWith("`") ? " " : ""}${text}${text.endsWith("`") ? " " : ""}${fence}`;
+}
+
 function sameRating(a: Rating, b: Rating): boolean {
   return a.severity === b.severity && a.impact === b.impact && a.likelihood === b.likelihood;
 }
 
 export function renderWriteUp(parts: CommentParts): { full: string; first: string; second: string; testBlock: string; fixBlock: string } {
   const short = parts.commit.slice(0, 12);
-  const go = parts.poc.language === "go";
+  const exitCodes = parts.poc.language === undefined || parts.poc.language === "rust";
+  const environmentNote = "environment_note" in parts.poc ? parts.poc.environment_note : undefined;
   const testBlock = collapsed("test.patch", parts.testPatch);
   const fixBlock = collapsed("fix.patch", parts.fixPatch);
   const head: string[] = [
@@ -587,7 +751,7 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "",
     "## Verdict",
     "",
-    `Confirmed on \`${parts.repository}\` at \`${parts.commit}\`. The test passes on that commit${go ? "" : " (exit 0)"} and fails with the fix applied${go ? "" : " (exit 100)"}.`,
+    `Confirmed on \`${parts.repository}\` at \`${parts.commit}\`. The test passes on that commit${exitCodes ? " (exit 0)" : ""} and fails with the fix applied${exitCodes ? " (exit 100)" : ""}.`,
   ];
   if (parts.summary) head.push("", "## Summary", "", parts.summary.trim());
   head.push("", "## Severity", "", `${ratingText(parts.rating)}.`);
@@ -617,8 +781,9 @@ export function renderWriteUp(parts: CommentParts): { full: string; first: strin
     "3. Run the following from the checkout.",
     "",
     backtickFence(reproduceCommand(parts.poc), ""),
+    ...(environmentNote === undefined ? [] : [`Environment note: ${inlineCode(environmentNote)}`]),
     "",
-    `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${go ? "" : " with exit code 100"}.`,
+    `The test passes on the pinned commit. With \`fix.patch\` also applied it fails${exitCodes ? " with exit code 100" : ""}.`,
     "",
     testBlock,
     "",

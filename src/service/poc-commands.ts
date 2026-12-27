@@ -251,11 +251,25 @@ const TRIAGE_OPTION: OptionSpecs = {
   triage: { type: "string", description: "Triage file (default: the latest batch in the checkout)", valueName: "file" },
 };
 
+const REASON_WIDTH = 60;
+
+function findingReason(finding: PocJob["findings"][number]): string | null | undefined {
+  return finding.error ? `${finding.error.code}: ${finding.error.message}` : finding.verdict_reason;
+}
+
+function reasonCell(reason: string | null | undefined): string {
+  return reason === null || reason === undefined ? "-" : String(reason).replace(/\s+/g, " ");
+}
+
 function jobText(job: PocJob): string {
   const counts = Object.entries(job.counts)
     .filter(([, count]) => count > 0)
     .map(([status, count]) => `${count} ${status}`)
     .join(", ");
+  const cut = job.findings.flatMap((finding) => {
+    const reason = reasonCell(findingReason(finding));
+    return Bun.stringWidth(reason) > REASON_WIDTH ? [`${finding.finding_key}: ${reason}`] : [];
+  });
   return [
     renderKeyValues([
       ["poc job", job.id],
@@ -273,8 +287,9 @@ function jobText(job: PocJob): string {
       { header: "status", value: (finding) => finding.status },
       { header: "severity", value: (finding) => finding.severity },
       { header: "title", value: (finding) => finding.title, maxWidth: 60 },
-      { header: "reason", value: (finding) => finding.error ? `${finding.error.code}: ${finding.error.message}` : finding.verdict_reason, maxWidth: 60 },
+      { header: "reason", value: (finding) => findingReason(finding), maxWidth: REASON_WIDTH },
     ]),
+    ...(cut.length > 0 ? ["", ...cut] : []),
   ].join("\n");
 }
 
@@ -451,7 +466,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
     summary: "Start PoC jobs for the selected findings of a triage file, one job per codebase",
     details: [
       "Refuses while a candidate is not triaged, a question is open, an overlap is undecided or a selected finding has no reference in its codebase.",
-      "Takes Rust and Go findings. The .rs or .go files a finding references in its codebase give its language, and a finding with neither or both is refused with poc_language_unclear.",
+      "Takes Rust, Go, TypeScript, Python and Solidity findings. In-target .rs or .go files decide the language first. Otherwise test references are dropped when the finding has product code in TypeScript, Python or Solidity; the remaining references with a snippet decide when they name one new language, then all remaining references; a finding naming none of the five or more than one new language is refused with poc_language_unclear.",
       "Asks which issues with an existing PoC to regenerate, then confirms the full list. --yes confirms both with the current selection. Without a terminal it starts only with --yes.",
       "--include-covered selects every issue with an existing PoC rated at or above the minimum severity for regeneration.",
       "In a terminal it asks for one confirmation of the default codebases chosen by the majority of Assets paths, and per issue whose triage differs from its labels whether to keep the labels, take the triage rating or drop it. --yes accepts the default codebases and resolves no label difference.",
@@ -563,6 +578,7 @@ export const pocCommands: CommandSpec<ServiceContext>[] = [
             { header: "status", value: (row) => row.status },
             { header: "saved", value: (row) => row.directory ?? row.skipped, maxWidth: 80 },
           ]),
+          ...findings.flatMap((row) => (row.environment_note === undefined ? [] : [`Environment note: ${row.environment_note}`])),
         ].join("\n"),
       );
     },

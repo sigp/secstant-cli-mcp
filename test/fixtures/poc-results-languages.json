@@ -1,0 +1,29 @@
+{
+  "issue-30": {
+    "language": "typescript",
+    "project_dir": ".",
+    "runner": "vitest",
+    "runner_config": "",
+    "test_file": "src/poc_issue_30.test.ts",
+    "test_filter": "poc_issue_30",
+    "pinned_exit": 0,
+    "fixed_exit": 100
+  },
+  "issue-31": {
+    "language": "python",
+    "project_dir": ".",
+    "test_file": "tests/test_poc_issue_31.py",
+    "test_filter": "test_poc_issue_31",
+    "pinned_exit": 0,
+    "fixed_exit": 100
+  },
+  "issue-32": {
+    "language": "solidity",
+    "project_dir": ".",
+    "test_file": "test/PocIssue32.t.sol",
+    "test_contract": "PocIssue32",
+    "test_filter": "^test_poc_issue_32\\(\\)$",
+    "pinned_exit": 0,
+    "fixed_exit": 100
+  }
+}
